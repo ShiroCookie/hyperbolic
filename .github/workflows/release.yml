@@ -20,6 +20,8 @@ jobs:
   appimage:
     # Ubuntu 24.04 (glibc 2.39) – läuft auf CachyOS/Arch und allen aktuellen Distros
     runs-on: ubuntu-24.04
+    env:
+      HAS_AMO_KEY: ${{ secrets.AMO_JWT_ISSUER != '' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -42,34 +44,55 @@ jobs:
       - name: AppImage bauen
         run: ./build-appimage.sh
 
-      - name: Versionsnamen setzen
+      - name: Release-Dateien zusammenstellen
         id: name
         run: |
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then V="$GITHUB_REF_NAME"; else V="dev-${GITHUB_SHA::7}"; fi
-          F="Hyperbolic-${V}-x86_64.AppImage"
-          mv Hyperbolic-x86_64.AppImage "$F"
-          sha256sum "$F" > "$F.sha256"
-          echo "file=$F" >> "$GITHUB_OUTPUT"
+          mkdir -p dist
+          mv Hyperbolic-x86_64.AppImage "dist/Hyperbolic-${V}-x86_64.AppImage"
+          # Firefox-Add-on: bei Tags die Version aus dem Tag übernehmen (v1.2.3 -> 1.2.3)
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            jq --arg v "${V#v}" '.version = $v' browser-extension/manifest.json > m.json
+            mv m.json browser-extension/manifest.json
+          fi
+          (cd browser-extension && zip -r -X "../dist/Hyperbolic-Firefox-${V}-unsigniert.xpi" . -x '*.md')
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      # Optional: Ist bei GitHub unter Settings -> Secrets -> Actions ein AMO-API-Schlüssel
+      # hinterlegt (AMO_JWT_ISSUER / AMO_JWT_SECRET), wird das Add-on von Mozilla signiert
+      # und lässt sich dauerhaft in Firefox installieren.
+      - name: Firefox-Add-on signieren (optional)
+        if: github.ref_type == 'tag' && env.HAS_AMO_KEY == 'true'
+        continue-on-error: true
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+          V: ${{ steps.name.outputs.version }}
+        run: |
+          npx --yes web-ext@10 sign --channel unlisted --source-dir browser-extension \
+            --artifacts-dir signed --ignore-files '*.md' \
+            --api-key "$AMO_JWT_ISSUER" --api-secret "$AMO_JWT_SECRET"
+          mv signed/*.xpi "dist/Hyperbolic-Firefox-${V}.xpi"
+
+      - name: Prüfsummen
+        run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
 
       - name: Als Artefakt hochladen
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ steps.name.outputs.file }}
-          path: |
-            ${{ steps.name.outputs.file }}
-            ${{ steps.name.outputs.file }}.sha256
+          name: Hyperbolic-${{ steps.name.outputs.version }}
+          path: dist/*
 
-      - name: GitHub Release erstellen bzw. AppImage anhängen
+      - name: GitHub Release erstellen bzw. Dateien anhängen
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
-          FILE: ${{ steps.name.outputs.file }}
         run: |
           # Gibt es das Release schon (im Browser erstellt oder paralleler Lauf), nur hochladen
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "$FILE" "$FILE.sha256" --clobber
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
           else
-            gh release create "$GITHUB_REF_NAME" "$FILE" "$FILE.sha256" \
+            gh release create "$GITHUB_REF_NAME" dist/* \
               --title "Hyperbolic $GITHUB_REF_NAME" --generate-notes \
-            || gh release upload "$GITHUB_REF_NAME" "$FILE" "$FILE.sha256" --clobber
+            || gh release upload "$GITHUB_REF_NAME" dist/* --clobber
           fi

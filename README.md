@@ -22,6 +22,31 @@ Die eigentliche Arbeit machen **yt-dlp** und **ffmpeg**.
 - Metadaten, Thumbnail, Kapitel und Untertitel einbetten, Cookies aus dem Browser übernehmen, parallele Downloads, Playlists.
 - Abbrechen, Wiederholen, Datei öffnen, Ordner zeigen.
 
+## Firefox-Add-on „Hyperbolic Sender“
+
+Rechtsklick auf YouTube → **Mit Hyperbolic laden** → Qualität wählen (Standard, Beste, 1080p, 720p, Nur Audio, MP3).
+Hyperbolic startet den Download sofort. Das Add-on funktioniert:
+
+- auf **Video-Vorschaubildern** (Startseite, Suche, Empfehlungen, Kanäle),
+- auf einer **Videoseite** (Rechtsklick irgendwo neben dem Player). Auf dem Player selbst zeigt YouTube sein eigenes Menü, dort hilft **Shift + Rechtsklick**,
+- für Shorts, `youtu.be`-Links, Live-Videos und Playlists,
+- über den **Knopf in der Symbolleiste**: Er schickt die aktuelle Seite, auch außerhalb von YouTube, an Hyperbolic.
+
+Die Verbindung läuft nur lokal über `127.0.0.1:47811`. Webseiten können diese Schnittstelle nicht nutzen,
+Hyperbolic lehnt solche Anfragen ab. Hyperbolic muss laufen. Ob die Schnittstelle bereit ist, zeigt
+*Einstellungen → yt-dlp & Werkzeuge*.
+
+### Installieren
+
+Normale Firefox-Versionen installieren dauerhaft nur von Mozilla signierte Add-ons.
+
+- **Zum Ausprobieren:** `about:debugging#/runtime/this-firefox` → *Temporäres Add-on laden…* → die `.xpi` (oder `browser-extension/manifest.json`) wählen. Das Add-on bleibt bis zum nächsten Firefox-Neustart.
+- **Dauerhaft (einmalig signieren lassen, kostenlos):**
+  1. Auf https://addons.mozilla.org/developers/ anmelden → *Submit a New Add-on* → **On your own** (selbst verteilen, wird nicht öffentlich gelistet).
+  2. Die `Hyperbolic-Firefox-…-unsigniert.xpi` aus dem Release hochladen. Mozilla prüft automatisch und signiert innerhalb weniger Minuten.
+  3. Die signierte `.xpi` herunterladen und in Firefox ziehen.
+- **Automatisch bei jedem Release:** Unter https://addons.mozilla.org/developers/addon/api/key/ einen API-Schlüssel erzeugen und im GitHub-Repo unter *Settings → Secrets and variables → Actions* als `AMO_JWT_ISSUER` und `AMO_JWT_SECRET` speichern. Die Action hängt dann zusätzlich eine signierte `Hyperbolic-Firefox-vX.Y.Z.xpi` an jedes Release.
+
 ## Voraussetzungen (CachyOS / Arch)
 
 ```bash

@@ -1,0 +1,38 @@
+{
+  "manifest_version": 2,
+  "name": "Hyperbolic Sender",
+  "version": "0.1.0",
+  "description": "Schickt YouTube-Videos per Rechtsklick an die Hyperbolic-Desktop-App, die sie sofort herunterlädt.",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "96": "icons/icon-96.png"
+  },
+  "permissions": [
+    "contextMenus",
+    "notifications",
+    "activeTab",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": false
+  },
+  "browser_action": {
+    "default_title": "Aktuelles Video an Hyperbolic senden",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png"
+    }
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "{4ecf3a8a-c39a-4984-a9fe-4d2ae975fa03}",
+      "strict_min_version": "142.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    }
+  }
+}

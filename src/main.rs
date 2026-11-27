@@ -1,4 +1,5 @@
 mod config;
+mod server;
 mod stats;
 mod ytdlp;
 
@@ -62,6 +63,10 @@ struct HyperApp {
     next_id: usize,
     tx: Sender<(usize, Event)>,
     rx: Receiver<(usize, Event)>,
+    /// Aufträge vom Browser-Add-on
+    browser_rx: Receiver<server::Request>,
+    /// Fehlermeldung, falls die lokale Schnittstelle nicht starten konnte
+    server_error: Option<String>,
     tools: Option<ToolStatus>,
     updating: bool,
     update_msg: Option<String>,
@@ -127,6 +132,11 @@ impl HyperApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let cfg = Config::load();
         let (tx, rx) = channel();
+        let (browser_tx, browser_rx) = channel();
+        let server_error = server::start(browser_tx).err().map(|e| match e.kind() {
+            std::io::ErrorKind::AddrInUse => format!("Port {} ist belegt – läuft Hyperbolic schon?", server::PORT),
+            _ => e.to_string(),
+        });
 
         let url_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Link einfügen (YouTube, Vimeo, … – mehrere durch Leerzeichen getrennt)")
@@ -207,6 +217,8 @@ impl HyperApp {
             next_id: 0,
             tx,
             rx,
+            browser_rx,
+            server_error,
             tools: None,
             updating: false,
             update_msg: None,
@@ -270,8 +282,7 @@ impl HyperApp {
         }
     }
 
-    fn add_urls(&mut self, text: &str, cx: &mut Context<Self>) -> usize {
-        let quality = self.selected_quality(cx);
+    fn add_urls(&mut self, text: &str, quality: Quality, cx: &mut Context<Self>) -> usize {
         let mut n = 0;
         for url in text.split_whitespace().filter(|u| u.starts_with("http://") || u.starts_with("https://")) {
             self.jobs.push(Job {
@@ -298,14 +309,14 @@ impl HyperApp {
 
     fn add_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.url_input.read(cx).value().to_string();
-        if self.add_urls(&text, cx) > 0 {
+        if self.add_urls(&text, self.selected_quality(cx), cx) > 0 {
             self.url_input.update(cx, |s, cx| s.set_value("", window, cx));
         }
     }
 
     fn paste_and_add(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-            self.add_urls(&text, cx);
+            self.add_urls(&text, self.selected_quality(cx), cx);
         }
     }
 
@@ -344,6 +355,11 @@ impl HyperApp {
     }
 
     fn poll(&mut self, cx: &mut Context<Self>) {
+        while let Ok(req) = self.browser_rx.try_recv() {
+            let quality = req.quality.unwrap_or(self.cfg.quality);
+            self.add_urls(&req.url, quality, cx);
+            self.page = Page::Downloads;
+        }
         let mut changed = false;
         while let Ok((id, ev)) = self.rx.try_recv() {
             changed = true;
@@ -1148,6 +1164,10 @@ impl HyperApp {
                 .child(match &t.js_runtime {
                     Some(r) => tool_line(true, format!("JS-Runtime für YouTube: {r}")),
                     None => tool_line(false, "Keine JS-Runtime – YouTube braucht deno (sudo pacman -S deno)".into()),
+                })
+                .child(match &self.server_error {
+                    None => tool_line(true, format!("Browser-Add-on: bereit (127.0.0.1:{})", server::PORT)),
+                    Some(e) => tool_line(false, format!("Browser-Add-on nicht verfügbar: {e}")),
                 }),
         };
         let ytdlp = Self::section("yt-dlp & Werkzeuge")
