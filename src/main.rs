@@ -1,4 +1,5 @@
 mod config;
+mod stats;
 mod ytdlp;
 
 use config::{COOKIE_BROWSERS, Config, Container, Quality, SB_CATEGORIES, SponsorMode};
@@ -23,6 +24,7 @@ type Choice = Entity<SelectState<SearchableVec<SharedString>>>;
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Downloads,
+    Stats,
     Settings,
 }
 
@@ -47,6 +49,8 @@ struct Job {
     phase: String,
     files: Vec<PathBuf>,
     pid: Option<u32>,
+    /// SponsorBlock-Modus beim Start (für die Statistik)
+    sponsor_mode: SponsorMode,
 }
 
 struct HyperApp {
@@ -59,6 +63,8 @@ struct HyperApp {
     tools: Option<ToolStatus>,
     updating: bool,
     update_msg: Option<String>,
+    stats: stats::Stats,
+    confirm_reset: bool,
 
     url_input: Entity<InputState>,
     quality_override: Choice,
@@ -191,6 +197,8 @@ impl HyperApp {
             tools: None,
             updating: false,
             update_msg: None,
+            stats: stats::Stats::load(),
+            confirm_reset: false,
             url_input,
             quality_override,
             dir_input,
@@ -266,6 +274,7 @@ impl HyperApp {
                 phase: "Wartet…".into(),
                 files: vec![],
                 pid: None,
+                sponsor_mode: self.cfg.sponsor_mode,
             });
             self.next_id += 1;
             n += 1;
@@ -314,6 +323,7 @@ impl HyperApp {
         match ytdlp::spawn(&bin, args, print_file, id, tx) {
             Ok(pid) => {
                 job.pid = Some(pid);
+                job.sponsor_mode = cfg.sponsor_mode;
                 job.state = JobState::Running;
                 job.phase = "Starte…".into();
             }
@@ -343,10 +353,20 @@ impl HyperApp {
                     job.pid = None;
                     if job.state != JobState::Cancelled {
                         match res {
-                            Ok(files) => {
+                            Ok(infos) => {
                                 job.state = JobState::Done;
                                 job.fraction = Some(1.0);
-                                job.files = files;
+                                let mut recorded = false;
+                                for info in &infos {
+                                    if let Some(entry) = stats::Entry::from_info(info, job.sponsor_mode) {
+                                        self.stats.record(entry);
+                                        recorded = true;
+                                    }
+                                }
+                                if recorded {
+                                    self.stats.save();
+                                }
+                                job.files = infos.into_iter().map(|i| i.filepath).collect();
                             }
                             Err(e) => job.state = JobState::Failed(e),
                         }
@@ -430,6 +450,7 @@ impl HyperApp {
             })
             .child(div().flex_1())
             .child(tab("tab-dl", "Downloads", IconName::Download, Page::Downloads, cx))
+            .child(tab("tab-stats", "Statistik", IconName::ChartColumn, Page::Stats, cx))
             .child(tab("tab-set", "Einstellungen", IconName::Settings, Page::Settings, cx))
     }
 
@@ -674,6 +695,182 @@ impl HyperApp {
             .into_any_element()
     }
 
+    fn render_stats(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use stats::{fmt_date, fmt_duration};
+        let theme = cx.theme();
+        // Akzentfarbe wie im App-Icon
+        let primary: Hsla = rgb(0x7c5cff).into();
+        let (muted, border, card_bg) = (theme.muted_foreground, theme.border, theme.secondary);
+        let s = self.stats.summary();
+
+        if s.videos == 0 {
+            return v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .text_color(muted)
+                .child(Icon::new(IconName::ChartColumn).size_8())
+                .child("Noch keine SponsorBlock-Daten")
+                .child(
+                    div()
+                        .text_xs()
+                        .max_w(px(420.))
+                        .text_center()
+                        .child("Sobald du YouTube-Videos mit aktivem SponsorBlock lädst, siehst du hier, wie viel Werbung, Intros & Co. dir erspart geblieben sind."),
+                )
+                .into_any_element();
+        }
+
+        let card = |label: &str, value: String, hint: Option<String>| {
+            v_flex()
+                .flex_1()
+                .min_w(px(150.))
+                .p_3()
+                .gap_1()
+                .rounded_lg()
+                .border_1()
+                .border_color(border)
+                .bg(card_bg)
+                .child(div().text_xs().text_color(muted).child(label.to_string()))
+                .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(value))
+                .when_some(hint, |this, h| this.child(div().text_xs().text_color(muted).child(h)))
+        };
+
+        let first = self.stats.entries.iter().map(|e| e.timestamp).min().unwrap_or(0);
+        let hero = v_flex()
+            .p_5()
+            .gap_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(primary)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(Icon::new(IconName::Clock).text_color(primary))
+                    .child(format!("Gesparte Zeit seit {}", fmt_date(first))),
+            )
+            .child(div().text_3xl().font_weight(FontWeight::BOLD).child(fmt_duration(s.sponsor_total())))
+            .child(div().text_xs().text_color(muted).child(format!(
+                "{} herausgeschnitten  ·  {} als Kapitel markiert (überspringbar)",
+                fmt_duration(s.removed),
+                fmt_duration(s.marked)
+            )));
+
+        let pct = |a: usize, b: usize| if b > 0 { a * 100 / b } else { 0 };
+        let cards = h_flex()
+            .items_stretch()
+            .gap_3()
+            .flex_wrap()
+            .child(card("Videos analysiert", s.videos.to_string(), None))
+            .child(card(
+                "Mit Segmenten",
+                s.videos_with_segments.to_string(),
+                Some(format!("{} % der Videos", pct(s.videos_with_segments, s.videos))),
+            ))
+            .child(card("Segmente", s.segments.to_string(), None))
+            .child(card(
+                "Anteil an Laufzeit",
+                format!("{:.1} %", s.share() * 100.0),
+                Some(format!("von {}", fmt_duration(s.total_duration))),
+            ))
+            .child(card("Letzte 30 Tage", fmt_duration(s.last_30_days), None));
+
+        let max = s.by_category.first().map_or(1.0, |c| c.1).max(1.0);
+        let label_of = |key: &str| {
+            SB_CATEGORIES.iter().find(|(k, _)| *k == key).map_or(key.to_string(), |(_, l)| l.to_string())
+        };
+        let bars = Self::section("Nach Kategorie").children(s.by_category.iter().map(|(cat, secs)| {
+            h_flex()
+                .gap_3()
+                .text_sm()
+                .child(div().w(px(190.)).flex_none().truncate().child(label_of(cat)))
+                .child(
+                    div()
+                        .flex_1()
+                        .h(px(10.))
+                        .rounded_full()
+                        .bg(border)
+                        .child(div().h_full().rounded_full().bg(primary).w(relative((*secs / max) as f32))),
+                )
+                .child(div().w(px(110.)).flex_none().text_right().text_color(muted).child(fmt_duration(*secs)))
+        }));
+
+        let recent = Self::section("Zuletzt").children(self.stats.recent(15).into_iter().map(|e| {
+            let saved = e.sponsor_seconds();
+            let mode = if e.mode == SponsorMode::Remove { "geschnitten" } else { "markiert" };
+            h_flex()
+                .gap_3()
+                .py_1()
+                .text_sm()
+                .border_b_1()
+                .border_color(border)
+                .child(div().w(px(86.)).flex_none().text_xs().text_color(muted).child(fmt_date(e.timestamp)))
+                .child(div().flex_1().min_w_0().truncate().child(if e.title.is_empty() { e.id.clone() } else { e.title.clone() }))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!("{} Segm. · {mode}", e.segments.len())),
+                )
+                .child(div().w(px(110.)).flex_none().text_right().font_weight(FontWeight::MEDIUM).child(fmt_duration(saved)))
+        }));
+
+        let reset = h_flex()
+            .gap_2()
+            .items_center()
+            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(format!("Gespeichert in {}", stats::Stats::path().display())))
+            .when(self.confirm_reset, |this| {
+                this.child(
+                    Button::new("reset-no")
+                        .ghost()
+                        .small()
+                        .label("Abbrechen")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_reset = false;
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                Button::new("reset")
+                    .flex_none()
+                    .small()
+                    .icon(IconName::Trash)
+                    .label(if self.confirm_reset { "Wirklich alles löschen" } else { "Statistik zurücksetzen" })
+                    .when(self.confirm_reset, |b| b.danger())
+                    .when(!self.confirm_reset, |b| b.ghost())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.confirm_reset {
+                            this.stats = stats::Stats::default();
+                            this.stats.save();
+                        }
+                        this.confirm_reset = !this.confirm_reset;
+                        cx.notify();
+                    })),
+            );
+
+        div()
+            .id("stats")
+            .size_full()
+            .overflow_y_scrollbar()
+            .child(
+                v_flex()
+                    .p_6()
+                    .gap_6()
+                    .max_w(px(900.))
+                    .child(hero)
+                    .child(cards)
+                    .child(bars)
+                    .child(recent)
+                    .child(reset),
+            )
+            .into_any_element()
+    }
+
     fn section(title: &str) -> Div {
         v_flex().gap_3().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title.to_string()))
     }
@@ -896,6 +1093,7 @@ impl Render for HyperApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.page {
             Page::Downloads => self.render_downloads(cx).into_any_element(),
+            Page::Stats => self.render_stats(cx).into_any_element(),
             Page::Settings => self.render_settings(cx).into_any_element(),
         };
         v_flex()

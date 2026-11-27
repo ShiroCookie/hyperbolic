@@ -11,6 +11,7 @@ rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 dirs = "7"
+serde_json = "1"
 
 [profile.release]
 opt-level = 3

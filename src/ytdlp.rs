@@ -21,7 +21,55 @@ pub enum Event {
         eta: Option<u64>,
     },
     Phase(String),
-    Finished(Result<Vec<PathBuf>, String>),
+    Finished(Result<Vec<VideoInfo>, String>),
+}
+
+/// Ein SponsorBlock-Segment, wie yt-dlp es in `sponsorblock_chapters` ablegt.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct SbChapter {
+    pub start_time: f64,
+    pub end_time: f64,
+    pub category: String,
+    /// "skip", "poi" (Highlight-Punkt), "mute", …
+    #[serde(rename = "type", default)]
+    pub kind: String,
+}
+
+/// Infos zu einem fertig verarbeiteten Video (eine JSON-Zeile pro Video).
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+pub struct VideoInfo {
+    pub filepath: PathBuf,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub webpage_url: String,
+    #[serde(default)]
+    pub extractor_key: String,
+    /// Dauer NACH evtl. Schnitten
+    pub duration: Option<f64>,
+    /// Fehlt, wenn SponsorBlock aus ist oder die Seite nicht unterstützt wird
+    pub sponsorblock_chapters: Option<Vec<SbChapter>>,
+}
+
+/// Fallback: alte Zeilen bestanden nur aus dem Pfad.
+pub fn parse_info_line(line: &str) -> Option<VideoInfo> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    serde_json::from_str(line).ok().or_else(|| {
+        Some(VideoInfo {
+            filepath: PathBuf::from(line),
+            id: String::new(),
+            title: String::new(),
+            webpage_url: String::new(),
+            extractor_key: String::new(),
+            duration: None,
+            sponsorblock_chapters: None,
+        })
+    })
 }
 
 // ---------------------------------------------------------------- Tools ----
@@ -218,7 +266,11 @@ pub fn build_args(cfg: &Config, quality: Quality, url: &str, print_file: &Path) 
     }
     push(&["--remote-components", "ejs:github"]);
 
-    push(&["--print-to-file", "after_move:filepath", &print_file.to_string_lossy()]);
+    push(&[
+        "--print-to-file",
+        "after_move:%(.{filepath,id,title,webpage_url,extractor_key,duration,sponsorblock_chapters})j",
+        &print_file.to_string_lossy(),
+    ]);
     let tmpl = format!(
         "download:{PROGRESS_PREFIX}%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.title)s"
     );
@@ -326,11 +378,10 @@ pub fn spawn(
         }
         let last_error = err_thread.join().ok().flatten();
         let status = child.wait();
-        let files: Vec<PathBuf> = std::fs::read_to_string(&print_file)
+        let files: Vec<VideoInfo> = std::fs::read_to_string(&print_file)
             .unwrap_or_default()
             .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(PathBuf::from)
+            .filter_map(parse_info_line)
             .collect();
         let _ = std::fs::remove_file(&print_file);
         let result = match status {
@@ -360,6 +411,17 @@ mod tests {
         assert_eq!(ev[1], Event::Progress { fraction: Some(0.25), speed: Some(1024.5), eta: Some(7) });
         let ev = parse_line("HYPDL|downloading|50|NA|NA|NA|NA|NA");
         assert_eq!(ev, vec![Event::Progress { fraction: None, speed: None, eta: None }]);
+    }
+
+    #[test]
+    fn info_line() {
+        let l = r#"{"filepath": "/v/a [x].mkv", "id": "x", "title": "A", "webpage_url": "https://y/x", "extractor_key": "Youtube", "duration": 300.5, "sponsorblock_chapters": [{"start_time": 10, "end_time": 70.5, "category": "sponsor", "title": "Sponsor", "type": "skip", "_categories": [["sponsor", 10, 70.5, "Sponsor"]]}]}"#;
+        let i = parse_info_line(l).unwrap();
+        assert_eq!(i.filepath, PathBuf::from("/v/a [x].mkv"));
+        let ch = i.sponsorblock_chapters.unwrap();
+        assert_eq!(ch[0].end_time - ch[0].start_time, 60.5);
+        assert_eq!(ch[0].kind, "skip");
+        assert_eq!(parse_info_line("/old/path.mkv").unwrap().filepath, PathBuf::from("/old/path.mkv"));
     }
 
     #[test]
@@ -400,8 +462,9 @@ mod live_tests {
                 Event::Finished(r) => {
                     let files = r.expect("download failed");
                     assert_eq!(files.len(), 1);
-                    assert!(files[0].is_file());
-                    assert_eq!(files[0].extension().unwrap(), "mkv");
+                    assert!(files[0].filepath.is_file());
+                    assert_eq!(files[0].filepath.extension().unwrap(), "mkv");
+                    assert_eq!(files[0].extractor_key, "Generic");
                     break;
                 }
                 _ => {}
