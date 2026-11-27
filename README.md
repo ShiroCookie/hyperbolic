@@ -38,7 +38,7 @@ Hyperbolic lehnt solche Anfragen ab.
 **Hyperbolic läuft nicht?** Dann startet das Add-on die App über einen `hyperbolic://`-Link, und der
 Download beginnt automatisch. Beim ersten Mal fragt Firefox, womit der Link geöffnet werden soll:
 *Hyperbolic* wählen und **„Immer erlauben“** anhaken. Dafür muss das AppImage einmal von Hand gestartet
-worden sein. Dabei legt es einen Startmenü-Eintrag an (`~/.local/share/applications/hyperbolic.desktop`)
+worden sein. Dabei legt es einen Desktop-Eintrag an (`~/.local/share/applications/io.github.hyperbolic.desktop`, dient auch dem Taskleisten-Icon unter Wayland; hat ein AppImage-Tool wie Gear Lever schon einen Startmenü-Eintrag angelegt, bleibt dieser unsichtbar, damit nichts doppelt erscheint)
 und registriert sich für `hyperbolic://`. Verschiebst oder aktualisierst du das AppImage, zieht der nächste
 Start den Eintrag nach. Den Status zeigt *Einstellungen → yt-dlp & Werkzeuge*.
 
@@ -76,10 +76,10 @@ chmod +x Hyperbolic-x86_64.AppImage
 ./Hyperbolic-x86_64.AppImage
 ```
 
-Selbst bauen (braucht `rust`, `squashfs-tools`, `librsvg`):
+Selbst bauen (braucht `rust` und `squashfs-tools`):
 
 ```bash
-sudo pacman -S --needed rust squashfs-tools librsvg
+sudo pacman -S --needed rust squashfs-tools
 ```
 
 ```bash

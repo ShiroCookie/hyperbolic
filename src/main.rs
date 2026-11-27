@@ -1277,7 +1277,9 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions { title: Some("Hyperbolic".into()), ..Default::default() }),
-            app_id: Some("io.github.hyperbolic".into()),
+            app_id: Some(launch::APP_ID.into()),
+            // Fenster-Icon für X11/XWayland; unter Wayland kommt es über die .desktop-Datei (App-ID)
+            icon: image::load_from_memory(launch::ICON_PNG).ok().map(|i| std::sync::Arc::new(i.to_rgba8())),
             window_min_size: Some(size(px(640.), px(480.))),
             ..Default::default()
         };
