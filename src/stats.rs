@@ -1,6 +1,6 @@
 //! SponsorBlock-Statistik, lokal gespeichert in ~/.local/share/hyperbolic/stats.json.
 
-use crate::config::SponsorMode;
+use crate::config::{SbAction, SponsorMode};
 use crate::ytdlp::VideoInfo;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -12,6 +12,9 @@ pub struct Segment {
     pub category: String,
     pub start: f64,
     pub end: f64,
+    /// Fehlt bei Einträgen aus alten Versionen (dann gilt `Entry::mode`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<SbAction>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -21,17 +24,19 @@ pub struct Entry {
     pub id: String,
     pub title: String,
     pub url: String,
-    /// Markiert oder herausgeschnitten
-    pub mode: SponsorMode,
+    /// Nur alte Einträge: ein Modus für alle Segmente
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SponsorMode>,
     /// Originallänge des Videos in Sekunden (vor dem Schneiden)
     pub duration: f64,
     pub segments: Vec<Segment>,
 }
 
 impl Entry {
-    /// Erzeugt einen Eintrag – nur für YouTube mit aktivem SponsorBlock.
-    pub fn from_info(info: &VideoInfo, mode: SponsorMode) -> Option<Self> {
-        if mode == SponsorMode::Off || info.extractor_key != "Youtube" {
+    /// Erzeugt einen Eintrag – nur für YouTube und wenn mind. eine Kategorie aktiv ist.
+    /// `action_of` liefert die beim Download eingestellte Aktion je Kategorie.
+    pub fn from_info(info: &VideoInfo, action_of: impl Fn(&str) -> SbAction) -> Option<Self> {
+        if info.extractor_key != "Youtube" || info.sponsorblock_chapters.is_none() {
             return None;
         }
         let segments: Vec<Segment> = info
@@ -41,42 +46,65 @@ impl Entry {
             // Nur echte Zeitabschnitte; "poi" (Highlight) ist bloß ein Punkt
             .filter(|c| c.kind.is_empty() || c.kind == "skip")
             .filter(|c| c.end_time > c.start_time)
-            .map(|c| Segment { category: c.category.clone(), start: c.start_time, end: c.end_time })
+            .filter_map(|c| {
+                let action = action_of(&c.category);
+                (action != SbAction::Ignore).then(|| Segment {
+                    category: c.category.clone(),
+                    start: c.start_time,
+                    end: c.end_time,
+                    action: Some(action),
+                })
+            })
             .collect();
         let mut entry = Entry {
             timestamp: now(),
             id: info.id.clone(),
             title: info.title.clone(),
             url: info.webpage_url.clone(),
-            mode,
+            mode: None,
             duration: info.duration.unwrap_or(0.0),
             segments,
         };
-        // Beim Herausschneiden meldet yt-dlp die *gekürzte* Länge
-        if mode == SponsorMode::Remove {
-            entry.duration += entry.sponsor_seconds();
-        }
+        // Nach dem Schneiden meldet yt-dlp die *gekürzte* Länge
+        entry.duration += entry.seconds(SbAction::Remove);
         Some(entry)
     }
 
-    /// Summe der Segmente; Überlappungen werden nur einmal gezählt.
-    pub fn sponsor_seconds(&self) -> f64 {
-        let mut iv: Vec<(f64, f64)> = self.segments.iter().map(|s| (s.start, s.end)).collect();
-        iv.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut total = 0.0;
-        let mut cur: Option<(f64, f64)> = None;
-        for (s, e) in iv {
-            match cur {
-                Some((cs, ce)) if s <= ce => cur = Some((cs, ce.max(e))),
-                Some((cs, ce)) => {
-                    total += ce - cs;
-                    cur = Some((s, e));
-                }
-                None => cur = Some((s, e)),
-            }
-        }
-        total + cur.map_or(0.0, |(s, e)| e - s)
+    pub fn action(&self, seg: &Segment) -> SbAction {
+        seg.action.or(self.mode.map(SponsorMode::action)).unwrap_or(SbAction::Mark)
     }
+
+    /// Dauer aller Segmente mit dieser Aktion; Überlappungen zählen einmal.
+    pub fn seconds(&self, action: SbAction) -> f64 {
+        union_len(self.segments.iter().filter(|s| self.action(s) == action).map(|s| (s.start, s.end)))
+    }
+
+    /// Gesamte Segmentdauer (geschnitten + markiert), Überlappungen einmal.
+    pub fn sponsor_seconds(&self) -> f64 {
+        union_len(self.segments.iter().map(|s| (s.start, s.end)))
+    }
+
+    pub fn has(&self, action: SbAction) -> bool {
+        self.segments.iter().any(|s| self.action(s) == action)
+    }
+}
+
+fn union_len(iv: impl Iterator<Item = (f64, f64)>) -> f64 {
+    let mut iv: Vec<(f64, f64)> = iv.collect();
+    iv.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut total = 0.0;
+    let mut cur: Option<(f64, f64)> = None;
+    for (s, e) in iv {
+        match cur {
+            Some((cs, ce)) if s <= ce => cur = Some((cs, ce.max(e))),
+            Some((cs, ce)) => {
+                total += ce - cs;
+                cur = Some((s, e));
+            }
+            None => cur = Some((s, e)),
+        }
+    }
+    total + cur.map_or(0.0, |(s, e)| e - s)
 }
 
 pub fn now() -> u64 {
@@ -156,18 +184,16 @@ impl Stats {
         let mut cats: BTreeMap<String, f64> = BTreeMap::new();
         let month_ago = now().saturating_sub(30 * 24 * 3600);
         for e in &self.entries {
-            let secs = e.sponsor_seconds();
+            let (removed, marked) = (e.seconds(SbAction::Remove), e.seconds(SbAction::Mark));
             if !e.segments.is_empty() {
                 s.videos_with_segments += 1;
             }
             s.segments += e.segments.len();
             s.total_duration += e.duration;
-            match e.mode {
-                SponsorMode::Remove => s.removed += secs,
-                _ => s.marked += secs,
-            }
+            s.removed += removed;
+            s.marked += marked;
             if e.timestamp >= month_ago {
-                s.last_30_days += secs;
+                s.last_30_days += removed + marked;
             }
             for seg in &e.segments {
                 *cats.entry(seg.category.clone()).or_default() += seg.end - seg.start;
@@ -237,39 +263,64 @@ mod tests {
         }
     }
 
+    fn actions(cat: &str) -> SbAction {
+        match cat {
+            "sponsor" | "selfpromo" => SbAction::Remove,
+            "intro" | "poi_highlight" => SbAction::Mark,
+            _ => SbAction::Ignore,
+        }
+    }
+
     #[test]
-    fn overlap_counted_once_and_poi_ignored() {
-        let i = info("a", 600.0, vec![ch("sponsor", 10.0, 70.0, "skip"), ch("selfpromo", 60.0, 100.0, "skip"), ch("poi_highlight", 200.0, 201.0, "poi")]);
-        let e = Entry::from_info(&i, SponsorMode::Mark).unwrap();
-        assert_eq!(e.segments.len(), 2);
-        assert_eq!(e.sponsor_seconds(), 90.0);
+    fn overlap_counted_once_poi_and_ignored_skipped() {
+        let i = info(
+            "a",
+            510.0,
+            vec![
+                ch("sponsor", 10.0, 70.0, "skip"),
+                ch("selfpromo", 60.0, 100.0, "skip"),
+                ch("poi_highlight", 200.0, 201.0, "poi"),
+                ch("filler", 300.0, 400.0, "skip"),
+                ch("intro", 0.0, 5.0, "skip"),
+            ],
+        );
+        let e = Entry::from_info(&i, actions).unwrap();
+        assert_eq!(e.segments.len(), 3);
+        assert_eq!(e.seconds(SbAction::Remove), 90.0);
+        assert_eq!(e.seconds(SbAction::Mark), 5.0);
+        // 510 s gekürzte Länge + 90 s geschnitten
         assert_eq!(e.duration, 600.0);
     }
 
     #[test]
-    fn remove_restores_original_duration_and_summary() {
+    fn mixed_summary_and_redownload() {
         let mut st = Stats::default();
-        st.record(Entry::from_info(&info("a", 510.0, vec![ch("sponsor", 10.0, 100.0, "skip")]), SponsorMode::Remove).unwrap());
-        st.record(Entry::from_info(&info("b", 300.0, vec![ch("intro", 0.0, 30.0, "skip")]), SponsorMode::Mark).unwrap());
-        st.record(Entry::from_info(&info("c", 300.0, vec![]), SponsorMode::Mark).unwrap());
-        // Erneuter Download ersetzt den alten Eintrag
-        st.record(Entry::from_info(&info("b", 300.0, vec![ch("intro", 0.0, 30.0, "skip")]), SponsorMode::Mark).unwrap());
+        st.record(Entry::from_info(&info("a", 510.0, vec![ch("sponsor", 10.0, 100.0, "skip"), ch("intro", 0.0, 8.0, "skip")]), actions).unwrap());
+        st.record(Entry::from_info(&info("b", 300.0, vec![ch("intro", 0.0, 30.0, "skip")]), actions).unwrap());
+        st.record(Entry::from_info(&info("c", 300.0, vec![]), actions).unwrap());
+        st.record(Entry::from_info(&info("b", 300.0, vec![ch("intro", 0.0, 30.0, "skip")]), actions).unwrap());
         let s = st.summary();
         assert_eq!(s.videos, 3);
         assert_eq!(s.videos_with_segments, 2);
         assert_eq!(s.removed, 90.0);
-        assert_eq!(s.marked, 30.0);
+        assert_eq!(s.marked, 38.0);
         assert_eq!(s.total_duration, 1200.0);
         assert_eq!(s.by_category[0], ("sponsor".to_string(), 90.0));
         assert_eq!(st.recent(10).len(), 2);
     }
 
     #[test]
-    fn non_youtube_and_off_are_skipped() {
+    fn non_youtube_skipped() {
         let mut i = info("a", 100.0, vec![]);
-        assert!(Entry::from_info(&i, SponsorMode::Off).is_none());
         i.extractor_key = "Vimeo".into();
-        assert!(Entry::from_info(&i, SponsorMode::Mark).is_none());
+        assert!(Entry::from_info(&i, actions).is_none());
+    }
+
+    #[test]
+    fn reads_old_entries() {
+        let old = r#"{"entries":[{"timestamp":1,"id":"x","title":"t","url":"","mode":"Remove","duration":100,"segments":[{"category":"sponsor","start":0,"end":20}]}]}"#;
+        let st: Stats = serde_json::from_str(old).unwrap();
+        assert_eq!(st.summary().removed, 20.0);
     }
 
     #[test]

@@ -10,11 +10,12 @@ Die eigentliche Arbeit machen **yt-dlp** und **ffmpeg**.
 - **Immer beste Qualität** (`bv*+ba/b`). In den Einstellungen lässt sich der Standard auf 4K, 1440p, 1080p, 720p, 480p oder Nur-Audio ändern. Für einzelne Downloads kann man oben neben dem Link-Feld eine andere Qualität wählen.
 - **Ein Zielordner** für alles, einstellbar unter Einstellungen → Zielordner.
 - **Kein Neu-Rendern**: Video und Audio werden nur zusammengeführt bzw. umgepackt (Standard MKV, wahlweise MP4).
-- **SponsorBlock**
-  - *Als Kapitel markieren* (Standard): Segmente werden zu Kapiteln, es geht nichts verloren.
-  - *Herausschneiden*: ffmpeg schneidet per Stream-Copy. Das ist schnell und verlustfrei, der Schnitt landet aber am nächsten Keyframe.
+- **SponsorBlock**: Für jede Kategorie (Sponsor, Eigenwerbung, Abo-Aufrufe, Intro, Outro, Vorschau, Hook, Füller, Nicht-Musik) wählst du einzeln:
+  - *Ignorieren*: Es passiert nichts.
+  - *Markieren*: Der Abschnitt wird zu einem Kapitel, es geht nichts verloren.
+  - *Schneiden*: ffmpeg entfernt den Abschnitt per Stream-Copy. Das ist schnell, verlustfrei und ohne Neu-Rendern. Der Schnitt landet am nächsten Keyframe.
+  - Standard: Sponsor, Eigenwerbung und Abo-Aufrufe werden geschnitten, Intro, Outro und Vorschau markiert, der Rest ignoriert.
   - Optional *exakte Schnitte*. Dafür wird das Video neu kodiert, das ist langsam.
-  - Die Kategorien (Sponsor, Eigenwerbung, Intro, Outro, …) lassen sich einzeln auswählen.
 - **SponsorBlock-Statistik** (Tab *Statistik*): zeigt die gesparte Zeit (herausgeschnitten und als Kapitel markiert), den Werbeanteil an der Laufzeit, eine Aufteilung nach Kategorien und die letzten Videos. Die Daten bleiben lokal in `~/.local/share/hyperbolic/stats.json`. Lädst du ein Video erneut, wird es nicht doppelt gezählt.
 - Metadaten, Thumbnail, Kapitel und Untertitel einbetten, Cookies aus dem Browser übernehmen, parallele Downloads, Playlists.
 - Abbrechen, Wiederholen, Datei öffnen, Ordner zeigen.

@@ -1,7 +1,7 @@
 //! Alles rund um yt-dlp: Binary finden, Argumente bauen, Prozess starten,
 //! Ausgabe parsen. Bewusst ohne GUI-Abhängigkeiten, damit es testbar bleibt.
 
-use crate::config::{Config, Quality, SponsorMode};
+use crate::config::{Config, Quality, SbAction};
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -240,19 +240,17 @@ pub fn build_args(cfg: &Config, quality: Quality, url: &str, print_file: &Path) 
     }
 
     // ---- SponsorBlock ----
-    let cats = cfg.sponsor_categories.join(",");
-    if !cats.is_empty() {
-        match cfg.sponsor_mode {
-            SponsorMode::Off => {}
-            SponsorMode::Mark => push(&["--sponsorblock-mark", &cats]),
-            SponsorMode::Remove => {
-                push(&["--sponsorblock-remove", &cats]);
-                // Ohne diese Option schneidet ffmpeg per Stream-Copy (schnell,
-                // kein Qualitätsverlust, Schnitt am nächsten Keyframe).
-                if cfg.sponsor_precise_cuts {
-                    push(&["--force-keyframes-at-cuts"]);
-                }
-            }
+    let mark = cfg.sb_categories(SbAction::Mark).join(",");
+    let remove = cfg.sb_categories(SbAction::Remove).join(",");
+    if !mark.is_empty() {
+        push(&["--sponsorblock-mark", &mark]);
+    }
+    if !remove.is_empty() {
+        push(&["--sponsorblock-remove", &remove]);
+        // Ohne diese Option schneidet ffmpeg per Stream-Copy (schnell,
+        // kein Qualitätsverlust, Schnitt am nächsten Keyframe).
+        if cfg.sponsor_precise_cuts {
+            push(&["--force-keyframes-at-cuts"]);
         }
     }
 
@@ -430,7 +428,9 @@ mod tests {
         let a = build_args(&cfg, Quality::Best, "https://x", Path::new("/tmp/p"));
         let i = a.iter().position(|s| s == "-f").unwrap();
         assert_eq!(a[i + 1], "bv*+ba/b");
-        assert!(a.contains(&"--sponsorblock-mark".to_string()));
+        let arg = |k: &str| a.iter().position(|s| s == k).map(|i| a[i + 1].clone());
+        assert_eq!(arg("--sponsorblock-remove").unwrap(), "sponsor,selfpromo,interaction");
+        assert_eq!(arg("--sponsorblock-mark").unwrap(), "intro,outro,preview");
         assert!(!a.contains(&"--force-keyframes-at-cuts".to_string()));
         assert_eq!(&a[a.len() - 2..], ["--", "https://x"]);
     }

@@ -1,6 +1,7 @@
 //! Persistente Einstellungen (~/.config/hyperbolic/config.toml).
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -87,6 +88,29 @@ impl Container {
     }
 }
 
+/// Was mit einer SponsorBlock-Kategorie passieren soll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SbAction {
+    #[default]
+    Ignore,
+    /// Als Kapitel markieren (nichts wird geschnitten)
+    Mark,
+    /// Herausschneiden (ffmpeg Stream-Copy, kein Neu-Rendern)
+    Remove,
+}
+
+impl SbAction {
+    pub const ALL: [SbAction; 3] = [SbAction::Ignore, SbAction::Mark, SbAction::Remove];
+    pub fn label(self) -> &'static str {
+        match self {
+            SbAction::Ignore => "Ignorieren",
+            SbAction::Mark => "Markieren",
+            SbAction::Remove => "Schneiden",
+        }
+    }
+}
+
+/// Alter, globaler Modus – nur noch zum Übernehmen alter Einstellungen/Statistiken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SponsorMode {
     Off,
@@ -98,12 +122,11 @@ pub enum SponsorMode {
 }
 
 impl SponsorMode {
-    pub const ALL: [SponsorMode; 3] = [SponsorMode::Off, SponsorMode::Mark, SponsorMode::Remove];
-    pub fn label(self) -> &'static str {
+    pub fn action(self) -> SbAction {
         match self {
-            SponsorMode::Off => "Aus",
-            SponsorMode::Mark => "Als Kapitel markieren",
-            SponsorMode::Remove => "Herausschneiden",
+            SponsorMode::Off => SbAction::Ignore,
+            SponsorMode::Mark => SbAction::Mark,
+            SponsorMode::Remove => SbAction::Remove,
         }
     }
 }
@@ -131,8 +154,8 @@ pub struct Config {
     pub output_dir: PathBuf,
     pub quality: Quality,
     pub container: Container,
-    pub sponsor_mode: SponsorMode,
-    pub sponsor_categories: Vec<String>,
+    /// Kategorie (yt-dlp-Name) -> Aktion; fehlende Kategorien = ignorieren
+    pub sponsor_actions: BTreeMap<String, SbAction>,
     /// Exakte Schnitte: erzwingt Keyframes an den Schnittstellen = Neukodierung (langsam)
     pub sponsor_precise_cuts: bool,
     pub embed_metadata: bool,
@@ -160,8 +183,17 @@ impl Default for Config {
             output_dir,
             quality: Quality::Best,
             container: Container::Mkv,
-            sponsor_mode: SponsorMode::Mark,
-            sponsor_categories: vec!["sponsor".into(), "selfpromo".into(), "interaction".into()],
+            sponsor_actions: [
+                ("sponsor", SbAction::Remove),
+                ("selfpromo", SbAction::Remove),
+                ("interaction", SbAction::Remove),
+                ("intro", SbAction::Mark),
+                ("outro", SbAction::Mark),
+                ("preview", SbAction::Mark),
+            ]
+            .into_iter()
+            .map(|(k, a)| (k.to_string(), a))
+            .collect(),
             sponsor_precise_cuts: false,
             embed_metadata: true,
             embed_thumbnail: true,
@@ -189,8 +221,36 @@ impl Config {
     pub fn load() -> Self {
         std::fs::read_to_string(Self::path())
             .ok()
-            .and_then(|s| toml::from_str(&s).ok())
+            .and_then(|s| Self::parse(&s))
             .unwrap_or_default()
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let mut cfg: Config = toml::from_str(text).ok()?;
+        // Alte Versionen: ein Modus für alle angehakten Kategorien
+        #[derive(Deserialize)]
+        struct Legacy {
+            sponsor_actions: Option<toml::Value>,
+            sponsor_mode: Option<SponsorMode>,
+            sponsor_categories: Option<Vec<String>>,
+        }
+        if let Ok(Legacy { sponsor_actions: None, sponsor_mode: Some(mode), sponsor_categories }) = toml::from_str(text) {
+            cfg.sponsor_actions = sponsor_categories
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| (c, mode.action()))
+                .collect();
+        }
+        Some(cfg)
+    }
+
+    pub fn sb_action(&self, category: &str) -> SbAction {
+        self.sponsor_actions.get(category).copied().unwrap_or_default()
+    }
+
+    /// Kategorien mit der gegebenen Aktion, in fester Reihenfolge
+    pub fn sb_categories(&self, action: SbAction) -> Vec<&'static str> {
+        SB_CATEGORIES.iter().map(|(k, _)| *k).filter(|k| self.sb_action(k) == action).collect()
     }
 
     pub fn save(&self) {
@@ -201,5 +261,28 @@ impl Config {
         if let Ok(s) = toml::to_string_pretty(self) {
             let _ = std::fs::write(path, s);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_old_global_mode() {
+        let cfg = Config::parse("sponsor_mode = \"Remove\"\nsponsor_categories = [\"sponsor\", \"intro\"]\n").unwrap();
+        assert_eq!(cfg.sb_categories(SbAction::Remove), ["sponsor", "intro"]);
+        assert!(cfg.sb_categories(SbAction::Mark).is_empty());
+        let cfg = Config::parse("sponsor_mode = \"Off\"\nsponsor_categories = [\"sponsor\"]\n").unwrap();
+        assert!(cfg.sb_categories(SbAction::Remove).is_empty());
+    }
+
+    #[test]
+    fn new_format_roundtrip() {
+        let mut cfg = Config::default();
+        cfg.sponsor_actions.insert("filler".into(), SbAction::Mark);
+        let back = Config::parse(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(back.sponsor_actions, cfg.sponsor_actions);
+        assert_eq!(back.sb_categories(SbAction::Remove), ["sponsor", "selfpromo", "interaction"]);
     }
 }

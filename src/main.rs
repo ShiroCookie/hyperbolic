@@ -2,7 +2,8 @@ mod config;
 mod stats;
 mod ytdlp;
 
-use config::{COOKIE_BROWSERS, Config, Container, Quality, SB_CATEGORIES, SponsorMode};
+use config::{COOKIE_BROWSERS, Config, Container, Quality, SB_CATEGORIES, SbAction};
+use std::collections::BTreeMap;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::*;
 use gpui_kit::component::checkbox::Checkbox;
@@ -15,6 +16,7 @@ use gpui_kit::component::*;
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 use ytdlp::{Event, ToolStatus};
@@ -49,8 +51,8 @@ struct Job {
     phase: String,
     files: Vec<PathBuf>,
     pid: Option<u32>,
-    /// SponsorBlock-Modus beim Start (für die Statistik)
-    sponsor_mode: SponsorMode,
+    /// SponsorBlock-Einstellungen beim Start (für die Statistik)
+    sb_actions: BTreeMap<String, SbAction>,
 }
 
 struct HyperApp {
@@ -74,12 +76,26 @@ struct HyperApp {
     ytdlp_input: Entity<InputState>,
     quality_select: Choice,
     container_select: Choice,
-    sponsor_select: Choice,
     parallel_select: Choice,
     cookies_select: Choice,
 
     _subs: Vec<Subscription>,
     _poll: Task<()>,
+}
+
+fn sb_hint(category: &str) -> &'static str {
+    match category {
+        "sponsor" => "Bezahlte Werbung im Video",
+        "selfpromo" => "Eigene Produkte, Merch, Patreon",
+        "interaction" => "„Abonniert, liked, Glocke …“",
+        "intro" => "Intro-Animation ohne Inhalt",
+        "outro" => "Endcards, Abspann",
+        "preview" => "„Heute im Video …“, Rückblick",
+        "hook" => "Teaser am Anfang",
+        "filler" => "Off-Topic, Abschweifungen",
+        "music_offtopic" => "Bei Musik: alles, was keine Musik ist",
+        _ => "",
+    }
 }
 
 fn choice(labels: &[&str], selected: usize, window: &mut Window, cx: &mut Context<HyperApp>) -> Choice {
@@ -130,8 +146,6 @@ impl HyperApp {
         let quality_select = choice(&q_labels, index_of(&Quality::ALL, &cfg.quality), window, cx);
         let c_labels: Vec<&str> = Container::ALL.iter().map(|c| c.label()).collect();
         let container_select = choice(&c_labels, index_of(&Container::ALL, &cfg.container), window, cx);
-        let s_labels: Vec<&str> = SponsorMode::ALL.iter().map(|s| s.label()).collect();
-        let sponsor_select = choice(&s_labels, index_of(&SponsorMode::ALL, &cfg.sponsor_mode), window, cx);
         let parallel_select = choice(&["1", "2", "3", "4", "6"], index_of(&[1, 2, 3, 4, 6], &cfg.max_parallel), window, cx);
         let b_labels: Vec<&str> = COOKIE_BROWSERS.iter().map(|b| if b.is_empty() { "Keine" } else { b }).collect();
         let cookies_select = choice(&b_labels, index_of(&COOKIE_BROWSERS, &cfg.cookies_browser.as_str()), window, cx);
@@ -160,10 +174,9 @@ impl HyperApp {
             }));
         }
         // Auswahlfelder
-        let selects: [(&Choice, fn(&mut Config, usize)); 5] = [
+        let selects: [(&Choice, fn(&mut Config, usize)); 4] = [
             (&quality_select, |c, i| c.quality = Quality::ALL[i]),
             (&container_select, |c, i| c.container = Container::ALL[i]),
-            (&sponsor_select, |c, i| c.sponsor_mode = SponsorMode::ALL[i]),
             (&parallel_select, |c, i| c.max_parallel = [1, 2, 3, 4, 6][i]),
             (&cookies_select, |c, i| c.cookies_browser = COOKIE_BROWSERS[i].to_string()),
         ];
@@ -207,7 +220,6 @@ impl HyperApp {
             ytdlp_input,
             quality_select,
             container_select,
-            sponsor_select,
             parallel_select,
             cookies_select,
             _subs: subs,
@@ -274,7 +286,7 @@ impl HyperApp {
                 phase: "Wartet…".into(),
                 files: vec![],
                 pid: None,
-                sponsor_mode: self.cfg.sponsor_mode,
+                sb_actions: self.cfg.sponsor_actions.clone(),
             });
             self.next_id += 1;
             n += 1;
@@ -323,7 +335,7 @@ impl HyperApp {
         match ytdlp::spawn(&bin, args, print_file, id, tx) {
             Ok(pid) => {
                 job.pid = Some(pid);
-                job.sponsor_mode = cfg.sponsor_mode;
+                job.sb_actions = cfg.sponsor_actions.clone();
                 job.state = JobState::Running;
                 job.phase = "Starte…".into();
             }
@@ -358,7 +370,7 @@ impl HyperApp {
                                 job.fraction = Some(1.0);
                                 let mut recorded = false;
                                 for info in &infos {
-                                    if let Some(entry) = stats::Entry::from_info(info, job.sponsor_mode) {
+                                    if let Some(entry) = stats::Entry::from_info(info, |c| job.sb_actions.get(c).copied().unwrap_or_default()) {
                                         self.stats.record(entry);
                                         recorded = true;
                                     }
@@ -456,9 +468,12 @@ impl HyperApp {
 
     fn render_downloads(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let sb = match self.cfg.sponsor_mode {
-            SponsorMode::Off => "aus".to_string(),
-            m => m.label().to_string(),
+        let (n_rm, n_mk) = (self.cfg.sb_categories(SbAction::Remove).len(), self.cfg.sb_categories(SbAction::Mark).len());
+        let sb = match (n_rm, n_mk) {
+            (0, 0) => "aus".to_string(),
+            (r, 0) => format!("{r} Kat. schneiden"),
+            (0, m) => format!("{m} Kat. markieren"),
+            (r, m) => format!("{r} Kat. schneiden, {m} markieren"),
         };
         let has_finished = self.jobs.iter().any(|j| !matches!(j.state, JobState::Running | JobState::Queued));
 
@@ -800,7 +815,11 @@ impl HyperApp {
 
         let recent = Self::section("Zuletzt").children(self.stats.recent(15).into_iter().map(|e| {
             let saved = e.sponsor_seconds();
-            let mode = if e.mode == SponsorMode::Remove { "geschnitten" } else { "markiert" };
+            let mode = match (e.has(SbAction::Remove), e.has(SbAction::Mark)) {
+                (true, true) => "geschnitten + markiert",
+                (true, false) => "geschnitten",
+                _ => "markiert",
+            };
             h_flex()
                 .gap_3()
                 .py_1()
@@ -981,29 +1000,66 @@ impl HyperApp {
             ));
 
         // ---- SponsorBlock ----
+        let segmented = |id: (&'static str, usize), current: Option<SbAction>, on: Rc<dyn Fn(SbAction, &mut App)>| {
+            let mut row = h_flex().gap_1();
+            for (i, a) in SbAction::ALL.into_iter().enumerate() {
+                let on = on.clone();
+                let b = Button::new((id.0, id.1 * 10 + i)).small().label(a.label());
+                let b = match (current == Some(a), a) {
+                    (true, SbAction::Remove) => b.danger(),
+                    (true, SbAction::Mark) => b.primary(),
+                    (true, SbAction::Ignore) => b.outline(),
+                    (false, _) => b.ghost(),
+                };
+                row = row.child(b.on_click(move |_, _, cx| on(a, cx)));
+            }
+            row
+        };
+        let this = cx.entity();
+        let set_all = {
+            let this = this.clone();
+            Rc::new(move |a: SbAction, cx: &mut App| {
+                this.update(cx, |app, cx| {
+                    for (k, _) in SB_CATEGORIES {
+                        app.cfg.sponsor_actions.insert(k.to_string(), a);
+                    }
+                    app.cfg.save();
+                    cx.notify();
+                })
+            }) as Rc<dyn Fn(SbAction, &mut App)>
+        };
         let mut cats = v_flex().gap_2();
         for (i, (key, label)) in SB_CATEGORIES.iter().enumerate() {
-            let key = key.to_string();
-            let checked = self.cfg.sponsor_categories.contains(&key);
-            cats = cats.child(Checkbox::new(("sb", i)).label(*label).checked(checked).on_click(cx.listener(
-                move |this, v: &bool, _, cx| {
-                    this.cfg.sponsor_categories.retain(|c| c != &key);
-                    if *v {
-                        this.cfg.sponsor_categories.push(key.clone());
-                    }
-                    this.cfg.save();
+            let this = this.clone();
+            let on = Rc::new(move |a: SbAction, cx: &mut App| {
+                this.update(cx, |app, cx| {
+                    app.cfg.sponsor_actions.insert(key.to_string(), a);
+                    app.cfg.save();
                     cx.notify();
-                },
-            )));
+                })
+            });
+            cats = cats.child(
+                h_flex()
+                    .gap_4()
+                    .child(
+                        v_flex()
+                            .w(px(260.))
+                            .flex_none()
+                            .child(div().text_sm().child(*label))
+                            .child(div().text_xs().text_color(muted).child(sb_hint(key))),
+                    )
+                    .child(segmented(("sb", i), Some(self.cfg.sb_action(key)), on)),
+            );
         }
         let sponsor = Self::section("SponsorBlock")
-            .child(Self::row(
-                "Modus",
-                Some("Markieren: Segmente werden Kapitel, nichts geht verloren. Herausschneiden: ffmpeg schneidet per Stream-Copy (schnell, kein Neu-Rendern)."),
-                div().w(px(240.)).child(Select::new(&self.sponsor_select)),
-                muted,
-            ))
-            .child(Self::row("Kategorien", None, cats, muted))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Pro Kategorie: Ignorieren = nichts passiert · Markieren = wird ein Kapitel, nichts geht verloren · Schneiden = ffmpeg entfernt den Teil per Stream-Copy (schnell, kein Neu-Rendern)."),
+            )
+            .child(Self::row("Alle auf einmal", None, segmented(("sball", 0), None, set_all), muted))
+            .child(cats)
             .child(Self::row(
                 "Exakte Schnitte",
                 Some("Nur beim Herausschneiden. Erzwingt Keyframes = Video wird neu kodiert (langsam). Aus: Schnitt am nächsten Keyframe, meist <1–2 s Abweichung."),
