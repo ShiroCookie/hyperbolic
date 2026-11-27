@@ -1,0 +1,62 @@
+name: Release AppImage
+
+on:
+  push:
+    tags: ["v*"]
+  # Manuell starten = Testbuild, AppImage landet nur als Artefakt am Lauf
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  appimage:
+    # Ubuntu 24.04 (glibc 2.39) – läuft auf CachyOS/Arch und allen aktuellen Distros
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Systempakete
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
+            libfontconfig1-dev libfreetype-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev \
+            libxcb-randr0-dev libxcb-xfixes0-dev libxcb-shape0-dev libasound2-dev \
+            libzstd-dev libssl-dev squashfs-tools librsvg2-bin
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Tests
+        run: cargo test --release
+
+      - name: AppImage bauen
+        run: ./build-appimage.sh
+
+      - name: Versionsnamen setzen
+        id: name
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then V="$GITHUB_REF_NAME"; else V="dev-${GITHUB_SHA::7}"; fi
+          F="Hyperbolic-${V}-x86_64.AppImage"
+          mv Hyperbolic-x86_64.AppImage "$F"
+          sha256sum "$F" > "$F.sha256"
+          echo "file=$F" >> "$GITHUB_OUTPUT"
+
+      - name: Als Artefakt hochladen
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.name.outputs.file }}
+          path: |
+            ${{ steps.name.outputs.file }}
+            ${{ steps.name.outputs.file }}.sha256
+
+      - name: GitHub Release erstellen
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            "${{ steps.name.outputs.file }}" "${{ steps.name.outputs.file }}.sha256" \
+            --title "Hyperbolic $GITHUB_REF_NAME" --generate-notes

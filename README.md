@@ -55,6 +55,18 @@ Mit `BUNDLE_YTDLP=1 ./build-appimage.sh` wird yt-dlp mit ins AppImage gepackt.
 
 Die Einstellungen liegen in `~/.config/hyperbolic/config.toml`.
 
+### Automatische Releases
+
+GitHub Actions (`.github/workflows/release.yml`) baut das AppImage bei jedem Versions-Tag und
+hängt es samt SHA256-Prüfsumme an ein GitHub Release:
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+Unter *Actions → Release AppImage → Run workflow* lässt sich auch ein Testbuild ohne Release
+starten. Das AppImage hängt dann als Artefakt am Lauf.
+
 ## Entwicklung
 
 ```bash
