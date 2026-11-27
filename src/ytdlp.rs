@@ -376,11 +376,15 @@ pub fn spawn(
         }
         let last_error = err_thread.join().ok().flatten();
         let status = child.wait();
-        let files: Vec<VideoInfo> = std::fs::read_to_string(&print_file)
+        let mut files: Vec<VideoInfo> = std::fs::read_to_string(&print_file)
             .unwrap_or_default()
             .lines()
             .filter_map(parse_info_line)
             .collect();
+        // Direkte Datei-Links o. Ä.: Länge fehlt -> an der fertigen Datei messen
+        for f in files.iter_mut().filter(|f| f.duration.is_none_or(|d| d <= 0.0)) {
+            f.duration = probe_duration(&f.filepath);
+        }
         let _ = std::fs::remove_file(&print_file);
         let result = match status {
             // --ignore-errors: Exit-Code 1, wenn bei Playlists einzelne Videos scheitern
@@ -391,6 +395,17 @@ pub fn spawn(
         let _ = tx.send((job_id, Event::Finished(result)));
     });
     Ok(pid)
+}
+
+/// Länge einer Mediendatei per ffprobe (Teil von ffmpeg).
+pub fn probe_duration(file: &Path) -> Option<f64> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1"])
+        .arg(file)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    num(&String::from_utf8_lossy(&out.stdout)).filter(|d| *d > 0.0)
 }
 
 /// Bricht einen Download ab (ganze Prozessgruppe, inkl. ffmpeg).
@@ -465,6 +480,8 @@ mod live_tests {
                     assert!(files[0].filepath.is_file());
                     assert_eq!(files[0].filepath.extension().unwrap(), "mkv");
                     assert_eq!(files[0].extractor_key, "Generic");
+                    // Direkter Link: Länge kommt per ffprobe
+                    assert!((files[0].duration.unwrap() - 20.0).abs() < 0.5);
                     break;
                 }
                 _ => {}

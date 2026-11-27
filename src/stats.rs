@@ -113,7 +113,51 @@ pub fn now() -> u64 {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Stats {
+    /// SponsorBlock-Auswertung (pro Video, erneute Downloads ersetzen den alten Eintrag)
+    #[serde(default)]
     pub entries: Vec<Entry>,
+    /// Jeder abgeschlossene Download (alle Seiten), für Gesamtlänge und Datenmenge
+    #[serde(default)]
+    pub downloads: Vec<Download>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Download {
+    pub timestamp: u64,
+    pub id: String,
+    pub title: String,
+    /// yt-dlp-Extractor, z. B. "Youtube", "Vimeo", "Generic"
+    pub site: String,
+    /// Länge der gespeicherten Datei in Sekunden (nach evtl. Schnitten)
+    pub duration: f64,
+    /// Größe der fertigen Datei auf der Platte
+    pub bytes: u64,
+}
+
+impl Download {
+    pub fn from_info(info: &VideoInfo) -> Self {
+        Download {
+            timestamp: now(),
+            id: info.id.clone(),
+            title: info.title.clone(),
+            site: info.extractor_key.clone(),
+            duration: info.duration.unwrap_or(0.0),
+            bytes: std::fs::metadata(&info.filepath).map_or(0, |m| m.len()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DownloadSummary {
+    pub count: usize,
+    pub duration: f64,
+    pub bytes: u64,
+    pub first: Option<u64>,
+    pub last_30_count: usize,
+    pub last_30_duration: f64,
+    pub last_30_bytes: u64,
+    /// Seite -> (Anzahl, Bytes), nach Bytes absteigend
+    pub by_site: Vec<(String, usize, u64)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -179,6 +223,29 @@ impl Stats {
         self.entries.push(entry);
     }
 
+    pub fn download_summary(&self) -> DownloadSummary {
+        let mut d = DownloadSummary { count: self.downloads.len(), ..Default::default() };
+        let month_ago = now().saturating_sub(30 * 24 * 3600);
+        let mut sites: BTreeMap<String, (usize, u64)> = BTreeMap::new();
+        for dl in &self.downloads {
+            d.duration += dl.duration;
+            d.bytes += dl.bytes;
+            d.first = Some(d.first.map_or(dl.timestamp, |f| f.min(dl.timestamp)));
+            if dl.timestamp >= month_ago {
+                d.last_30_count += 1;
+                d.last_30_duration += dl.duration;
+                d.last_30_bytes += dl.bytes;
+            }
+            let site = if dl.site.is_empty() { "Sonstige".to_string() } else { dl.site.clone() };
+            let e = sites.entry(site).or_default();
+            e.0 += 1;
+            e.1 += dl.bytes;
+        }
+        d.by_site = sites.into_iter().map(|(k, (n, b))| (k, n, b)).collect();
+        d.by_site.sort_by(|a, b| b.2.cmp(&a.2));
+        d
+    }
+
     pub fn summary(&self) -> Summary {
         let mut s = Summary { videos: self.entries.len(), ..Default::default() };
         let mut cats: BTreeMap<String, f64> = BTreeMap::new();
@@ -224,6 +291,22 @@ pub fn fmt_duration(secs: f64) -> String {
     } else {
         format!("{sec} s")
     }
+}
+
+/// "1,4 GB", "350 MB" (Dezimal-Einheiten wie im Dateimanager)
+pub fn fmt_bytes(b: u64) -> String {
+    let b = b as f64;
+    let (v, unit) = if b >= 1e12 {
+        (b / 1e12, "TB")
+    } else if b >= 1e9 {
+        (b / 1e9, "GB")
+    } else if b >= 1e6 {
+        (b / 1e6, "MB")
+    } else {
+        (b / 1e3, "KB")
+    };
+    let s = if v >= 100.0 { format!("{v:.0}") } else { format!("{v:.1}") };
+    format!("{} {unit}", s.replace('.', ","))
 }
 
 /// Unix-Zeit -> "27.11.2026" (UTC, ohne Zusatz-Crate)
@@ -324,7 +407,25 @@ mod tests {
     }
 
     #[test]
+    fn download_totals() {
+        let mut st: Stats = serde_json::from_str(r#"{"entries":[]}"#).unwrap();
+        assert!(st.downloads.is_empty());
+        for (site, dur, bytes) in [("Youtube", 600.0, 500_000_000), ("Youtube", 300.0, 250_000_000), ("Vimeo", 60.0, 1_000_000_000)] {
+            st.downloads.push(Download { timestamp: now(), id: "x".into(), title: "t".into(), site: site.into(), duration: dur, bytes });
+        }
+        let d = st.download_summary();
+        assert_eq!(d.count, 3);
+        assert_eq!(d.duration, 960.0);
+        assert_eq!(d.bytes, 1_750_000_000);
+        assert_eq!(d.last_30_count, 3);
+        assert_eq!(d.by_site[0], ("Vimeo".to_string(), 1, 1_000_000_000));
+        assert_eq!(d.by_site[1], ("Youtube".to_string(), 2, 750_000_000));
+    }
+
+    #[test]
     fn formatting() {
+        assert_eq!(fmt_bytes(1_750_000_000), "1,8 GB");
+        assert_eq!(fmt_bytes(350_000_000), "350 MB");
         assert_eq!(fmt_duration(8040.0), "2 h 14 min");
         assert_eq!(fmt_duration(200.0), "3 min 20 s");
         assert_eq!(fmt_date(1_795_744_800), "27.11.2026");

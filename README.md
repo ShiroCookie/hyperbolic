@@ -16,7 +16,9 @@ Die eigentliche Arbeit machen **yt-dlp** und **ffmpeg**.
   - *Schneiden*: ffmpeg entfernt den Abschnitt per Stream-Copy. Das ist schnell, verlustfrei und ohne Neu-Rendern. Der Schnitt landet am nächsten Keyframe.
   - Standard: Sponsor, Eigenwerbung und Abo-Aufrufe werden geschnitten, Intro, Outro und Vorschau markiert, der Rest ignoriert.
   - Optional *exakte Schnitte*. Dafür wird das Video neu kodiert, das ist langsam.
-- **SponsorBlock-Statistik** (Tab *Statistik*): zeigt die gesparte Zeit (herausgeschnitten und als Kapitel markiert), den Werbeanteil an der Laufzeit, eine Aufteilung nach Kategorien und die letzten Videos. Die Daten bleiben lokal in `~/.local/share/hyperbolic/stats.json`. Lädst du ein Video erneut, wird es nicht doppelt gezählt.
+- **Statistik** (Tab *Statistik*), dauerhaft lokal in `~/.local/share/hyperbolic/stats.json` gespeichert, bis du sie zurücksetzt:
+  - *Downloads insgesamt*: Anzahl, Gesamtlänge, Datenmenge (Größe der fertigen Dateien), Durchschnitt pro Datei, letzte 30 Tage und, bei mehreren Seiten, eine Aufteilung nach Seite. Jeder Download zählt, auch wiederholte.
+  - *SponsorBlock*: gesparte Zeit (geschnitten und markiert), Werbeanteil an der Laufzeit, Aufteilung nach Kategorien, letzte Videos. Ein erneut geladenes Video wird hier nicht doppelt gezählt.
 - Metadaten, Thumbnail, Kapitel und Untertitel einbetten, Cookies aus dem Browser übernehmen, parallele Downloads, Playlists.
 - Abbrechen, Wiederholen, Datei öffnen, Ordner zeigen.
 

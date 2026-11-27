@@ -368,14 +368,13 @@ impl HyperApp {
                             Ok(infos) => {
                                 job.state = JobState::Done;
                                 job.fraction = Some(1.0);
-                                let mut recorded = false;
                                 for info in &infos {
+                                    self.stats.downloads.push(stats::Download::from_info(info));
                                     if let Some(entry) = stats::Entry::from_info(info, |c| job.sb_actions.get(c).copied().unwrap_or_default()) {
                                         self.stats.record(entry);
-                                        recorded = true;
                                     }
                                 }
-                                if recorded {
+                                if !infos.is_empty() {
                                     self.stats.save();
                                 }
                                 job.files = infos.into_iter().map(|i| i.filepath).collect();
@@ -711,14 +710,15 @@ impl HyperApp {
     }
 
     fn render_stats(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        use stats::{fmt_date, fmt_duration};
+        use stats::{fmt_bytes, fmt_date, fmt_duration};
         let theme = cx.theme();
         // Akzentfarbe wie im App-Icon
         let primary: Hsla = rgb(0x7c5cff).into();
         let (muted, border, card_bg) = (theme.muted_foreground, theme.border, theme.secondary);
         let s = self.stats.summary();
+        let d = self.stats.download_summary();
 
-        if s.videos == 0 {
+        if s.videos == 0 && d.count == 0 {
             return v_flex()
                 .size_full()
                 .items_center()
@@ -726,13 +726,13 @@ impl HyperApp {
                 .gap_2()
                 .text_color(muted)
                 .child(Icon::new(IconName::ChartColumn).size_8())
-                .child("Noch keine SponsorBlock-Daten")
+                .child("Noch keine Statistik")
                 .child(
                     div()
                         .text_xs()
                         .max_w(px(420.))
                         .text_center()
-                        .child("Sobald du YouTube-Videos mit aktivem SponsorBlock lädst, siehst du hier, wie viel Werbung, Intros & Co. dir erspart geblieben sind."),
+                        .child("Sobald du etwas herunterlädst, siehst du hier Gesamtlänge und Datenmenge – und bei YouTube mit SponsorBlock, wie viel Werbung, Intros & Co. dir erspart geblieben sind."),
                 )
                 .into_any_element();
         }
@@ -751,6 +751,48 @@ impl HyperApp {
                 .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(value))
                 .when_some(hint, |this, h| this.child(div().text_xs().text_color(muted).child(h)))
         };
+
+        // ---- Downloads insgesamt ----
+        let avg = |total: u64, n: usize| if n > 0 { total / n as u64 } else { 0 };
+        let dl_cards = h_flex()
+            .items_stretch()
+            .gap_3()
+            .flex_wrap()
+            .child(card(
+                "Downloads",
+                d.count.to_string(),
+                d.first.map(|f| format!("seit {}", fmt_date(f))),
+            ))
+            .child(card("Gesamtlänge", fmt_duration(d.duration), None))
+            .child(card(
+                "Datenmenge",
+                fmt_bytes(d.bytes),
+                Some(format!("Ø {} pro Datei", fmt_bytes(avg(d.bytes, d.count)))),
+            ))
+            .child(card(
+                "Letzte 30 Tage",
+                fmt_bytes(d.last_30_bytes),
+                Some(format!("{} Downloads · {}", d.last_30_count, fmt_duration(d.last_30_duration))),
+            ));
+        let site_max = d.by_site.first().map_or(1, |x| x.2).max(1);
+        let sites = (d.by_site.len() > 1).then(|| {
+            v_flex().gap_2().children(d.by_site.iter().map(|(site, n, bytes)| {
+                h_flex()
+                    .gap_3()
+                    .text_sm()
+                    .child(div().w(px(190.)).flex_none().truncate().child(format!("{site} ({n})")))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(10.))
+                            .rounded_full()
+                            .bg(border)
+                            .child(div().h_full().rounded_full().bg(primary).w(relative(*bytes as f32 / site_max as f32))),
+                    )
+                    .child(div().w(px(110.)).flex_none().text_right().text_color(muted).child(fmt_bytes(*bytes)))
+            }))
+        });
+        let downloads = Self::section("Downloads insgesamt").child(dl_cards).children(sites);
 
         let first = self.stats.entries.iter().map(|e| e.timestamp).min().unwrap_or(0);
         let hero = v_flex()
@@ -881,10 +923,23 @@ impl HyperApp {
                     .p_6()
                     .gap_6()
                     .max_w(px(900.))
-                    .child(hero)
-                    .child(cards)
-                    .child(bars)
-                    .child(recent)
+                    .child(downloads)
+                    .child(div().h(px(1.)).bg(border))
+                    .when(s.videos == 0, |this| {
+                        this.child(
+                            Self::section("SponsorBlock").child(
+                                div()
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .child("Noch keine YouTube-Videos mit aktivem SponsorBlock geladen."),
+                            ),
+                        )
+                    })
+                    .when(s.videos > 0, |this| {
+                        this.child(Self::section("SponsorBlock").child(hero).child(cards))
+                            .child(bars)
+                            .child(recent)
+                    })
                     .child(reset),
             )
             .into_any_element()
