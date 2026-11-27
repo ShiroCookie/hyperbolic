@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Hyperbolic
+GenericName=Video-Downloader
+Comment=Videos mit yt-dlp in bester Qualität herunterladen
+Exec=hyperbolic %U
+Icon=hyperbolic
+Terminal=false
+Categories=AudioVideo;Network;
+Keywords=youtube;yt-dlp;download;video;sponsorblock;
+StartupWMClass=io.github.hyperbolic

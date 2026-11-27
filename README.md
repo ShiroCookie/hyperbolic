@@ -1,0 +1,66 @@
+# Hyperbolic
+
+Schlanker Video-Downloader für Linux im Stil von Parabolic. Er ist in Rust geschrieben,
+die Oberfläche nutzt **GPUI** (das UI-Framework von Zed) über [gpui-kit](https://gpui-kit.com).
+Die eigentliche Arbeit machen **yt-dlp** und **ffmpeg**.
+
+## Funktionen
+
+- Link einfügen und Enter drücken (oder 📋 = aus der Zwischenablage laden). Mehrere Links durch Leerzeichen getrennt gehen auch.
+- **Immer beste Qualität** (`bv*+ba/b`). In den Einstellungen lässt sich der Standard auf 4K, 1440p, 1080p, 720p, 480p oder Nur-Audio ändern. Für einzelne Downloads kann man oben neben dem Link-Feld eine andere Qualität wählen.
+- **Ein Zielordner** für alles, einstellbar unter Einstellungen → Zielordner.
+- **Kein Neu-Rendern**: Video und Audio werden nur zusammengeführt bzw. umgepackt (Standard MKV, wahlweise MP4).
+- **SponsorBlock**
+  - *Als Kapitel markieren* (Standard): Segmente werden zu Kapiteln, es geht nichts verloren.
+  - *Herausschneiden*: ffmpeg schneidet per Stream-Copy. Das ist schnell und verlustfrei, der Schnitt landet aber am nächsten Keyframe.
+  - Optional *exakte Schnitte*. Dafür wird das Video neu kodiert, das ist langsam.
+  - Die Kategorien (Sponsor, Eigenwerbung, Intro, Outro, …) lassen sich einzeln auswählen.
+- Metadaten, Thumbnail, Kapitel und Untertitel einbetten, Cookies aus dem Browser übernehmen, parallele Downloads, Playlists.
+- Abbrechen, Wiederholen, Datei öffnen, Ordner zeigen.
+
+## Voraussetzungen (CachyOS / Arch)
+
+```bash
+sudo pacman -S --needed yt-dlp ffmpeg deno
+```
+
+`deno` braucht yt-dlp inzwischen für YouTube (JS-Challenges). `node` oder `bun` funktionieren
+auch, die App erkennt das automatisch.
+
+Statt des System-yt-dlp kann die App unter *Einstellungen → Eigene yt-dlp-Kopie herunterladen*
+eine eigene Kopie verwalten (`~/.local/share/hyperbolic/bin/yt-dlp`) und per Knopfdruck aktualisieren.
+Gesucht wird in dieser Reihenfolge: eigener Pfad → verwaltete Kopie → System → im AppImage gebündelt.
+
+## AppImage
+
+```bash
+chmod +x Hyperbolic-x86_64.AppImage
+```
+
+```bash
+./Hyperbolic-x86_64.AppImage
+```
+
+Selbst bauen (braucht `rust`, `squashfs-tools`, `librsvg`):
+
+```bash
+sudo pacman -S --needed rust squashfs-tools librsvg
+```
+
+```bash
+./build-appimage.sh
+```
+
+Mit `BUNDLE_YTDLP=1 ./build-appimage.sh` wird yt-dlp mit ins AppImage gepackt.
+
+Die Einstellungen liegen in `~/.config/hyperbolic/config.toml`.
+
+## Entwicklung
+
+```bash
+cargo run
+```
+
+```bash
+cargo test
+```

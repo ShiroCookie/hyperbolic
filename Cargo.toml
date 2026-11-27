@@ -1,0 +1,19 @@
+[package]
+name = "hyperbolic"
+version = "0.1.0"
+edition = "2024"
+description = "Schlanker yt-dlp-Frontend (Parabolic-ähnlich) in Rust/GPUI"
+license = "MIT"
+
+[dependencies]
+gpui-kit = "0.11"
+rfd = "0.18"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+dirs = "7"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+codegen-units = 1
