@@ -3,11 +3,18 @@ name: Release AppImage
 on:
   push:
     tags: ["v*"]
+  # Release im Browser veröffentlicht (Releases -> Draft a new release)
+  release:
+    types: [published]
   # Manuell starten = Testbuild, AppImage landet nur als Artefakt am Lauf
   workflow_dispatch:
 
 permissions:
   contents: write
+
+# Tag-Push und Browser-Release für dieselbe Version laufen nacheinander, nicht parallel
+concurrency:
+  group: release-${{ github.ref }}
 
 jobs:
   appimage:
@@ -52,11 +59,17 @@ jobs:
             ${{ steps.name.outputs.file }}
             ${{ steps.name.outputs.file }}.sha256
 
-      - name: GitHub Release erstellen
+      - name: GitHub Release erstellen bzw. AppImage anhängen
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
+          FILE: ${{ steps.name.outputs.file }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            "${{ steps.name.outputs.file }}" "${{ steps.name.outputs.file }}.sha256" \
-            --title "Hyperbolic $GITHUB_REF_NAME" --generate-notes
+          # Gibt es das Release schon (im Browser erstellt oder paralleler Lauf), nur hochladen
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$FILE" "$FILE.sha256" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$FILE" "$FILE.sha256" \
+              --title "Hyperbolic $GITHUB_REF_NAME" --generate-notes \
+            || gh release upload "$GITHUB_REF_NAME" "$FILE" "$FILE.sha256" --clobber
+          fi
