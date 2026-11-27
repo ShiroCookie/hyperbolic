@@ -24,8 +24,8 @@ Die eigentliche Arbeit machen **yt-dlp** und **ffmpeg**.
 
 ## Firefox-Add-on „Hyperbolic Sender“
 
-Rechtsklick auf YouTube → **Mit Hyperbolic laden** → Qualität wählen (Standard, Beste, 1080p, 720p, Nur Audio, MP3).
-Hyperbolic startet den Download sofort. Das Add-on funktioniert:
+Rechtsklick auf YouTube → **An Hyperbolic senden**. Hyperbolic startet den Download sofort,
+mit Qualität, Zielordner und SponsorBlock aus seinen Einstellungen. Das Add-on funktioniert:
 
 - auf **Video-Vorschaubildern** (Startseite, Suche, Empfehlungen, Kanäle),
 - auf einer **Videoseite** (Rechtsklick irgendwo neben dem Player). Auf dem Player selbst zeigt YouTube sein eigenes Menü, dort hilft **Shift + Rechtsklick**,

@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Hyperbolic Sender",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Schickt YouTube-Videos per Rechtsklick an die Hyperbolic-Desktop-App, die sie sofort herunterlädt.",
   "icons": {
     "16": "icons/icon-16.png",
