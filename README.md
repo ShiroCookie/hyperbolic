@@ -33,8 +33,14 @@ mit Qualität, Zielordner und SponsorBlock aus seinen Einstellungen. Das Add-on 
 - über den **Knopf in der Symbolleiste**: Er schickt die aktuelle Seite, auch außerhalb von YouTube, an Hyperbolic.
 
 Die Verbindung läuft nur lokal über `127.0.0.1:47811`. Webseiten können diese Schnittstelle nicht nutzen,
-Hyperbolic lehnt solche Anfragen ab. Hyperbolic muss laufen. Ob die Schnittstelle bereit ist, zeigt
-*Einstellungen → yt-dlp & Werkzeuge*.
+Hyperbolic lehnt solche Anfragen ab.
+
+**Hyperbolic läuft nicht?** Dann startet das Add-on die App über einen `hyperbolic://`-Link, und der
+Download beginnt automatisch. Beim ersten Mal fragt Firefox, womit der Link geöffnet werden soll:
+*Hyperbolic* wählen und **„Immer erlauben“** anhaken. Dafür muss das AppImage einmal von Hand gestartet
+worden sein. Dabei legt es einen Startmenü-Eintrag an (`~/.local/share/applications/hyperbolic.desktop`)
+und registriert sich für `hyperbolic://`. Verschiebst oder aktualisierst du das AppImage, zieht der nächste
+Start den Eintrag nach. Den Status zeigt *Einstellungen → yt-dlp & Werkzeuge*.
 
 ### Installieren
 

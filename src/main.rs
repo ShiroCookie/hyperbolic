@@ -1,4 +1,5 @@
 mod config;
+mod launch;
 mod server;
 mod stats;
 mod ytdlp;
@@ -67,6 +68,8 @@ struct HyperApp {
     browser_rx: Receiver<server::Request>,
     /// Fehlermeldung, falls die lokale Schnittstelle nicht starten konnte
     server_error: Option<String>,
+    /// Startmenü-Eintrag / hyperbolic://-Links
+    integration: Option<launch::Integration>,
     tools: Option<ToolStatus>,
     updating: bool,
     update_msg: Option<String>,
@@ -129,7 +132,7 @@ fn fmt_eta(s: u64) -> String {
 }
 
 impl HyperApp {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(initial_urls: Vec<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let cfg = Config::load();
         let (tx, rx) = channel();
         let (browser_tx, browser_rx) = channel();
@@ -219,6 +222,7 @@ impl HyperApp {
             rx,
             browser_rx,
             server_error,
+            integration: None,
             tools: None,
             updating: false,
             update_msg: None,
@@ -238,6 +242,19 @@ impl HyperApp {
             _poll: poll,
         };
         app.refresh_tools(cx);
+        // Per hyperbolic://-Link oder mit Links als Argument gestartet
+        let quality = app.cfg.quality;
+        for url in initial_urls {
+            app.add_urls(&url, quality, cx);
+        }
+        cx.spawn(async move |this, cx| {
+            let status = cx.background_executor().spawn(async { launch::install_desktop_integration() }).await;
+            let _ = this.update(cx, |app, cx| {
+                app.integration = Some(status);
+                cx.notify();
+            });
+        })
+        .detach();
         app
     }
 
@@ -1168,6 +1185,13 @@ impl HyperApp {
                 .child(match &self.server_error {
                     None => tool_line(true, format!("Browser-Add-on: bereit (127.0.0.1:{})", server::PORT)),
                     Some(e) => tool_line(false, format!("Browser-Add-on nicht verfügbar: {e}")),
+                })
+                .children(match &self.integration {
+                    Some(launch::Integration::Active) => {
+                        Some(tool_line(true, "Startmenü-Eintrag & hyperbolic://-Links eingerichtet (Add-on kann die App starten)".into()))
+                    }
+                    Some(launch::Integration::Failed(e)) => Some(tool_line(false, format!("Desktop-Integration fehlgeschlagen: {e}"))),
+                    Some(launch::Integration::NotAppImage) | None => None,
                 }),
         };
         let ytdlp = Self::section("yt-dlp & Werkzeuge")
@@ -1237,6 +1261,13 @@ impl Render for HyperApp {
 }
 
 fn main() {
+    // Mit Links gestartet (z. B. vom Firefox-Add-on über hyperbolic://)?
+    // Läuft Hyperbolic schon, dorthin weiterreichen statt ein zweites Fenster zu öffnen.
+    let initial_urls = launch::urls_from_args(std::env::args().skip(1));
+    if !initial_urls.is_empty() && launch::forward_to_running(&initial_urls) {
+        return;
+    }
+
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         let dark = Config::load().dark_mode;
@@ -1250,7 +1281,7 @@ fn main() {
             window_min_size: Some(size(px(640.), px(480.))),
             ..Default::default()
         };
-        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| HyperApp::new(window, cx))).expect("Fenster konnte nicht geöffnet werden");
+        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| HyperApp::new(initial_urls, window, cx))).expect("Fenster konnte nicht geöffnet werden");
         cx.activate(true);
     });
 }

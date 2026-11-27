@@ -8,4 +8,5 @@ Icon=hyperbolic
 Terminal=false
 Categories=AudioVideo;Network;
 Keywords=youtube;yt-dlp;download;video;sponsorblock;
+MimeType=x-scheme-handler/hyperbolic;
 StartupWMClass=io.github.hyperbolic

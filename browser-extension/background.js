@@ -63,7 +63,25 @@ function notify(message) {
   });
 }
 
-async function send(url) {
+/**
+ * Hyperbolic läuft nicht: per hyperbolic://-Link starten. Firefox fragt beim ersten Mal,
+ * ob der Link mit Hyperbolic geöffnet werden darf ("Immer erlauben" anhaken).
+ */
+async function launchApp(url, tab) {
+  const target = `hyperbolic://download?url=${encodeURIComponent(url)}`;
+  try {
+    // Im aktuellen Tab auslösen: die Seite bleibt stehen, Firefox zeigt nur die Rückfrage
+    await browser.tabs.executeScript(tab.id, {
+      code: `window.location.href = ${JSON.stringify(target)};`,
+    });
+  } catch {
+    // z. B. auf Seiten, in die Add-ons nicht eingreifen dürfen
+    await browser.tabs.create({ url: target, active: true });
+  }
+  notify("Hyperbolic wird gestartet … Falls Firefox fragt: Hyperbolic wählen und „Immer erlauben“ anhaken.");
+}
+
+async function send(url, tab) {
   try {
     const res = await fetch(`${API}/download`, {
       method: "POST",
@@ -77,7 +95,12 @@ async function send(url) {
       notify(`Hyperbolic hat abgelehnt: ${data.message || res.status}`);
     }
   } catch {
-    notify("Hyperbolic läuft nicht. Bitte die App starten und erneut versuchen.");
+    // Keine Verbindung = Hyperbolic läuft nicht
+    if (tab) {
+      await launchApp(url, tab);
+    } else {
+      notify("Hyperbolic läuft nicht. Bitte die App starten und erneut versuchen.");
+    }
   }
 }
 
@@ -89,7 +112,7 @@ browser.contextMenus.onClicked.addListener((info, tab) => {
     notify("Hier wurde kein YouTube-Video gefunden. Rechtsklick auf ein Video-Vorschaubild oder auf einer Videoseite.");
     return;
   }
-  send(url);
+  send(url, tab);
 });
 
 // Symbolleisten-Knopf: aktuelle Seite senden (funktioniert auch außerhalb von YouTube)
@@ -99,5 +122,5 @@ browser.browserAction.onClicked.addListener((tab) => {
     notify("Diese Seite kann nicht heruntergeladen werden.");
     return;
   }
-  send(url);
+  send(url, tab);
 });
