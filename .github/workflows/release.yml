@@ -14,7 +14,7 @@ jobs:
     # Ubuntu 24.04 (glibc 2.39) – läuft auf CachyOS/Arch und allen aktuellen Distros
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Systempakete
         run: |
@@ -45,7 +45,7 @@ jobs:
           echo "file=$F" >> "$GITHUB_OUTPUT"
 
       - name: Als Artefakt hochladen
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.name.outputs.file }}
           path: |
