@@ -410,7 +410,11 @@ pub fn probe_duration(file: &Path) -> Option<f64> {
 
 /// Bricht einen Download ab (ganze Prozessgruppe, inkl. ffmpeg).
 pub fn kill(pid: u32) {
-    let _ = Command::new("kill").args(["-TERM", &format!("-{pid}")]).status();
+    // Nie die eigene/eine fremde Gruppe treffen: -0 bzw. -1 hätten eine ganz andere Bedeutung
+    if pid <= 1 {
+        return;
+    }
+    let _ = Command::new("kill").args(["-s", "TERM", "--", &format!("-{pid}")]).status();
 }
 
 #[cfg(test)]

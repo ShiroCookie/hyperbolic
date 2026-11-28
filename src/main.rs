@@ -75,6 +75,8 @@ struct HyperApp {
     update_msg: Option<String>,
     stats: stats::Stats,
     confirm_reset: bool,
+    /// Nach den laufenden Downloads automatisch beenden
+    quit_when_done: bool,
 
     url_input: Entity<InputState>,
     quality_override: Choice,
@@ -228,6 +230,7 @@ impl HyperApp {
             update_msg: None,
             stats: stats::Stats::load(),
             confirm_reset: false,
+            quit_when_done: false,
             url_input,
             quality_override,
             dir_input,
@@ -242,6 +245,20 @@ impl HyperApp {
             _poll: poll,
         };
         app.refresh_tools(cx);
+
+        // Fenster schließen, während Downloads laufen -> nachfragen statt abbrechen
+        let weak = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let Some(this) = weak.upgrade() else { return true };
+            if this.read(cx).active_count() == 0 {
+                return true;
+            }
+            if !window.has_active_dialog(cx) {
+                Self::confirm_quit(this.downgrade(), window, cx);
+            }
+            false
+        });
+
         // Per hyperbolic://-Link oder mit Links als Argument gestartet
         let quality = app.cfg.quality;
         for url in initial_urls {
@@ -422,6 +439,91 @@ impl HyperApp {
             self.start_queued();
             cx.notify();
         }
+        if self.quit_when_done && self.active_count() == 0 {
+            cx.quit();
+        }
+    }
+
+    /// Laufende + wartende Downloads
+    fn active_count(&self) -> usize {
+        self.jobs.iter().filter(|j| matches!(j.state, JobState::Running | JobState::Queued)).count()
+    }
+
+    /// Bricht alles ab (inkl. ffmpeg, ganze Prozessgruppe). Angefangene .part-Dateien
+    /// bleiben liegen; yt-dlp setzt sie beim nächsten Download desselben Videos fort.
+    fn cancel_all(&mut self) {
+        for job in &mut self.jobs {
+            if let Some(pid) = job.pid.take() {
+                ytdlp::kill(pid);
+            }
+            if matches!(job.state, JobState::Queued | JobState::Running) {
+                job.state = JobState::Cancelled;
+            }
+        }
+    }
+
+    fn confirm_quit(app: WeakEntity<Self>, window: &mut Window, cx: &mut App) {
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let (running, queued) = app.upgrade().map_or((0, 0), |a| {
+                let jobs = &a.read(cx).jobs;
+                (
+                    jobs.iter().filter(|j| j.state == JobState::Running).count(),
+                    jobs.iter().filter(|j| j.state == JobState::Queued).count(),
+                )
+            });
+            let mut text = match running {
+                1 => "Ein Download läuft noch".to_string(),
+                n => format!("{n} Downloads laufen noch"),
+            };
+            match queued {
+                0 => {}
+                1 => text += ", einer wartet in der Schlange",
+                n => text += &format!(", {n} warten in der Schlange"),
+            }
+            text += if running + queued == 1 {
+                ". Beim Beenden wird er abgebrochen."
+            } else {
+                ". Beim Beenden werden sie abgebrochen."
+            };
+            let (later, now) = (app.clone(), app.clone());
+            dialog
+                .title("Hyperbolic beenden?")
+                .w(px(620.))
+                .child(div().text_sm().child(text))
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("quit-keep")
+                                .ghost()
+                                .label("Weiter herunterladen")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("quit-later")
+                                .label("Beenden, wenn fertig")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let _ = later.update(cx, |app, cx| {
+                                        app.quit_when_done = true;
+                                        app.page = Page::Downloads;
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("quit-now")
+                                .danger()
+                                .label("Abbrechen & beenden")
+                                .on_click(move |_, _, cx| {
+                                    let _ = now.update(cx, |app, _| app.cancel_all());
+                                    cx.quit();
+                                }),
+                        ),
+                )
+        });
     }
 
     fn cancel(&mut self, id: usize, cx: &mut Context<Self>) {
@@ -589,6 +691,29 @@ impl HyperApp {
             .gap_3()
             .child(input_row)
             .child(info)
+            .when(self.quit_when_done, |this| {
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .text_sm()
+                        .child(Icon::new(IconName::Power).text_color(muted))
+                        .child(div().flex_1().child("Hyperbolic beendet sich, sobald alle Downloads fertig sind."))
+                        .child(
+                            Button::new("quit-undo")
+                                .ghost()
+                                .small()
+                                .label("Doch nicht")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.quit_when_done = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .when_some(warning, |this, w| {
                 this.child(
                     h_flex()
