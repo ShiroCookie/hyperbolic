@@ -2,3 +2,21 @@
 /build
 *.AppImage
 dist/
+
+# Editor / IDE
+/.idea
+/.vscode
+
+# Lokale Claude-Code-Einstellungen (und Platzhalter der Claude-Code-Sandbox)
+/.claude/
+/.mcp.json
+
+# Shell- und Tool-Konfiguration gehört nicht ins Projekt
+# (tauchen hier als leere Platzhalter der Claude-Code-Sandbox auf)
+/.bash_profile
+/.bashrc
+/.profile
+/.zprofile
+/.zshrc
+/.gitconfig
+/.ripgreprc
