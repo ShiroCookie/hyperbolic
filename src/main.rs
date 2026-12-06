@@ -1189,7 +1189,7 @@ impl HyperApp {
             ))
             .child(Self::row(
                 "Mehrere Verbindungen pro Datei",
-                Some("Lädt einzelne Dateien über aria2c in mehreren Teilen gleichzeitig. Kann bei YouTube helfen oder nichts bringen – einfach ausprobieren."),
+                Some("Lädt einzelne Dateien über aria2c in mehreren Teilen gleichzeitig. Wird bei YouTube automatisch nicht genutzt – dort ist yt-dlp allein schneller."),
                 v_flex()
                     .gap_2()
                     .child(
