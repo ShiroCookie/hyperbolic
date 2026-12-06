@@ -88,6 +88,7 @@ struct HyperApp {
     container_select: Choice,
     parallel_select: Choice,
     fragments_select: Choice,
+    aria2_select: Choice,
     cookies_select: Choice,
 
     _subs: Vec<Subscription>,
@@ -164,6 +165,7 @@ impl HyperApp {
         let container_select = choice(&c_labels, index_of(&Container::ALL, &cfg.container), window, cx);
         let parallel_select = choice(&["1", "2", "3", "4", "6"], index_of(&[1, 2, 3, 4, 6], &cfg.max_parallel), window, cx);
         let fragments_select = choice(&["1 (aus)", "2", "4", "8", "16"], index_of(&[1, 2, 4, 8, 16], &cfg.concurrent_fragments), window, cx);
+        let aria2_select = choice(&["4", "8", "16"], index_of(&[4, 8, 16], &cfg.aria2_connections), window, cx);
         let b_labels: Vec<&str> = COOKIE_BROWSERS.iter().map(|b| if b.is_empty() { "Keine" } else { b }).collect();
         let cookies_select = choice(&b_labels, index_of(&COOKIE_BROWSERS, &cfg.cookies_browser.as_str()), window, cx);
 
@@ -191,11 +193,12 @@ impl HyperApp {
             }));
         }
         // Auswahlfelder
-        let selects: [(&Choice, fn(&mut Config, usize)); 5] = [
+        let selects: [(&Choice, fn(&mut Config, usize)); 6] = [
             (&quality_select, |c, i| c.quality = Quality::ALL[i]),
             (&container_select, |c, i| c.container = Container::ALL[i]),
             (&parallel_select, |c, i| c.max_parallel = [1, 2, 3, 4, 6][i]),
             (&fragments_select, |c, i| c.concurrent_fragments = [1, 2, 4, 8, 16][i]),
+            (&aria2_select, |c, i| c.aria2_connections = [4, 8, 16][i]),
             (&cookies_select, |c, i| c.cookies_browser = COOKIE_BROWSERS[i].to_string()),
         ];
         for (sel, set) in selects {
@@ -244,6 +247,7 @@ impl HyperApp {
             container_select,
             parallel_select,
             fragments_select,
+            aria2_select,
             cookies_select,
             _subs: subs,
             _poll: poll,
@@ -409,6 +413,11 @@ impl HyperApp {
                     job.speed = speed;
                     job.eta = eta;
                     job.phase = "Lade herunter…".into();
+                }
+                Event::TitleHint(t) => {
+                    if job.title.is_none() {
+                        job.title = Some(t);
+                    }
                 }
                 Event::Phase(p) => {
                     job.phase = p;
@@ -1179,6 +1188,27 @@ impl HyperApp {
                 muted,
             ))
             .child(Self::row(
+                "Mehrere Verbindungen pro Datei",
+                Some("Lädt einzelne Dateien über aria2c in mehreren Teilen gleichzeitig. Kann bei YouTube helfen oder nichts bringen – einfach ausprobieren."),
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(self.cfg_check("aria2", "aria2c verwenden", |c| c.use_aria2, |c, v| c.use_aria2 = v, cx))
+                            .child(div().w(px(110.)).child(Select::new(&self.aria2_select).title_prefix("× "))),
+                    )
+                    .when(self.cfg.use_aria2 && self.tools.as_ref().is_some_and(|t| t.aria2.is_none()), |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().warning)
+                                .child("aria2 ist nicht installiert – Downloads laufen normal weiter. Installieren: sudo pacman -S aria2"),
+                        )
+                    }),
+                muted,
+            ))
+            .child(Self::row(
                 "Playlists",
                 None,
                 self.cfg_check("pl", "Bei Playlist-Links alle Videos laden", |c| c.download_playlists, |c, v| c.download_playlists = v, cx),
@@ -1321,6 +1351,12 @@ impl HyperApp {
                 .child(match &t.js_runtime {
                     Some(r) => tool_line(true, format!("JS-Runtime für YouTube: {r}")),
                     None => tool_line(false, "Keine JS-Runtime – YouTube braucht deno (sudo pacman -S deno)".into()),
+                })
+                // aria2 ist optional: nur anzeigen, wenn installiert oder eingeschaltet
+                .children(match (&t.aria2, self.cfg.use_aria2) {
+                    (Some(v), _) => Some(tool_line(true, format!("aria2c {v} (optional, für mehrere Verbindungen)"))),
+                    (None, true) => Some(tool_line(false, "aria2c fehlt (sudo pacman -S aria2)".into())),
+                    (None, false) => None,
                 })
                 .child(match &self.server_error {
                     None => tool_line(true, format!("Browser-Add-on: bereit (127.0.0.1:{})", server::PORT)),

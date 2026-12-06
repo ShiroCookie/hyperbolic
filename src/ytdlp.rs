@@ -21,6 +21,8 @@ pub enum Event {
         eta: Option<u64>,
     },
     Phase(String),
+    /// Titel aus dem Dateinamen, falls yt-dlp (z. B. mit aria2c) keinen Fortschritt mit Titel meldet
+    TitleHint(String),
     Finished(Result<Vec<VideoInfo>, String>),
 }
 
@@ -136,6 +138,8 @@ pub struct ToolStatus {
     pub ffmpeg: Option<String>,
     /// JS-Runtime für YouTube (deno, node, bun)
     pub js_runtime: Option<String>,
+    /// aria2c-Version, falls installiert (optional)
+    pub aria2: Option<String>,
 }
 
 fn first_line(cmd: &Path, arg: &str) -> Option<String> {
@@ -157,7 +161,39 @@ pub fn check_tools(cfg: &Config) -> ToolStatus {
     let ffmpeg = which("ffmpeg").and_then(|p| first_line(&p, "-version")).map(|l| {
         l.split_whitespace().nth(2).unwrap_or("?").to_string()
     });
-    ToolStatus { ytdlp, ffmpeg, js_runtime: js_runtime().map(String::from) }
+    let aria2 = which("aria2c")
+        .and_then(|p| first_line(&p, "--version"))
+        .map(|l| l.trim_start_matches("aria2 version").trim().to_string());
+    ToolStatus { ytdlp, ffmpeg, js_runtime: js_runtime().map(String::from), aria2 }
+}
+
+fn sh_quote(p: &Path) -> String {
+    format!("'{}'", p.to_string_lossy().replace('\'', r"'\''"))
+}
+
+fn aria2_wrapper_script(real: &Path, stdbuf: Option<&Path>) -> String {
+    let run = match stdbuf {
+        Some(sb) => format!("exec {} -oL {} \"$@\"", sh_quote(sb), sh_quote(real)),
+        None => format!("exec {} \"$@\"", sh_quote(real)),
+    };
+    format!(
+        "#!/bin/sh\n# Von Hyperbolic angelegt: startet aria2c ohne Ausgabepuffer,\n# damit der Fortschritt live in der App ankommt.\n{run}\n"
+    )
+}
+
+/// Startskript für aria2c (yt-dlp erkennt den Downloader am Dateinamen "aria2c").
+/// aria2c puffert seine Ausgabe in eine Pipe sonst bis zum Ende des Downloads.
+pub fn aria2_wrapper() -> Option<PathBuf> {
+    let real = which("aria2c")?;
+    let path = managed_path().with_file_name("aria2c");
+    let script = aria2_wrapper_script(&real, which("stdbuf").as_deref());
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(script.as_str()) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        std::fs::write(&path, &script).ok()?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).ok()?;
+    }
+    Some(path)
 }
 
 /// Lädt bzw. aktualisiert die verwaltete yt-dlp-Kopie. Blockierend.
@@ -196,12 +232,30 @@ pub fn install_or_update() -> Result<String, String> {
 // ------------------------------------------------------------ Argumente ----
 
 pub fn build_args(cfg: &Config, quality: Quality, url: &str, print_file: &Path) -> Vec<String> {
+    let aria2 = if cfg.use_aria2 { aria2_wrapper() } else { None };
+    build_args_with(cfg, quality, url, print_file, aria2.as_deref())
+}
+
+fn build_args_with(cfg: &Config, quality: Quality, url: &str, print_file: &Path, aria2: Option<&Path>) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
     let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
 
     push(&["--newline", "--no-colors", "--ignore-errors"]);
     if cfg.concurrent_fragments > 1 {
         push(&["-N", &cfg.concurrent_fragments.min(16).to_string()]);
+    }
+    if let Some(aria2) = aria2 {
+        // aria2c nur für einzelne Dateien (http/https); Streams aus vielen Teilen
+        // (HLS/DASH) lädt yt-dlp selbst – dort greift bereits -N
+        let n = cfg.aria2_connections.clamp(1, 16);
+        push(&[
+            "--downloader",
+            &aria2.to_string_lossy(),
+            "--downloader",
+            "dash,m3u8:native",
+            "--downloader-args",
+            &format!("aria2c:-x {n} -s {n} -k 1M"),
+        ]);
     }
     push(&[if cfg.download_playlists { "--yes-playlist" } else { "--no-playlist" }]);
     let template = match cfg.filename_template.trim() {
@@ -286,9 +340,81 @@ fn num(s: &str) -> Option<f64> {
     s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// "13MiB" / "512KiB" / "1.5GiB" / "830B" -> Bytes
+fn aria2_bytes(s: &str) -> Option<f64> {
+    let units = [("TiB", 1u64 << 40), ("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10), ("B", 1)];
+    units.iter().find_map(|(u, f)| s.strip_suffix(u).and_then(num).map(|v| v * *f as f64))
+}
+
+/// "1h2m3s" / "45s" -> Sekunden
+fn aria2_eta(s: &str) -> Option<u64> {
+    let (mut total, mut cur) = (0u64, String::new());
+    for c in s.chars() {
+        match c {
+            '0'..='9' => cur.push(c),
+            'h' | 'm' | 's' => {
+                let v: u64 = cur.parse().ok()?;
+                total += v * match c { 'h' => 3600, 'm' => 60, _ => 1 };
+                cur.clear();
+            }
+            _ => return None,
+        }
+    }
+    cur.is_empty().then_some(total)
+}
+
+/// aria2c-Fortschritt, z. B. "[#799135 27MiB/83MiB(33%) CN:8 DL:13MiB ETA:4s]"
+fn parse_aria2(line: &str) -> Option<Event> {
+    let inner = line.strip_prefix("[#")?.strip_suffix(']')?;
+    let mut parts = inner.split_whitespace();
+    parts.next()?; // GID
+    let (mut fraction, mut speed, mut eta) = (None, None, None);
+    for p in parts {
+        if let Some(v) = p.strip_prefix("DL:") {
+            speed = aria2_bytes(v);
+        } else if let Some(v) = p.strip_prefix("ETA:") {
+            eta = aria2_eta(v);
+        } else if let Some((done, rest)) = p.split_once('/') {
+            let total = rest.split('(').next().unwrap_or(rest);
+            if let (Some(d), Some(t)) = (aria2_bytes(done), aria2_bytes(total))
+                && t > 0.0
+            {
+                fraction = Some((d / t).clamp(0.0, 1.0) as f32);
+            }
+        }
+    }
+    Some(Event::Progress { fraction, speed, eta })
+}
+
+/// Titel aus "[download] Destination: /pfad/Titel [id].f137.mp4"
+fn title_from_destination(line: &str) -> Option<String> {
+    let path = line.strip_prefix("[download] Destination:")?.trim();
+    let mut stem = Path::new(path).file_stem()?.to_string_lossy().into_owned();
+    // Format-Suffix von Teil-Downloads (".f137") entfernen
+    if let Some((base, fmt)) = stem.rsplit_once(".f")
+        && !fmt.is_empty()
+        && fmt.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        stem = base.to_string();
+    }
+    // " [VideoID]" aus der Standard-Dateinamensvorlage entfernen
+    if stem.ends_with(']')
+        && let Some(i) = stem.rfind(" [")
+    {
+        stem.truncate(i);
+    }
+    (!stem.trim().is_empty()).then_some(stem)
+}
+
 /// Wandelt eine Ausgabezeile von yt-dlp in Events um.
 pub fn parse_line(line: &str) -> Vec<Event> {
     let line = line.trim();
+    if let Some(ev) = parse_aria2(line) {
+        return vec![ev];
+    }
+    if let Some(t) = title_from_destination(line) {
+        return vec![Event::TitleHint(t), Event::Phase("Lade herunter…".into())];
+    }
     if let Some(rest) = line.strip_prefix(PROGRESS_PREFIX) {
         let f: Vec<&str> = rest.splitn(7, '|').collect();
         if f.len() < 7 {
@@ -442,6 +568,50 @@ mod tests {
         assert_eq!(ch[0].end_time - ch[0].start_time, 60.5);
         assert_eq!(ch[0].kind, "skip");
         assert_eq!(parse_info_line("/old/path.mkv").unwrap().filepath, PathBuf::from("/old/path.mkv"));
+    }
+
+    #[test]
+    fn aria2_progress() {
+        assert_eq!(
+            parse_line("[#799135 27MiB/83MiB(33%) CN:8 DL:13MiB ETA:4s]"),
+            vec![Event::Progress { fraction: Some(27.0 / 83.0), speed: Some(13.0 * 1048576.0), eta: Some(4) }]
+        );
+        assert_eq!(
+            parse_line("[#a1 1.5GiB/3.0GiB(50%) CN:16 DL:512KiB ETA:1h2m3s]"),
+            vec![Event::Progress { fraction: Some(0.5), speed: Some(512.0 * 1024.0), eta: Some(3723) }]
+        );
+        // Anfang (Größe noch unbekannt) und Ende ohne ETA
+        assert_eq!(parse_line("[#a1 0B/0B CN:1 DL:0B]"), vec![Event::Progress { fraction: None, speed: Some(0.0), eta: None }]);
+        // Normale yt-dlp-Zeilen sind kein aria2-Fortschritt
+        assert!(parse_line("[download] 100% of   83.48MiB in 00:00:06 at 13.15MiB/s").is_empty());
+    }
+
+    #[test]
+    fn title_hint_from_destination() {
+        assert_eq!(
+            parse_line("[download] Destination: /v/Mein Video [dQw4w9WgXcQ].f137.mp4")[0],
+            Event::TitleHint("Mein Video".into())
+        );
+        assert_eq!(title_from_destination("[download] Destination: /v/clip.webm").as_deref(), Some("clip"));
+    }
+
+    #[test]
+    fn aria2_args() {
+        let cfg = Config { use_aria2: true, aria2_connections: 32, ..Config::default() };
+        let a = build_args_with(&cfg, Quality::Best, "https://x", Path::new("/tmp/p"), Some(Path::new("/d/bin/aria2c")));
+        let joined = a.join(" ");
+        assert!(joined.contains("--downloader /d/bin/aria2c --downloader dash,m3u8:native"));
+        assert!(joined.contains("--downloader-args aria2c:-x 16 -s 16 -k 1M"));
+        // Ohne installiertes aria2c: normale Downloads
+        assert!(!build_args_with(&cfg, Quality::Best, "https://x", Path::new("/tmp/p"), None).join(" ").contains("aria2c"));
+    }
+
+    #[test]
+    fn aria2_wrapper_quotes_paths() {
+        let s = aria2_wrapper_script(Path::new("/opt/my tools/it's/aria2c"), Some(Path::new("/usr/bin/stdbuf")));
+        assert!(s.starts_with("#!/bin/sh\n"));
+        assert!(s.ends_with("exec '/usr/bin/stdbuf' -oL '/opt/my tools/it'\\''s/aria2c' \"$@\"\n"));
+        assert!(aria2_wrapper_script(Path::new("/usr/bin/aria2c"), None).ends_with("exec '/usr/bin/aria2c' \"$@\"\n"));
     }
 
     #[test]

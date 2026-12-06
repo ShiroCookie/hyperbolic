@@ -21,6 +21,7 @@ Die eigentliche Arbeit machen **yt-dlp** und **ffmpeg**.
   - *SponsorBlock*: gesparte Zeit (geschnitten und markiert), Werbeanteil an der Laufzeit, Aufteilung nach Kategorien, letzte Videos. Ein erneut geladenes Video wird hier nicht doppelt gezählt.
 - Metadaten, Thumbnail, Kapitel und Untertitel einbetten, Cookies aus dem Browser übernehmen, parallele Downloads, Playlists.
 - **Tempo:** *Parallele Downloads* lädt mehrere Videos gleichzeitig. *Gleichzeitige Fragmente* (yt-dlp `-N`, Standard 4) holt bei Streams aus vielen kleinen Teilen (HLS/DASH, z. B. Livestreams, Twitch, Vimeo) mehrere Teile parallel. Im Test mit 2 MB/s pro Verbindung waren das 1,8 MB/s bei 1 Fragment, 6,7 MB/s bei 4 und 11,8 MB/s bei 8. Normale YouTube-Videos laden ohnehin am Stück, dort ändert die Einstellung nichts.
+- **Mehrere Verbindungen pro Datei (optional, aria2c):** Lädt einzelne Dateien in bis zu 16 Teilen gleichzeitig. Im Test mit 2 MB/s pro Verbindung: 1,9 MB/s normal, 11 bis 12 MB/s mit 8 Verbindungen. Der Fortschritt bleibt live sichtbar. Bei YouTube einfach ausprobieren: Manche Server bringen damit nichts oder reagieren mit Fehlern, dann wieder abschalten. Benötigt `sudo pacman -S aria2`.
 - Abbrechen, Wiederholen, Datei öffnen, Ordner zeigen.
 
 ## Firefox-Add-on „Hyperbolic Sender“
@@ -59,6 +60,8 @@ Normale Firefox-Versionen installieren dauerhaft nur von Mozilla signierte Add-o
 ```bash
 sudo pacman -S --needed yt-dlp ffmpeg deno
 ```
+
+Optional für *Mehrere Verbindungen pro Datei*: `sudo pacman -S aria2`.
 
 `deno` braucht yt-dlp inzwischen für YouTube (JS-Challenges). `node` oder `bun` funktionieren
 auch, die App erkennt das automatisch.

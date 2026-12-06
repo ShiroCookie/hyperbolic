@@ -168,6 +168,10 @@ pub struct Config {
     /// yt-dlp -N: gleichzeitige Fragmente pro Download (wirkt bei HLS/DASH, z. B.
     /// Livestreams, Twitch, Vimeo; normale YouTube-Videos laden ohnehin am Stück)
     pub concurrent_fragments: u32,
+    /// Einzelne Dateien über aria2c mit mehreren Verbindungen laden (muss installiert sein)
+    pub use_aria2: bool,
+    /// Verbindungen pro Datei für aria2c (-x/-s, max. 16)
+    pub aria2_connections: u32,
     pub filename_template: String,
     pub cookies_browser: String,
     /// Eigener Pfad zu yt-dlp (leer = automatisch)
@@ -206,6 +210,8 @@ impl Default for Config {
             download_playlists: false,
             max_parallel: 2,
             concurrent_fragments: 4,
+            use_aria2: false,
+            aria2_connections: 8,
             filename_template: "%(title)s [%(id)s].%(ext)s".into(),
             cookies_browser: String::new(),
             ytdlp_path: String::new(),
