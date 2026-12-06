@@ -165,6 +165,9 @@ pub struct Config {
     pub sub_langs: String,
     pub download_playlists: bool,
     pub max_parallel: usize,
+    /// yt-dlp -N: gleichzeitige Fragmente pro Download (wirkt bei HLS/DASH, z. B.
+    /// Livestreams, Twitch, Vimeo; normale YouTube-Videos laden ohnehin am Stück)
+    pub concurrent_fragments: u32,
     pub filename_template: String,
     pub cookies_browser: String,
     /// Eigener Pfad zu yt-dlp (leer = automatisch)
@@ -202,6 +205,7 @@ impl Default for Config {
             sub_langs: "de,en".into(),
             download_playlists: false,
             max_parallel: 2,
+            concurrent_fragments: 4,
             filename_template: "%(title)s [%(id)s].%(ext)s".into(),
             cookies_browser: String::new(),
             ytdlp_path: String::new(),

@@ -200,6 +200,9 @@ pub fn build_args(cfg: &Config, quality: Quality, url: &str, print_file: &Path) 
     let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
 
     push(&["--newline", "--no-colors", "--ignore-errors"]);
+    if cfg.concurrent_fragments > 1 {
+        push(&["-N", &cfg.concurrent_fragments.min(16).to_string()]);
+    }
     push(&[if cfg.download_playlists { "--yes-playlist" } else { "--no-playlist" }]);
     let template = match cfg.filename_template.trim() {
         "" => "%(title)s [%(id)s].%(ext)s",
@@ -452,6 +455,9 @@ mod tests {
         assert_eq!(arg("--sponsorblock-mark").unwrap(), "intro,outro,preview");
         assert!(!a.contains(&"--force-keyframes-at-cuts".to_string()));
         assert_eq!(&a[a.len() - 2..], ["--", "https://x"]);
+        assert_eq!(arg("-N").unwrap(), "4");
+        let single = Config { concurrent_fragments: 1, ..Config::default() };
+        assert!(!build_args(&single, Quality::Best, "https://x", Path::new("/tmp/p")).contains(&"-N".to_string()));
     }
 }
 

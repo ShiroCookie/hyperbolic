@@ -87,6 +87,7 @@ struct HyperApp {
     quality_select: Choice,
     container_select: Choice,
     parallel_select: Choice,
+    fragments_select: Choice,
     cookies_select: Choice,
 
     _subs: Vec<Subscription>,
@@ -162,6 +163,7 @@ impl HyperApp {
         let c_labels: Vec<&str> = Container::ALL.iter().map(|c| c.label()).collect();
         let container_select = choice(&c_labels, index_of(&Container::ALL, &cfg.container), window, cx);
         let parallel_select = choice(&["1", "2", "3", "4", "6"], index_of(&[1, 2, 3, 4, 6], &cfg.max_parallel), window, cx);
+        let fragments_select = choice(&["1 (aus)", "2", "4", "8", "16"], index_of(&[1, 2, 4, 8, 16], &cfg.concurrent_fragments), window, cx);
         let b_labels: Vec<&str> = COOKIE_BROWSERS.iter().map(|b| if b.is_empty() { "Keine" } else { b }).collect();
         let cookies_select = choice(&b_labels, index_of(&COOKIE_BROWSERS, &cfg.cookies_browser.as_str()), window, cx);
 
@@ -189,10 +191,11 @@ impl HyperApp {
             }));
         }
         // Auswahlfelder
-        let selects: [(&Choice, fn(&mut Config, usize)); 4] = [
+        let selects: [(&Choice, fn(&mut Config, usize)); 5] = [
             (&quality_select, |c, i| c.quality = Quality::ALL[i]),
             (&container_select, |c, i| c.container = Container::ALL[i]),
             (&parallel_select, |c, i| c.max_parallel = [1, 2, 3, 4, 6][i]),
+            (&fragments_select, |c, i| c.concurrent_fragments = [1, 2, 4, 8, 16][i]),
             (&cookies_select, |c, i| c.cookies_browser = COOKIE_BROWSERS[i].to_string()),
         ];
         for (sel, set) in selects {
@@ -240,6 +243,7 @@ impl HyperApp {
             quality_select,
             container_select,
             parallel_select,
+            fragments_select,
             cookies_select,
             _subs: subs,
             _poll: poll,
@@ -1162,7 +1166,18 @@ impl HyperApp {
                 Input::new(&self.template_input),
                 muted,
             ))
-            .child(Self::row("Parallele Downloads", None, div().w(px(120.)).child(Select::new(&self.parallel_select)), muted))
+            .child(Self::row(
+                "Parallele Downloads",
+                Some("Mehrere Videos gleichzeitig – bringt bei schneller Leitung am meisten"),
+                div().w(px(120.)).child(Select::new(&self.parallel_select)),
+                muted,
+            ))
+            .child(Self::row(
+                "Gleichzeitige Fragmente",
+                Some("Pro Download (yt-dlp -N). Beschleunigt Livestreams, Twitch, Vimeo u. a.; normale YouTube-Videos laden ohnehin am Stück"),
+                div().w(px(120.)).child(Select::new(&self.fragments_select)),
+                muted,
+            ))
             .child(Self::row(
                 "Playlists",
                 None,
