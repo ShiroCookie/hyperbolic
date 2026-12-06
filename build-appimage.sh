@@ -6,6 +6,17 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# Fehlende Werkzeuge sofort melden, nicht erst nach dem Rust-Build
+missing=()
+for tool in cargo:rust mksquashfs:squashfs-tools curl:curl; do
+  command -v "${tool%%:*}" >/dev/null || missing+=("${tool#*:}")
+done
+if (( ${#missing[@]} )); then
+  echo "Es fehlen Werkzeuge. Installieren mit:" >&2
+  echo "  sudo pacman -S --needed ${missing[*]}" >&2
+  exit 1
+fi
+
 RUNTIME_URL="https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64"
 OUT="Hyperbolic-x86_64.AppImage"
 APPDIR="build/AppDir"
