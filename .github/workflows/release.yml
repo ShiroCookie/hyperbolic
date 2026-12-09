@@ -1,27 +1,65 @@
 name: Release AppImage
 
+# Wann wird ein Release gebaut?
+# - Version in Cargo.toml erhöht und nach main gepusht -> Tag vX.Y.Z + Release automatisch
+# - Tag vX.Y.Z gepusht oder Release im Browser veröffentlicht -> Release für diesen Tag
+# - Manuell gestartet (Actions -> Run workflow) -> Testbuild, nur als Artefakt
 on:
   push:
+    branches: [main]
     tags: ["v*"]
-  # Release im Browser veröffentlicht (Releases -> Draft a new release)
   release:
     types: [published]
-  # Manuell starten = Testbuild, AppImage landet nur als Artefakt am Lauf
   workflow_dispatch:
 
 permissions:
   contents: write
 
-# Tag-Push und Browser-Release für dieselbe Version laufen nacheinander, nicht parallel
 concurrency:
   group: release-${{ github.ref }}
 
 jobs:
+  meta:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      skip: ${{ steps.v.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Version bestimmen
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          TAG=""; SKIP=false
+          case "$GITHUB_EVENT_NAME/$GITHUB_REF_TYPE" in
+            push/tag|release/tag)
+              TAG="$GITHUB_REF_NAME"
+              [[ "$TAG" == "v$VER" ]] || echo "::warning::Tag $TAG passt nicht zur Version $VER in Cargo.toml"
+              ;;
+            push/branch)
+              # Nur bauen, wenn es für diese Version noch kein Release gibt
+              if gh release view "v$VER" >/dev/null 2>&1 \
+                 || git ls-remote --exit-code --tags origin "refs/tags/v$VER" >/dev/null; then
+                echo "v$VER existiert schon – kein neues Release"; SKIP=true
+              else
+                TAG="v$VER"
+              fi
+              ;;
+          esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "skip=$SKIP" >> "$GITHUB_OUTPUT"
+          echo "Version $VER, Release-Tag: ${TAG:-keins (Testbuild)}"
+
   appimage:
+    needs: meta
+    if: needs.meta.outputs.skip != 'true'
     # Ubuntu 24.04 (glibc 2.39) – läuft auf CachyOS/Arch und allen aktuellen Distros
     runs-on: ubuntu-24.04
     env:
       HAS_AMO_KEY: ${{ secrets.AMO_JWT_ISSUER != '' }}
+      TAG: ${{ needs.meta.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
 
@@ -32,7 +70,7 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libvulkan-dev \
             libfontconfig1-dev libfreetype-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev \
             libxcb-randr0-dev libxcb-xfixes0-dev libxcb-shape0-dev libasound2-dev \
-            libzstd-dev libssl-dev squashfs-tools
+            libzstd-dev libssl-dev squashfs-tools zsync
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -42,17 +80,23 @@ jobs:
         run: cargo test --release
 
       - name: AppImage bauen
+        env:
+          # Nur Releases bekommen die Update-Info (AppImageUpdate, Gear Lever, AppImageLauncher …)
+          UPDATE_INFO: ${{ needs.meta.outputs.tag != '' && format('gh-releases-zsync|{0}|{1}|latest|Hyperbolic-*-x86_64.AppImage.zsync', github.repository_owner, github.event.repository.name) || '' }}
         run: ./build-appimage.sh
 
       - name: Release-Dateien zusammenstellen
         id: name
         run: |
-          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then V="$GITHUB_REF_NAME"; else V="dev-${GITHUB_SHA::7}"; fi
+          V="${TAG:-dev-${GITHUB_SHA::7}}"
+          F="Hyperbolic-${V}-x86_64.AppImage"
           mkdir -p dist
-          mv Hyperbolic-x86_64.AppImage "dist/Hyperbolic-${V}-x86_64.AppImage"
-          # Firefox-Add-on: bei Tags die Version aus dem Tag übernehmen (v1.2.3 -> 1.2.3)
-          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            jq --arg v "${V#v}" '.version = $v' browser-extension/manifest.json > m.json
+          mv Hyperbolic-x86_64.AppImage "dist/$F"
+          # Delta-Updates: zsync-Datei verweist relativ auf das AppImage im selben Release
+          if [[ -n "$TAG" ]]; then
+            (cd dist && zsyncmake -u "$F" -o "$F.zsync" "$F")
+            # Firefox-Add-on bekommt die Version aus dem Tag (v1.2.3 -> 1.2.3)
+            jq --arg v "${TAG#v}" '.version = $v' browser-extension/manifest.json > m.json
             mv m.json browser-extension/manifest.json
           fi
           (cd browser-extension && zip -r -X "../dist/Hyperbolic-Firefox-${V}-unsigniert.xpi" . -x '*.md')
@@ -62,7 +106,7 @@ jobs:
       # hinterlegt (AMO_JWT_ISSUER / AMO_JWT_SECRET), wird das Add-on von Mozilla signiert
       # und lässt sich dauerhaft in Firefox installieren.
       - name: Firefox-Add-on signieren (optional)
-        if: github.ref_type == 'tag' && env.HAS_AMO_KEY == 'true'
+        if: env.TAG != '' && env.HAS_AMO_KEY == 'true'
         continue-on-error: true
         env:
           AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
@@ -84,15 +128,15 @@ jobs:
           path: dist/*
 
       - name: GitHub Release erstellen bzw. Dateien anhängen
-        if: github.ref_type == 'tag'
+        if: env.TAG != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           # Gibt es das Release schon (im Browser erstellt oder paralleler Lauf), nur hochladen
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/* \
-              --title "Hyperbolic $GITHUB_REF_NAME" --generate-notes \
-            || gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" \
+              --title "Hyperbolic $TAG" --generate-notes \
+            || gh release upload "$TAG" dist/* --clobber
           fi

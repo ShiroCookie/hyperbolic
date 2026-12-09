@@ -1415,7 +1415,7 @@ impl HyperApp {
                 .child(sponsor)
                 .child(sep())
                 .child(ytdlp)
-                .child(div().text_xs().text_color(muted).child(format!("Einstellungen: {}", Config::path().display()))),
+                .child(div().text_xs().text_color(muted).child(format!("Hyperbolic {}  ·  Einstellungen: {}", env!("CARGO_PKG_VERSION"), Config::path().display()))),
         )
     }
 }

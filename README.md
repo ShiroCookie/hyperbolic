@@ -80,6 +80,8 @@ chmod +x Hyperbolic-x86_64.AppImage
 ./Hyperbolic-x86_64.AppImage
 ```
 
+Lizenz: MIT (siehe `LICENSE`). Die eingebauten Icons stammen von [Lucide](https://lucide.dev) (ISC-Lizenz).
+
 Selbst bauen (braucht `rust` und `squashfs-tools`):
 
 ```bash
@@ -94,17 +96,30 @@ Mit `BUNDLE_YTDLP=1 ./build-appimage.sh` wird yt-dlp mit ins AppImage gepackt.
 
 Die Einstellungen liegen in `~/.config/hyperbolic/config.toml`.
 
-### Automatische Releases
+### Automatische Updates
 
-GitHub Actions (`.github/workflows/release.yml`) baut das AppImage bei jedem Versions-Tag und
-hängt es samt SHA256-Prüfsumme an ein GitHub Release:
+Jedes Release-AppImage enthält die Update-Information nach AppImage-Standard
+(`gh-releases-zsync|ShiroCookie|hyperbolic|latest|Hyperbolic-*-x86_64.AppImage.zsync`).
+Zu jedem Release gehört außerdem eine `.zsync`-Datei, damit Updates nur die geänderten Teile laden.
+Gear Lever, AppImageUpdate und AppImageLauncher finden Updates darüber selbst.
 
-```bash
-git tag v0.1.0 && git push origin v0.1.0
+Fragt ein Manager nach einer Update-URL, passt diese:
+
+```
+https://github.com/ShiroCookie/hyperbolic/releases/download/*/Hyperbolic-*-x86_64.AppImage
 ```
 
-Unter *Actions → Release AppImage → Run workflow* lässt sich auch ein Testbuild ohne Release
-starten. Das AppImage hängt dann als Artefakt am Lauf.
+Die Version steht in Hyperbolic unten in den Einstellungen.
+
+### Releases bauen
+
+GitHub Actions (`.github/workflows/release.yml`) baut AppImage, `.zsync`, Firefox-Add-on und Prüfsummen und
+veröffentlicht sie als GitHub Release:
+
+- **Automatisch:** `version` in `Cargo.toml` erhöhen und nach `main` pushen. Gibt es für die Version noch
+  kein Release, entstehen Tag `vX.Y.Z` und Release von selbst.
+- **Per Tag:** `git tag v0.2.0 && git push origin v0.2.0`, oder im Browser unter *Releases → Draft a new release*.
+- **Testbuild ohne Release:** *Actions → Release AppImage → Run workflow*. Das Ergebnis hängt als Artefakt am Lauf.
 
 ## Entwicklung
 

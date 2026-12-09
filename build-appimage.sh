@@ -2,6 +2,8 @@
 # Baut Hyperbolic-x86_64.AppImage.
 #   ./build-appimage.sh                 # ohne gebündeltes yt-dlp (nutzt System/verwaltete Kopie)
 #   BUNDLE_YTDLP=1 ./build-appimage.sh  # yt-dlp_linux mit ins AppImage packen
+#   UPDATE_INFO='gh-releases-zsync|…' ./build-appimage.sh
+#                                       # Update-Info für AppImageUpdate/Gear Lever einbetten
 # Benötigt: cargo, mksquashfs (squashfs-tools), curl
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -47,6 +49,16 @@ mkdir -p build
 [[ -f build/runtime-x86_64 ]] || curl -L --fail -o build/runtime-x86_64 "$RUNTIME_URL"
 rm -f build/app.squashfs
 mksquashfs "$APPDIR" build/app.squashfs -root-owned -noappend -comp zstd -quiet
-cat build/runtime-x86_64 build/app.squashfs > "$OUT"
+cp build/runtime-x86_64 build/runtime-patched
+if [[ -n "${UPDATE_INFO:-}" ]]; then
+  # Die Runtime hat dafür eine eigene ELF-Sektion .upd_info (1024 Bytes)
+  read -r UPD_OFF UPD_SIZE < <(readelf -S --wide build/runtime-patched \
+    | awk '{ for (i = 1; i <= NF; i++) if ($i == ".upd_info") print $(i+3), $(i+4) }')
+  [[ -n "$UPD_OFF" ]] || { echo "Runtime ohne .upd_info-Sektion" >&2; exit 1; }
+  (( ${#UPDATE_INFO} < 16#$UPD_SIZE )) || { echo "UPDATE_INFO zu lang" >&2; exit 1; }
+  printf '%s' "$UPDATE_INFO" | dd of=build/runtime-patched bs=1 seek=$((16#$UPD_OFF)) conv=notrunc status=none
+  echo "Update-Info eingebettet: $UPDATE_INFO"
+fi
+cat build/runtime-patched build/app.squashfs > "$OUT"
 chmod +x "$OUT"
 echo "Fertig: $OUT ($(du -h "$OUT" | cut -f1))"
