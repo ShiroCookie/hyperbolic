@@ -196,6 +196,48 @@ pub fn aria2_wrapper() -> Option<PathBuf> {
     Some(path)
 }
 
+/// Neueste veröffentlichte yt-dlp-Version, z. B. "2026.12.10".
+/// Erst über die Weiterleitung von /releases/latest (kein API-Limit), sonst über die GitHub-API.
+/// `HYPERBOLIC_LATEST_YTDLP` überschreibt das (nur zum Testen).
+pub fn latest_version() -> Option<String> {
+    if let Ok(v) = std::env::var("HYPERBOLIC_LATEST_YTDLP") {
+        return version_key(&v).map(|_| v);
+    }
+    let curl = |args: &[&str]| -> Option<String> {
+        let out = Command::new("curl").args(["-s", "--max-time", "10"]).args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    curl(&["-IL", "--fail", "-o", "/dev/null", "-w", "%{url_effective}", "https://github.com/yt-dlp/yt-dlp/releases/latest"])
+        .and_then(|url| tag_from_release_url(&url))
+        .or_else(|| {
+            curl(&["--fail", "-H", "Accept: application/vnd.github+json", "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"])
+                .and_then(|json| tag_from_api(&json))
+        })
+}
+
+fn tag_from_release_url(url: &str) -> Option<String> {
+    let tag = url.trim().rsplit_once("/tag/")?.1.to_string();
+    version_key(&tag).map(|_| tag)
+}
+
+fn tag_from_api(json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let tag = v.get("tag_name")?.as_str()?.to_string();
+    version_key(&tag).map(|_| tag)
+}
+
+/// "2026.12.10" / "2026.12.10.1" -> vergleichbare Zahlenfolge
+fn version_key(v: &str) -> Option<Vec<u64>> {
+    let v = v.trim().trim_start_matches(|c: char| !c.is_ascii_digit());
+    let parts: Option<Vec<u64>> = v.split('.').map(|p| p.parse().ok()).collect();
+    parts.filter(|p| p.len() >= 3)
+}
+
+/// `installed` älter als `latest`? Unbekannte Formate gelten als aktuell.
+pub fn is_outdated(installed: &str, latest: &str) -> bool {
+    matches!((version_key(installed), version_key(latest)), (Some(i), Some(l)) if i < l)
+}
+
 /// Lädt bzw. aktualisiert die verwaltete yt-dlp-Kopie. Blockierend.
 pub fn install_or_update() -> Result<String, String> {
     let target = managed_path();
@@ -582,6 +624,19 @@ mod tests {
         assert_eq!(ch[0].end_time - ch[0].start_time, 60.5);
         assert_eq!(ch[0].kind, "skip");
         assert_eq!(parse_info_line("/old/path.mkv").unwrap().filepath, PathBuf::from("/old/path.mkv"));
+    }
+
+    #[test]
+    fn version_compare() {
+        assert!(is_outdated("2026.11.23", "2026.12.10"));
+        assert!(is_outdated("2026.12.10", "2026.12.10.1"));
+        assert!(!is_outdated("2026.12.10", "2026.12.10"));
+        assert!(!is_outdated("2026.12.10.1", "2026.12.10"));
+        assert!(!is_outdated("unbekannt", "2026.12.10"));
+        assert_eq!(tag_from_release_url("https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.10").as_deref(), Some("2026.12.10"));
+        assert_eq!(tag_from_release_url("https://github.com/yt-dlp/yt-dlp/releases/latest"), None);
+        assert_eq!(tag_from_api(r#"{"tag_name":"2026.12.10.1","name":"yt-dlp 2026.12.10.1"}"#).as_deref(), Some("2026.12.10.1"));
+        assert_eq!(tag_from_api(r#"{"message":"API rate limit exceeded"}"#), None);
     }
 
     #[test]

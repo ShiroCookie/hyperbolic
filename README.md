@@ -23,6 +23,9 @@ Die eigentliche Arbeit machen **yt-dlp** und **ffmpeg**.
 - **Tempo:** *Parallele Downloads* lädt mehrere Videos gleichzeitig. *Gleichzeitige Fragmente* (yt-dlp `-N`, Standard 4) holt bei Streams aus vielen kleinen Teilen (HLS/DASH, z. B. Livestreams, Twitch, Vimeo) mehrere Teile parallel. Im Test mit 2 MB/s pro Verbindung waren das 1,8 MB/s bei 1 Fragment, 6,7 MB/s bei 4 und 11,8 MB/s bei 8. Normale YouTube-Videos laden ohnehin am Stück, dort ändert die Einstellung nichts.
 - **Mehrere Verbindungen pro Datei (optional, aria2c):** Lädt einzelne Dateien in bis zu 16 Teilen gleichzeitig. Im Test mit 2 MB/s pro Verbindung: 1,9 MB/s normal, 11 bis 12 MB/s mit 8 Verbindungen. Der Fortschritt bleibt live sichtbar. **Bei YouTube wird aria2c automatisch nicht genutzt**, denn dort ist yt-dlp allein schneller (gemessen: 43 MB/s gegenüber höchstens ~27 MB/s mit aria2c). Benötigt `sudo pacman -S aria2`.
 - Abbrechen, Wiederholen, Datei öffnen, Ordner zeigen.
+- **Übersteht Neustarts:** Die Download-Liste bleibt erhalten (`~/.local/share/hyperbolic/queue.json`). Beendest du Hyperbolic mit laufenden Downloads, werden sie angehalten und beim nächsten Start fortgesetzt; yt-dlp lädt angefangene Dateien weiter. Fertige Einträge, deren Datei nicht mehr existiert (z. B. RAM-Disk nach einem Neustart), verschwinden automatisch. Schickst du ein Video, das noch da ist, erscheint „Schon heruntergeladen“ mit **Abspielen**, statt es neu zu laden.
+- **Benachrichtigungen:** „Download fertig“ mit **Abspielen** (auch per Klick auf die Meldung) und **Im Ordner zeigen**; Fehler werden ebenfalls gemeldet.
+- **yt-dlp bleibt aktuell:** Beim Start aktualisiert Hyperbolic seine eigene yt-dlp-Kopie. Ist ein System-yt-dlp veraltet, erscheint ein Hinweis mit Lösung. Alle drei Funktionen lassen sich in den Einstellungen abschalten.
 
 ## Firefox-Add-on „Hyperbolic Sender“
 

@@ -170,6 +170,12 @@ pub struct Config {
     pub concurrent_fragments: u32,
     /// Einzelne Dateien über aria2c mit mehreren Verbindungen laden (muss installiert sein)
     pub use_aria2: bool,
+    /// yt-dlp beim Start aktualisieren (eigene Kopie) bzw. veraltetes System-yt-dlp melden
+    pub auto_update_ytdlp: bool,
+    /// Benachrichtigung bei fertigen/fehlgeschlagenen Downloads
+    pub notifications: bool,
+    /// Beim Beenden unterbrochene Downloads beim nächsten Start fortsetzen
+    pub resume_downloads: bool,
     /// Verbindungen pro Datei für aria2c (-x/-s, max. 16)
     pub aria2_connections: u32,
     pub filename_template: String,
@@ -211,6 +217,9 @@ impl Default for Config {
             max_parallel: 2,
             concurrent_fragments: 4,
             use_aria2: false,
+            auto_update_ytdlp: true,
+            notifications: true,
+            resume_downloads: true,
             aria2_connections: 8,
             filename_template: "%(title)s [%(id)s].%(ext)s".into(),
             cookies_browser: String::new(),

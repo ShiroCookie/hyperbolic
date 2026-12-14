@@ -1,5 +1,7 @@
 mod config;
 mod launch;
+mod notify;
+mod queue;
 mod server;
 mod stats;
 mod ytdlp;
@@ -41,6 +43,24 @@ enum JobState {
     Cancelled,
 }
 
+impl JobState {
+    /// Laufende Downloads werden als "wartend" gespeichert und beim nächsten Start fortgesetzt
+    fn to_saved(&self) -> queue::SavedState {
+        match self {
+            JobState::Queued | JobState::Running => queue::SavedState::Queued,
+            JobState::Done => queue::SavedState::Done,
+            JobState::Failed(e) => queue::SavedState::Failed(e.clone()),
+            JobState::Cancelled => queue::SavedState::Cancelled,
+        }
+    }
+}
+
+/// Hinweis oben in der Download-Liste (z. B. "Schon heruntergeladen")
+struct Notice {
+    text: String,
+    file: Option<PathBuf>,
+}
+
 struct Job {
     id: usize,
     url: String,
@@ -77,6 +97,11 @@ struct HyperApp {
     confirm_reset: bool,
     /// Nach den laufenden Downloads automatisch beenden
     quit_when_done: bool,
+    /// Zuletzt gespeicherter Stand der Download-Liste (queue.json)
+    queue_saved: String,
+    notice: Option<Notice>,
+    /// System-yt-dlp ist veraltet: (installiert, aktuell)
+    ytdlp_outdated: Option<(String, String)>,
 
     url_input: Entity<InputState>,
     quality_override: Choice,
@@ -237,6 +262,9 @@ impl HyperApp {
             stats: stats::Stats::load(),
             confirm_reset: false,
             quit_when_done: false,
+            queue_saved: String::new(),
+            notice: None,
+            ytdlp_outdated: None,
             url_input,
             quality_override,
             dir_input,
@@ -253,6 +281,33 @@ impl HyperApp {
             _poll: poll,
         };
         app.refresh_tools(cx);
+        app.startup_update(cx);
+
+        // Download-Liste vom letzten Mal (unterbrochene Downloads laufen weiter)
+        for saved in queue::restore(queue::load(), app.cfg.resume_downloads) {
+            let id = app.next_id;
+            app.next_id += 1;
+            app.jobs.push(Job {
+                id,
+                url: saved.url,
+                title: saved.title,
+                quality: saved.quality,
+                state: match saved.state {
+                    queue::SavedState::Queued => JobState::Queued,
+                    queue::SavedState::Done => JobState::Done,
+                    queue::SavedState::Failed(e) => JobState::Failed(e),
+                    queue::SavedState::Cancelled => JobState::Cancelled,
+                },
+                fraction: None,
+                speed: None,
+                eta: None,
+                phase: "Wird fortgesetzt…".into(),
+                files: saved.files,
+                pid: None,
+                sb_actions: saved.sb_actions,
+            });
+        }
+        app.start_queued();
 
         // Fenster schließen, während Downloads laufen -> nachfragen statt abbrechen
         let weak = cx.entity().downgrade();
@@ -295,6 +350,44 @@ impl HyperApp {
         .detach();
     }
 
+    /// Beim Start: eigene yt-dlp-Kopie aktualisieren bzw. veraltetes System-yt-dlp erkennen.
+    fn startup_update(&mut self, cx: &mut Context<Self>) {
+        if !self.cfg.auto_update_ytdlp {
+            return;
+        }
+        let cfg = self.cfg.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match ytdlp::resolve(&cfg) {
+                        // Eigene Kopie: einfach aktualisieren (yt-dlp -U ersetzt die Datei atomar)
+                        Some((_, ytdlp::Source::Managed)) => (ytdlp::install_or_update().ok(), None),
+                        // System/AppImage/eigener Pfad: nur prüfen und ggf. Hinweis zeigen
+                        Some(_) => {
+                            let installed = ytdlp::check_tools(&cfg).ytdlp.map(|(_, _, v)| v);
+                            let outdated = match (installed, ytdlp::latest_version()) {
+                                (Some(i), Some(l)) if ytdlp::is_outdated(&i, &l) => Some((i, l)),
+                                _ => None,
+                            };
+                            (None, outdated)
+                        }
+                        None => (None, None),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some(msg) = result.0 {
+                    app.update_msg = Some(msg);
+                    app.refresh_tools(cx);
+                }
+                app.ytdlp_outdated = result.1;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn update_ytdlp(&mut self, cx: &mut Context<Self>) {
         if self.updating {
             return;
@@ -306,6 +399,9 @@ impl HyperApp {
             let res = cx.background_executor().spawn(async move { ytdlp::install_or_update() }).await;
             let _ = this.update(cx, |app, cx| {
                 app.updating = false;
+                if res.is_ok() {
+                    app.ytdlp_outdated = None;
+                }
                 app.update_msg = Some(match res {
                     Ok(m) => m,
                     Err(e) => format!("Fehler: {e}"),
@@ -327,6 +423,25 @@ impl HyperApp {
     fn add_urls(&mut self, text: &str, quality: Quality, cx: &mut Context<Self>) -> usize {
         let mut n = 0;
         for url in text.split_whitespace().filter(|u| u.starts_with("http://") || u.starts_with("https://")) {
+            // Schon in der Liste? Läuft er noch oder liegt die Datei noch da, nicht doppelt laden.
+            // (Ist die Datei weg, z. B. RAM-Disk nach Neustart, wird ganz normal neu geladen.)
+            if let Some(existing) = self.jobs.iter().find(|j| j.url == url) {
+                let name = existing.title.clone().unwrap_or_else(|| url.to_string());
+                let file = existing.files.iter().find(|f| f.exists()).cloned();
+                match existing.state {
+                    JobState::Queued | JobState::Running => {
+                        self.notice = Some(Notice { text: format!("Wird schon geladen: {name}"), file: None });
+                        continue;
+                    }
+                    JobState::Done if file.is_some() => {
+                        self.notice = Some(Notice { text: format!("Schon heruntergeladen: {name}"), file });
+                        continue;
+                    }
+                    _ => {}
+                }
+                let id = existing.id;
+                self.jobs.retain(|j| j.id != id);
+            }
             self.jobs.push(Job {
                 id: self.next_id,
                 url: url.to_string(),
@@ -351,7 +466,9 @@ impl HyperApp {
 
     fn add_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.url_input.read(cx).value().to_string();
-        if self.add_urls(&text, self.selected_quality(cx), cx) > 0 {
+        let added = self.add_urls(&text, self.selected_quality(cx), cx);
+        // Auch leeren, wenn der Link schon in der Liste war (Hinweis wird oben angezeigt)
+        if added > 0 || self.notice.is_some() {
             self.url_input.update(cx, |s, cx| s.set_value("", window, cx));
         }
     }
@@ -441,8 +558,17 @@ impl HyperApp {
                                     self.stats.save();
                                 }
                                 job.files = infos.into_iter().map(|i| i.filepath).collect();
+                                if self.cfg.notifications {
+                                    let title = job.title.clone().unwrap_or_else(|| job.url.clone());
+                                    notify::finished(&title, &job.files, &self.cfg.output_dir);
+                                }
                             }
-                            Err(e) => job.state = JobState::Failed(e),
+                            Err(e) => {
+                                if self.cfg.notifications {
+                                    notify::failed(job.title.as_deref().unwrap_or(&job.url), &e);
+                                }
+                                job.state = JobState::Failed(e);
+                            }
                         }
                     }
                 }
@@ -452,27 +578,47 @@ impl HyperApp {
             self.start_queued();
             cx.notify();
         }
+        self.save_queue();
         if self.quit_when_done && self.active_count() == 0 {
             cx.quit();
         }
     }
 
-    /// Laufende + wartende Downloads
-    fn active_count(&self) -> usize {
-        self.jobs.iter().filter(|j| matches!(j.state, JobState::Running | JobState::Queued)).count()
+    fn save_queue(&mut self) {
+        let saved: Vec<queue::SavedJob> = self
+            .jobs
+            .iter()
+            .map(|j| queue::SavedJob {
+                url: j.url.clone(),
+                title: j.title.clone(),
+                quality: j.quality,
+                state: j.state.to_saved(),
+                files: j.files.clone(),
+                sb_actions: j.sb_actions.clone(),
+            })
+            .collect();
+        queue::save_if_changed(&saved, &mut self.queue_saved);
     }
 
-    /// Bricht alles ab (inkl. ffmpeg, ganze Prozessgruppe). Angefangene .part-Dateien
-    /// bleiben liegen; yt-dlp setzt sie beim nächsten Download desselben Videos fort.
-    fn cancel_all(&mut self) {
+    /// Beim Beenden: yt-dlp anhalten (inkl. ffmpeg). Mit "fortsetzen" bleiben die Downloads
+    /// als wartend gespeichert und laufen beim nächsten Start weiter (.part wird fortgesetzt).
+    fn stop_for_quit(&mut self) {
+        let resume = self.cfg.resume_downloads;
         for job in &mut self.jobs {
             if let Some(pid) = job.pid.take() {
                 ytdlp::kill(pid);
             }
-            if matches!(job.state, JobState::Queued | JobState::Running) {
+            if !resume && matches!(job.state, JobState::Queued | JobState::Running) {
                 job.state = JobState::Cancelled;
             }
         }
+        // Explizit speichern: nach cx.quit() läuft kein poll() mehr
+        self.save_queue();
+    }
+
+    /// Laufende + wartende Downloads
+    fn active_count(&self) -> usize {
+        self.jobs.iter().filter(|j| matches!(j.state, JobState::Running | JobState::Queued)).count()
     }
 
     fn confirm_quit(app: WeakEntity<Self>, window: &mut Window, cx: &mut App) {
@@ -493,10 +639,12 @@ impl HyperApp {
                 1 => text += ", einer wartet in der Schlange",
                 n => text += &format!(", {n} warten in der Schlange"),
             }
-            text += if running + queued == 1 {
-                ". Beim Beenden wird er abgebrochen."
-            } else {
-                ". Beim Beenden werden sie abgebrochen."
+            let resume = app.upgrade().is_some_and(|a| a.read(cx).cfg.resume_downloads);
+            text += match (running + queued == 1, resume) {
+                (true, true) => ". Beim Beenden wird er angehalten und beim nächsten Start fortgesetzt.",
+                (false, true) => ". Beim Beenden werden sie angehalten und beim nächsten Start fortgesetzt.",
+                (true, false) => ". Beim Beenden wird er abgebrochen.",
+                (false, false) => ". Beim Beenden werden sie abgebrochen.",
             };
             let (later, now) = (app.clone(), app.clone());
             dialog
@@ -529,9 +677,9 @@ impl HyperApp {
                         .child(
                             Button::new("quit-now")
                                 .danger()
-                                .label("Abbrechen & beenden")
+                                .label(if resume { "Jetzt beenden" } else { "Abbrechen & beenden" })
                                 .on_click(move |_, _, cx| {
-                                    let _ = now.update(cx, |app, _| app.cancel_all());
+                                    let _ = now.update(cx, |app, _| app.stop_for_quit());
                                     cx.quit();
                                 }),
                         ),
@@ -704,6 +852,61 @@ impl HyperApp {
             .gap_3()
             .child(input_row)
             .child(info)
+            .when_some(self.ytdlp_outdated.clone(), |this, (installed, latest)| {
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(cx.theme().warning)
+                        .text_sm()
+                        .child(Icon::new(IconName::TriangleAlert).text_color(cx.theme().warning))
+                        .child(div().flex_1().min_w_0().child(format!(
+                            "yt-dlp ist veraltet ({installed}, aktuell {latest}). Bei YouTube-Fehlern hilft „sudo pacman -Syu yt-dlp“ – oder eine eigene, automatisch aktuelle Kopie:"
+                        )))
+                        .child(
+                            Button::new("outdated-fix")
+                                .small()
+                                .label("Eigene Kopie verwenden")
+                                .loading(self.updating)
+                                .on_click(cx.listener(|this, _, _, cx| this.update_ytdlp(cx))),
+                        ),
+                )
+            })
+            .when_some(self.notice.as_ref(), |this, notice| {
+                let file = notice.file.clone();
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .text_sm()
+                        .child(Icon::new(IconName::Info).text_color(muted))
+                        .child(div().flex_1().min_w_0().truncate().child(notice.text.clone()))
+                        .when_some(file, |row, f| {
+                            row.child(
+                                Button::new("notice-play")
+                                    .small()
+                                    .icon(IconName::Play)
+                                    .label("Abspielen")
+                                    .on_click(move |_, _, cx| cx.open_with_system(&f)),
+                            )
+                        })
+                        .child(
+                            Button::new("notice-close")
+                                .ghost()
+                                .small()
+                                .icon(IconName::X)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.notice = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .when(self.quit_when_done, |this| {
                 this.child(
                     h_flex()
@@ -1215,6 +1418,18 @@ impl HyperApp {
                 muted,
             ))
             .child(Self::row(
+                "Nach einem Neustart",
+                Some("Download-Liste bleibt erhalten; Fertige, deren Datei fehlt (z. B. RAM-Disk), werden aussortiert"),
+                self.cfg_check("resume", "Unterbrochene Downloads fortsetzen", |c| c.resume_downloads, |c, v| c.resume_downloads = v, cx),
+                muted,
+            ))
+            .child(Self::row(
+                "Benachrichtigungen",
+                Some("„Fertig“ mit Abspielen/Ordner-Knopf, außerdem bei Fehlern"),
+                self.cfg_check("notify", "Bei fertigen Downloads melden", |c| c.notifications, |c, v| c.notifications = v, cx),
+                muted,
+            ))
+            .child(Self::row(
                 "Dunkles Design",
                 None,
                 Checkbox::new("dark").label("Aktiv").checked(self.cfg.dark_mode).on_click(cx.listener(|this, v: &bool, window, cx| {
@@ -1372,6 +1587,13 @@ impl HyperApp {
         };
         let ytdlp = Self::section("yt-dlp & Werkzeuge")
             .child(tools)
+            .child(self.cfg_check(
+                "autoupd",
+                "yt-dlp beim Start aktualisieren (eigene Kopie) bzw. veraltetes System-yt-dlp melden",
+                |c| c.auto_update_ytdlp,
+                |c, v| c.auto_update_ytdlp = v,
+                cx,
+            ))
             .child(
                 h_flex()
                     .gap_2()
