@@ -176,6 +176,8 @@ pub struct Config {
     pub notifications: bool,
     /// Beim Beenden unterbrochene Downloads beim nächsten Start fortsetzen
     pub resume_downloads: bool,
+    /// Mit mpv abspielen: erstes Video startet mpv, weitere werden an die Playlist angehängt
+    pub use_mpv: bool,
     /// Verbindungen pro Datei für aria2c (-x/-s, max. 16)
     pub aria2_connections: u32,
     pub filename_template: String,
@@ -220,6 +222,7 @@ impl Default for Config {
             auto_update_ytdlp: true,
             notifications: true,
             resume_downloads: true,
+            use_mpv: true,
             aria2_connections: 8,
             filename_template: "%(title)s [%(id)s].%(ext)s".into(),
             cookies_browser: String::new(),

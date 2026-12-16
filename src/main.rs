@@ -1,6 +1,7 @@
 mod config;
 mod launch;
 mod notify;
+mod player;
 mod queue;
 mod server;
 mod stats;
@@ -560,7 +561,7 @@ impl HyperApp {
                                 job.files = infos.into_iter().map(|i| i.filepath).collect();
                                 if self.cfg.notifications {
                                     let title = job.title.clone().unwrap_or_else(|| job.url.clone());
-                                    notify::finished(&title, &job.files, &self.cfg.output_dir);
+                                    notify::finished(&title, &job.files, &self.cfg.output_dir, self.cfg.use_mpv);
                                 }
                             }
                             Err(e) => {
@@ -876,6 +877,7 @@ impl HyperApp {
             })
             .when_some(self.notice.as_ref(), |this, notice| {
                 let file = notice.file.clone();
+                let use_mpv = self.cfg.use_mpv;
                 this.child(
                     h_flex()
                         .gap_2()
@@ -892,7 +894,7 @@ impl HyperApp {
                                     .small()
                                     .icon(IconName::Play)
                                     .label("Abspielen")
-                                    .on_click(move |_, _, cx| cx.open_with_system(&f)),
+                                    .on_click(move |_, _, _| player::play_in_background(f.clone(), use_mpv)),
                             )
                         })
                         .child(
@@ -999,14 +1001,15 @@ impl HyperApp {
             JobState::Done => {
                 let file = job.files.first().cloned();
                 let dir = self.cfg.output_dir.clone();
+                let use_mpv = self.cfg.use_mpv;
                 if let Some(f) = file.clone() {
                     buttons = buttons.child(
                         Button::new(("play", id))
                             .ghost()
                             .small()
                             .icon(IconName::Play)
-                            .tooltip("Öffnen")
-                            .on_click(move |_, _, cx| cx.open_with_system(&f)),
+                            .tooltip(if use_mpv && player::mpv_available() { "Abspielen (mpv, wird eingereiht)" } else { "Abspielen" })
+                            .on_click(move |_, _, _| player::play_in_background(f.clone(), use_mpv)),
                     );
                 }
                 buttons = buttons.child(
@@ -1421,6 +1424,16 @@ impl HyperApp {
                 "Nach einem Neustart",
                 Some("Download-Liste bleibt erhalten; Fertige, deren Datei fehlt (z. B. RAM-Disk), werden aussortiert"),
                 self.cfg_check("resume", "Unterbrochene Downloads fortsetzen", |c| c.resume_downloads, |c, v| c.resume_downloads = v, cx),
+                muted,
+            ))
+            .child(Self::row(
+                "Abspielen",
+                Some(if player::mpv_available() {
+                    "Erstes Video startet mpv, jedes weitere wird an die Playlist angehängt"
+                } else {
+                    "mpv nicht gefunden (sudo pacman -S mpv) – bis dahin Standard-Player"
+                }),
+                self.cfg_check("mpv", "Mit mpv abspielen und einreihen", |c| c.use_mpv, |c, v| c.use_mpv = v, cx),
                 muted,
             ))
             .child(Self::row(

@@ -21,7 +21,7 @@ fn base(summary: &str, body: &str) -> Notification {
 }
 
 /// "Fertig" mit Abspielen (auch Klick auf die Meldung) und Ordner öffnen.
-pub fn finished(title: &str, files: &[PathBuf], dir: &Path) {
+pub fn finished(title: &str, files: &[PathBuf], dir: &Path, use_mpv: bool) {
     let file = files.first().cloned();
     let dir = file.as_ref().and_then(|f| f.parent().map(Path::to_path_buf)).unwrap_or_else(|| dir.to_path_buf());
     let body = match files.len() {
@@ -40,7 +40,7 @@ pub fn finished(title: &str, files: &[PathBuf], dir: &Path) {
             handle.wait_for_action(|action| match action {
                 "default" | "play" => {
                     if let Some(f) = &file {
-                        open(f);
+                        crate::player::play(f, use_mpv);
                     }
                 }
                 "folder" => open(&dir),
