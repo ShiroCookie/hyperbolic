@@ -5,6 +5,7 @@ mod player;
 mod queue;
 mod server;
 mod stats;
+mod subs;
 mod ytdlp;
 
 use config::{COOKIE_BROWSERS, Config, Container, Quality, SB_CATEGORIES, SbAction};
@@ -31,6 +32,7 @@ type Choice = Entity<SelectState<SearchableVec<SharedString>>>;
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Downloads,
+    Subs,
     Stats,
     Settings,
 }
@@ -103,6 +105,15 @@ struct HyperApp {
     notice: Option<Notice>,
     /// System-yt-dlp ist veraltet: (installiert, aktuell)
     ytdlp_outdated: Option<(String, String)>,
+    /// Abos und ihre Videos
+    subs: subs::Subs,
+    sub_input: Entity<InputState>,
+    /// Abfrage läuft (Aktualisieren oder neues Abo)
+    subs_busy: bool,
+    subs_error: Option<String>,
+    /// Vorschaubilder neu laden lassen (GPUI merkt sich Bilder pro Pfad)
+    thumbs_epoch: u32,
+    _subs_timer: Task<()>,
 
     url_input: Entity<InputState>,
     quality_override: Choice,
@@ -174,6 +185,7 @@ impl HyperApp {
         let url_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Link einfügen (YouTube, Vimeo, … – mehrere durch Leerzeichen getrennt)")
         });
+        let sub_input = cx.new(|cx| InputState::new(window, cx).placeholder("Kanal- oder Playlist-Link (YouTube-Kanal, Playlist, RSS-Feed …)"));
         let text = |v: String, ph: &'static str, window: &mut Window, cx: &mut Context<Self>| {
             cx.new(|cx| InputState::new(window, cx).placeholder(ph).default_value(v))
         };
@@ -202,6 +214,11 @@ impl HyperApp {
                 }
             }),
         ];
+        subs.push(cx.subscribe_in(&sub_input, window, |this, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.add_sub(window, cx);
+            }
+        }));
         // Texteingaben in den Einstellungen
         let text_fields: [(&Entity<InputState>, fn(&mut Config, String)); 4] = [
             (&dir_input, |c, v| c.output_dir = PathBuf::from(v)),
@@ -247,6 +264,17 @@ impl HyperApp {
             }
         });
 
+        // Abos: kurz nach dem Start und dann alle 30 Minuten aktualisieren
+        let subs_timer = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            loop {
+                if this.update(cx, |app, cx| app.refresh_subs(cx)).is_err() {
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_secs(30 * 60)).await;
+            }
+        });
+
         let mut app = Self {
             cfg,
             page: Page::Downloads,
@@ -266,6 +294,12 @@ impl HyperApp {
             queue_saved: String::new(),
             notice: None,
             ytdlp_outdated: None,
+            subs: subs::Subs::load(),
+            sub_input,
+            subs_busy: false,
+            subs_error: None,
+            thumbs_epoch: 0,
+            _subs_timer: subs_timer,
             url_input,
             quality_override,
             dir_input,
@@ -559,6 +593,10 @@ impl HyperApp {
                                     self.stats.save();
                                 }
                                 job.files = infos.into_iter().map(|i| i.filepath).collect();
+                                // Abo-Liste: als geladen merken (bleibt nach Neustart)
+                                if self.subs.mark_downloaded(&job.url) {
+                                    self.subs.save();
+                                }
                                 if self.cfg.notifications {
                                     let title = job.title.clone().unwrap_or_else(|| job.url.clone());
                                     notify::finished(&title, &job.files, &self.cfg.output_dir, self.cfg.use_mpv);
@@ -758,6 +796,7 @@ impl HyperApp {
             })
             .child(div().flex_1())
             .child(tab("tab-dl", "Downloads", IconName::Download, Page::Downloads, cx))
+            .child(tab("tab-subs", "Abos", IconName::Rss, Page::Subs, cx))
             .child(tab("tab-stats", "Statistik", IconName::ChartColumn, Page::Stats, cx))
             .child(tab("tab-set", "Einstellungen", IconName::Settings, Page::Settings, cx))
     }
@@ -1084,6 +1123,306 @@ impl HyperApp {
             )
             .children(progress)
             .into_any_element()
+    }
+
+    // ------------------------------------------------------------ Abos ----
+
+    /// Alle Abos im Hintergrund abfragen und neue Videos einarbeiten.
+    fn refresh_subs(&mut self, cx: &mut Context<Self>) {
+        if self.subs_busy || self.subs.subs.is_empty() {
+            return;
+        }
+        let Some((bin, _)) = ytdlp::resolve(&self.cfg) else {
+            self.subs_error = Some("yt-dlp nicht gefunden".into());
+            return;
+        };
+        self.subs_busy = true;
+        self.subs_error = None;
+        cx.notify();
+        let urls: Vec<String> = self.subs.subs.iter().map(|s| s.url.clone()).collect();
+        let cookies = self.cfg.cookies_browser.clone();
+        cx.spawn(async move |this, cx| {
+            let results = cx
+                .background_executor()
+                .spawn(async move { urls.into_iter().map(|u| { let r = subs::fetch(&bin, &u, &cookies); (u, r) }).collect::<Vec<_>>() })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let mut errors = vec![];
+                for (url, res) in results {
+                    match res {
+                        Ok((_, items)) => app.subs.merge(&url, items),
+                        Err(e) => {
+                            let name = app.subs.subs.iter().find(|s| s.url == url).map_or(url.clone(), |s| s.name.clone());
+                            errors.push(format!("{name}: {e}"));
+                        }
+                    }
+                }
+                app.subs.last_refresh = stats::now() as i64;
+                app.subs.save();
+                app.subs_busy = false;
+                app.subs_error = (!errors.is_empty()).then(|| errors.join(" · "));
+                app.load_thumbs(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_thumbs(&mut self, cx: &mut Context<Self>) {
+        let items = self.subs.items.clone();
+        cx.spawn(async move |this, cx| {
+            let new = cx
+                .background_executor()
+                .spawn(async move {
+                    let new = subs::fetch_thumbs(&items);
+                    subs::prune_thumbs(&items);
+                    new
+                })
+                .await;
+            if new {
+                let _ = this.update(cx, |app, cx| {
+                    app.thumbs_epoch += 1;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn add_sub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.sub_input.read(cx).value().trim().to_string();
+        if !(raw.starts_with("http://") || raw.starts_with("https://")) || self.subs_busy {
+            return;
+        }
+        let url = subs::normalize_url(&raw);
+        if self.subs.subs.iter().any(|s| s.url == url) {
+            self.subs_error = Some("Dieses Abo gibt es schon.".into());
+            cx.notify();
+            return;
+        }
+        let Some((bin, _)) = ytdlp::resolve(&self.cfg) else {
+            self.subs_error = Some("yt-dlp nicht gefunden".into());
+            cx.notify();
+            return;
+        };
+        self.subs_busy = true;
+        self.subs_error = None;
+        self.sub_input.update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+        let cookies = self.cfg.cookies_browser.clone();
+        cx.spawn(async move |this, cx| {
+            let fetch_url = url.clone();
+            let res = cx.background_executor().spawn(async move { subs::fetch(&bin, &fetch_url, &cookies) }).await;
+            let _ = this.update(cx, |app, cx| {
+                app.subs_busy = false;
+                match res {
+                    Ok((name, items)) => {
+                        app.subs.subs.push(subs::Subscription { url: url.clone(), name });
+                        app.subs.merge(&url, items);
+                        app.subs.save();
+                        app.load_thumbs(cx);
+                    }
+                    Err(e) => app.subs_error = Some(format!("Abo nicht möglich: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_subs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, border, card_bg, success) = (theme.muted_foreground, theme.border, theme.secondary, theme.success);
+
+        let header = h_flex()
+            .gap_2()
+            .child(div().flex_1().child(Input::new(&self.sub_input)))
+            .child(
+                Button::new("sub-add")
+                    .primary()
+                    .icon(IconName::Plus)
+                    .label("Abonnieren")
+                    .loading(self.subs_busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.add_sub(window, cx))),
+            )
+            .child(
+                Button::new("sub-refresh")
+                    .icon(IconName::RefreshCw)
+                    .tooltip("Jetzt aktualisieren")
+                    .disabled(self.subs.subs.is_empty() || self.subs_busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_subs(cx))),
+            );
+
+        let status = if self.subs_busy {
+            "Wird abgefragt…".to_string()
+        } else if self.subs.last_refresh > 0 {
+            let mins = (stats::now() as i64 - self.subs.last_refresh).max(0) / 60;
+            let ago = match mins {
+                0 => "gerade eben".to_string(),
+                1 => "vor 1 Minute".to_string(),
+                m => format!("vor {m} Minuten"),
+            };
+            format!("Aktualisiert {ago} · automatisch alle 30 Minuten")
+        } else {
+            "Automatisch alle 30 Minuten".to_string()
+        };
+
+        let chips = h_flex().gap_2().flex_wrap().children(self.subs.subs.iter().enumerate().map(|(i, sub)| {
+            let url = sub.url.clone();
+            h_flex()
+                .gap_1()
+                .pl_3()
+                .pr_1()
+                .py_0p5()
+                .rounded_full()
+                .border_1()
+                .border_color(border)
+                .text_sm()
+                .child(sub.name.clone())
+                .child(
+                    Button::new(("sub-rm", i))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::X)
+                        .tooltip("Abo entfernen")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.subs.remove(&url);
+                            this.subs.save();
+                            cx.notify();
+                        })),
+                )
+        }));
+
+        let list: AnyElement = if self.subs.subs.is_empty() {
+            v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .text_color(muted)
+                .child(Icon::new(IconName::Rss).size_8())
+                .child("Noch keine Abos")
+                .child(div().text_xs().child("Kanal-Link oben einfügen, z. B. https://www.youtube.com/@kanalname"))
+                .into_any_element()
+        } else {
+            let rows = self.subs.items.iter().take(300).enumerate().map(|(i, item)| {
+                let thumb = subs::thumb_path(item);
+                let thumb_el: AnyElement = if thumb.exists() {
+                    img(thumb).w(px(128.)).h(px(72.)).rounded_md().object_fit(ObjectFit::Cover).into_any_element()
+                } else {
+                    div()
+                        .w(px(128.))
+                        .h(px(72.))
+                        .rounded_md()
+                        .bg(border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::new(IconName::Film).text_color(muted))
+                        .into_any_element()
+                };
+                let mut meta = vec![item.channel.clone(), subs::fmt_relative(item.time())];
+                if let Some(d) = item.duration {
+                    meta.push(fmt_eta(d as u64));
+                }
+                let job = self.jobs.iter().rev().find(|j| j.url == item.url);
+                let file = job.and_then(|j| j.files.iter().find(|f| f.exists()).cloned());
+                let url = item.url.clone();
+                let action: AnyElement = match job.map(|j| &j.state) {
+                    Some(JobState::Running) | Some(JobState::Queued) => {
+                        let pct = job.and_then(|j| j.fraction).map(|f| format!(" {:.0} %", f * 100.0)).unwrap_or_default();
+                        div().text_xs().text_color(muted).child(format!("Lädt…{pct}")).into_any_element()
+                    }
+                    _ if item.downloaded => {
+                        let use_mpv = self.cfg.use_mpv;
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(success)
+                                    .child(Icon::new(IconName::CircleCheck).text_color(success))
+                                    .child("Geladen"),
+                            )
+                            .map(|this| match file {
+                                Some(f) => this.child(
+                                    Button::new(("sub-play", i))
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::Play)
+                                        .tooltip("Abspielen")
+                                        .on_click(move |_, _, _| player::play_in_background(f.clone(), use_mpv)),
+                                ),
+                                // Datei weg (z. B. RAM-Disk nach Neustart) -> erneut laden
+                                None => this.child(
+                                    Button::new(("sub-redl", i))
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::RotateCw)
+                                        .tooltip("Datei nicht mehr vorhanden – erneut laden")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let q = this.cfg.quality;
+                                            this.add_urls(&url, q, cx);
+                                        })),
+                                ),
+                            })
+                            .into_any_element()
+                    }
+                    _ => Button::new(("sub-dl", i))
+                        .small()
+                        .icon(IconName::Download)
+                        .label("Laden")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let q = this.cfg.quality;
+                            this.add_urls(&url, q, cx);
+                        }))
+                        .into_any_element(),
+                };
+                h_flex()
+                    .gap_3()
+                    .p_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(border)
+                    .bg(card_bg)
+                    .child(thumb_el)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).line_clamp(2).child(item.title.clone()))
+                            .child(div().text_xs().text_color(muted).truncate().child(meta.join("  ·  "))),
+                    )
+                    .child(div().flex_none().child(action))
+            });
+            div()
+                .id(("subs-list", self.thumbs_epoch as usize))
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .child(v_flex().gap_2().pr_2().children(rows))
+                .into_any_element()
+        };
+
+        v_flex()
+            .size_full()
+            .p_4()
+            .gap_3()
+            .child(header)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(status)
+                    .when_some(self.subs_error.clone(), |this, e| {
+                        this.child(div().min_w_0().truncate().text_color(cx.theme().danger).child(e))
+                    }),
+            )
+            .when(!self.subs.subs.is_empty(), |this| this.child(chips))
+            .child(list)
     }
 
     fn render_stats(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1659,6 +1998,7 @@ impl Render for HyperApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.page {
             Page::Downloads => self.render_downloads(cx).into_any_element(),
+            Page::Subs => self.render_subs(cx).into_any_element(),
             Page::Stats => self.render_stats(cx).into_any_element(),
             Page::Settings => self.render_settings(cx).into_any_element(),
         };

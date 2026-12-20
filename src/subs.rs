@@ -1,0 +1,395 @@
+//! Abos: Kanäle/Playlists abonnieren, neue Videos als gemeinsame Liste (neueste oben).
+//! Gespeichert in ~/.local/share/hyperbolic/subs.json, Vorschaubilder in ~/.cache/hyperbolic/thumbs.
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// So viele Videos pro Abo werden abgefragt bzw. behalten
+pub const PER_SUB: usize = 30;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Subscription {
+    /// Abgefragter Link (bei YouTube-Kanälen mit /videos)
+    pub url: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FeedItem {
+    pub id: String,
+    pub url: String,
+    pub title: String,
+    pub channel: String,
+    /// Zu welchem Abo das Video gehört
+    pub sub_url: String,
+    /// Veröffentlichung (Unix-Zeit), bei YouTube nur ungefähr ("vor 2 Tagen")
+    pub timestamp: Option<i64>,
+    /// Wann Hyperbolic das Video zum ersten Mal gesehen hat
+    pub first_seen: i64,
+    /// Position in der letzten Abfrage des Kanals (0 = neuestes)
+    pub rank: u32,
+    pub duration: Option<f64>,
+    pub thumb_url: Option<String>,
+    /// Schon heruntergeladen (bleibt über Neustarts erhalten)
+    #[serde(default)]
+    pub downloaded: bool,
+}
+
+impl FeedItem {
+    /// Sortierschlüssel: Veröffentlichung, sonst erstes Auftauchen
+    pub fn time(&self) -> i64 {
+        self.timestamp.unwrap_or(self.first_seen)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Subs {
+    #[serde(default)]
+    pub subs: Vec<Subscription>,
+    #[serde(default)]
+    pub items: Vec<FeedItem>,
+    #[serde(default)]
+    pub last_refresh: i64,
+    /// Alle jemals geladenen Video-Links – überlebt auch das Entfernen/Neu-Abonnieren
+    /// eines Kanals und gilt für Videos, die vorher über "Downloads" geladen wurden.
+    #[serde(default)]
+    pub downloaded: std::collections::BTreeSet<String>,
+}
+
+fn now() -> i64 {
+    crate::stats::now() as i64
+}
+
+impl Subs {
+    pub fn path() -> PathBuf {
+        dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("hyperbolic").join("subs.json")
+    }
+
+    pub fn load() -> Self {
+        std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let p = Self::path();
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let tmp = p.with_extension("json.tmp");
+        if let Ok(s) = serde_json::to_string_pretty(self)
+            && std::fs::write(&tmp, s).is_ok()
+        {
+            let _ = std::fs::rename(tmp, p);
+        }
+    }
+
+    /// Ergebnis einer Abfrage einarbeiten. Bekannte Videos behalten ihren Status
+    /// (geladen, erstes Auftauchen), neue kommen dazu, alte fallen pro Abo über PER_SUB weg.
+    pub fn merge(&mut self, sub_url: &str, fetched: Vec<FeedItem>) {
+        let t = now();
+        for mut item in fetched {
+            match self.items.iter_mut().find(|i| i.id == item.id && i.sub_url == sub_url) {
+                Some(known) => {
+                    known.title = item.title;
+                    known.rank = item.rank;
+                    known.duration = item.duration.or(known.duration);
+                    known.thumb_url = item.thumb_url.or(known.thumb_url.take());
+                    // Erste (genauere) Datumsangabe behalten: "vor 2 Tagen" wird mit der Zeit ungenauer
+                    known.timestamp = known.timestamp.or(item.timestamp);
+                }
+                None => {
+                    item.first_seen = t;
+                    item.downloaded = self.downloaded.contains(&item.url);
+                    self.items.push(item);
+                }
+            }
+        }
+        // Pro Abo nur die neuesten PER_SUB behalten
+        let mut of_sub: Vec<usize> = (0..self.items.len()).filter(|&i| self.items[i].sub_url == sub_url).collect();
+        of_sub.sort_by_key(|&i| self.items[i].rank);
+        let drop: Vec<String> = of_sub.iter().skip(PER_SUB).map(|&i| self.items[i].id.clone()).collect();
+        self.items.retain(|i| i.sub_url != sub_url || !drop.contains(&i.id));
+        self.sort();
+    }
+
+    /// Neueste oben; gleiche Zeit (z. B. gleicher Tag) -> Reihenfolge im Kanal
+    pub fn sort(&mut self) {
+        self.items.sort_by(|a, b| b.time().cmp(&a.time()).then(a.sub_url.cmp(&b.sub_url)).then(a.rank.cmp(&b.rank)));
+    }
+
+    pub fn remove(&mut self, sub_url: &str) {
+        self.subs.retain(|s| s.url != sub_url);
+        self.items.retain(|i| i.sub_url != sub_url);
+    }
+
+    pub fn mark_downloaded(&mut self, url: &str) -> bool {
+        let mut changed = self.downloaded.insert(url.to_string());
+        for i in self.items.iter_mut().filter(|i| i.url == url && !i.downloaded) {
+            i.downloaded = true;
+            changed = true;
+        }
+        changed
+    }
+}
+
+/// YouTube-Kanal ohne Tab -> /videos (sonst kämen Shorts/Livestreams/Startseiten-Regale dazu)
+pub fn normalize_url(url: &str) -> String {
+    let url = url.trim().trim_end_matches('/');
+    let is_yt_channel = crate::ytdlp::is_youtube(url)
+        && ["/@", "/channel/", "/c/", "/user/"].iter().any(|p| url.contains(p));
+    let has_tab = ["/videos", "/streams", "/shorts", "/playlists", "/featured", "/live", "/podcasts"]
+        .iter()
+        .any(|t| url.ends_with(t));
+    if is_yt_channel && !has_tab { format!("{url}/videos") } else { url.to_string() }
+}
+
+#[derive(Deserialize)]
+struct FlatEntry {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    ie_key: Option<String>,
+    #[serde(default)]
+    timestamp: Option<f64>,
+    #[serde(default)]
+    duration: Option<f64>,
+    #[serde(default)]
+    thumbnail: Option<String>,
+    #[serde(default)]
+    thumbnails: Vec<Thumb>,
+    #[serde(default)]
+    live_status: Option<String>,
+    #[serde(default)]
+    channel: Option<String>,
+    #[serde(default)]
+    uploader: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Thumb {
+    url: String,
+    #[serde(default)]
+    width: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct FlatPlaylist {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    channel: Option<String>,
+    #[serde(default)]
+    uploader: Option<String>,
+    #[serde(default)]
+    entries: Vec<Option<FlatEntry>>,
+}
+
+/// Wertet `yt-dlp --flat-playlist -J` aus: (Kanalname, Videos)
+pub fn parse_flat(json: &str, sub_url: &str) -> Result<(String, Vec<FeedItem>), String> {
+    let p: FlatPlaylist = serde_json::from_str(json).map_err(|e| format!("Unerwartete Antwort von yt-dlp: {e}"))?;
+    let name = p
+        .channel
+        .or(p.uploader)
+        .or_else(|| p.title.map(|t| t.trim_end_matches(" - Videos").to_string()))
+        .unwrap_or_else(|| sub_url.to_string());
+    let items = p
+        .entries
+        .into_iter()
+        .flatten()
+        // Angekündigte Premieren/Livestreams lassen sich noch nicht laden
+        .filter(|e| !matches!(e.live_status.as_deref(), Some("is_upcoming" | "is_live")))
+        .enumerate()
+        .filter_map(|(rank, e)| {
+            let url = e.url.clone().filter(|u| u.starts_with("http"))?;
+            let id = e.id.clone().unwrap_or_else(|| url.clone());
+            let youtube = e.ie_key.as_deref() == Some("Youtube") || crate::ytdlp::is_youtube(&url);
+            let thumb_url = if youtube && e.id.is_some() {
+                // Feste, kleine Vorschau (320×180) statt der wechselnden Links aus der Liste
+                Some(format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"))
+            } else {
+                e.thumbnail.clone().or_else(|| {
+                    // Möglichst ~320 px breit
+                    e.thumbnails.iter().min_by_key(|t| t.width.unwrap_or(0).abs_diff(320)).map(|t| t.url.clone())
+                })
+            };
+            Some(FeedItem {
+                title: e.title.clone().unwrap_or_else(|| id.clone()),
+                channel: e.channel.clone().or(e.uploader.clone()).unwrap_or_else(|| name.clone()),
+                id,
+                url,
+                sub_url: sub_url.to_string(),
+                timestamp: e.timestamp.map(|t| t as i64),
+                first_seen: 0,
+                rank: rank as u32,
+                duration: e.duration,
+                thumb_url,
+                downloaded: false,
+            })
+        })
+        .collect();
+    Ok((name, items))
+}
+
+/// Fragt ein Abo per yt-dlp ab (blockierend, im Hintergrund aufrufen).
+pub fn fetch(ytdlp: &Path, sub_url: &str, cookies_browser: &str) -> Result<(String, Vec<FeedItem>), String> {
+    let mut cmd = Command::new(ytdlp);
+    cmd.args(["--flat-playlist", "-J", "--no-warnings", "--playlist-end", &PER_SUB.to_string()])
+        .args(["--extractor-args", "youtubetab:approximate_date"]);
+    if !cookies_browser.is_empty() {
+        cmd.args(["--cookies-from-browser", cookies_browser]);
+    }
+    let out = cmd.arg("--").arg(sub_url).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let line = err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("yt-dlp-Fehler");
+        return Err(line.trim_start_matches("ERROR:").trim().to_string());
+    }
+    parse_flat(&String::from_utf8_lossy(&out.stdout), sub_url)
+}
+
+// ------------------------------------------------------- Vorschaubilder ----
+
+pub fn thumbs_dir() -> PathBuf {
+    dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("hyperbolic").join("thumbs")
+}
+
+/// Dateiname aus der Video-ID (oder einem Hash des Links), nur sichere Zeichen
+pub fn thumb_path(item: &FeedItem) -> PathBuf {
+    let safe = item.id.len() <= 64 && item.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let name = if safe {
+        item.id.clone()
+    } else {
+        // FNV-1a: stabil über Programmstarts hinweg
+        let h = item.id.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+        format!("h{h:016x}")
+    };
+    thumbs_dir().join(format!("{name}.jpg"))
+}
+
+/// Lädt fehlende Vorschaubilder (blockierend). Gibt zurück, ob neue dazugekommen sind.
+pub fn fetch_thumbs(items: &[FeedItem]) -> bool {
+    let _ = std::fs::create_dir_all(thumbs_dir());
+    let mut any = false;
+    for item in items {
+        let (Some(url), path) = (&item.thumb_url, thumb_path(item)) else { continue };
+        if path.exists() {
+            continue;
+        }
+        let tmp = path.with_extension("part");
+        let ok = Command::new("curl")
+            .args(["-sfL", "--max-time", "15", "-o"])
+            .arg(&tmp)
+            .arg("--")
+            .arg(url)
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok && std::fs::rename(&tmp, &path).is_ok() {
+            any = true;
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    any
+}
+
+/// Alte Vorschaubilder löschen, die zu keinem Video in der Liste mehr gehören
+pub fn prune_thumbs(items: &[FeedItem]) {
+    let keep: std::collections::HashSet<PathBuf> = items.iter().map(thumb_path).collect();
+    if let Ok(dir) = std::fs::read_dir(thumbs_dir()) {
+        for e in dir.flatten() {
+            if !keep.contains(&e.path()) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
+/// "heute", "gestern", "vor 3 Tagen", "vor 2 Wochen", sonst Datum
+pub fn fmt_relative(ts: i64) -> String {
+    let days = (now() - ts).max(0) / 86400;
+    match days {
+        0 => "heute".into(),
+        1 => "gestern".into(),
+        2..=13 => format!("vor {days} Tagen"),
+        14..=59 => format!("vor {} Wochen", days / 7),
+        _ => crate::stats::fmt_date(ts.max(0) as u64),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const YT: &str = r#"{"_type":"playlist","id":"UCabc","title":"Testkanal - Videos","channel":"Testkanal","uploader":"Testkanal","entries":[
+      {"_type":"url","ie_key":"Youtube","id":"vid00000001","url":"https://www.youtube.com/watch?v=vid00000001","title":"Neuestes","duration":615.0,"timestamp":1797000000,"thumbnails":[{"url":"https://i.ytimg.com/vi/vid00000001/hqdefault.jpg?sqp=x","width":168}]},
+      {"_type":"url","ie_key":"Youtube","id":"vid00000002","url":"https://www.youtube.com/watch?v=vid00000002","title":"Premiere","live_status":"is_upcoming"},
+      {"_type":"url","ie_key":"Youtube","id":"vid00000003","url":"https://www.youtube.com/watch?v=vid00000003","title":"Älter","duration":60.0,"timestamp":1796000000}
+    ]}"#;
+
+    #[test]
+    fn parse_youtube_tab() {
+        let (name, items) = parse_flat(YT, "https://www.youtube.com/@test/videos").unwrap();
+        assert_eq!(name, "Testkanal");
+        assert_eq!(items.len(), 2, "Premiere wird ausgelassen");
+        assert_eq!(items[0].thumb_url.as_deref(), Some("https://i.ytimg.com/vi/vid00000001/mqdefault.jpg"));
+        assert_eq!(items[0].timestamp, Some(1797000000));
+        assert_eq!((items[0].rank, items[1].rank), (0, 1));
+    }
+
+    #[test]
+    fn parse_rss_feed() {
+        let rss = r#"{"_type":"playlist","title":"Mein Podcast","entries":[{"_type":"url_transparent","url":"http://x/ep2.mp3","title":"Folge 2","timestamp":1797000000,"thumbnail":"http://x/ep2.jpg"}]}"#;
+        let (name, items) = parse_flat(rss, "http://x/feed.xml").unwrap();
+        assert_eq!(name, "Mein Podcast");
+        assert_eq!(items[0].id, "http://x/ep2.mp3");
+        assert_eq!(items[0].thumb_url.as_deref(), Some("http://x/ep2.jpg"));
+        assert!(thumb_path(&items[0]).file_name().unwrap().to_string_lossy().starts_with('h'));
+    }
+
+    #[test]
+    fn merge_keeps_state_sorts_and_limits() {
+        let mut s = Subs::default();
+        let (_, a) = parse_flat(YT, "A").unwrap();
+        s.merge("A", a);
+        s.items[1].downloaded = true; // "Älter" geladen
+        // Zweiter Kanal ohne Datum (z. B. RSS ohne pubDate) -> erstes Auftauchen = jetzt -> oben
+        let b = vec![FeedItem { id: "b1".into(), url: "http://b/1".into(), title: "B".into(), channel: "B".into(), sub_url: "B".into(),
+            timestamp: None, first_seen: 0, rank: 0, duration: None, thumb_url: None, downloaded: false }];
+        s.merge("B", b);
+        assert_eq!(s.items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["B", "Neuestes", "Älter"]);
+        // Erneute Abfrage: Status bleibt, nichts doppelt
+        let (_, a2) = parse_flat(YT, "A").unwrap();
+        s.merge("A", a2);
+        assert_eq!(s.items.len(), 3);
+        assert!(s.items.iter().find(|i| i.title == "Älter").unwrap().downloaded);
+        // Limit pro Abo
+        let many: Vec<FeedItem> = (0..PER_SUB + 5)
+            .map(|n| FeedItem { id: format!("m{n}"), url: format!("http://m/{n}"), title: format!("M{n}"), channel: "M".into(), sub_url: "M".into(),
+                timestamp: Some(1_000_000 - n as i64), first_seen: 0, rank: n as u32, duration: None, thumb_url: None, downloaded: false })
+            .collect();
+        s.merge("M", many);
+        assert_eq!(s.items.iter().filter(|i| i.sub_url == "M").count(), PER_SUB);
+        s.remove("A");
+        assert!(s.items.iter().all(|i| i.sub_url != "A"));
+        assert!(s.mark_downloaded("http://b/1"));
+        // Geladen gemerkt, auch nach Entfernen und Neu-Abonnieren
+        assert!(s.mark_downloaded("https://www.youtube.com/watch?v=vid00000003"));
+        let (_, a3) = parse_flat(YT, "A").unwrap();
+        s.merge("A", a3);
+        assert!(s.items.iter().find(|i| i.title == "Älter").unwrap().downloaded);
+        assert!(!s.items.iter().find(|i| i.title == "Neuestes").unwrap().downloaded);
+    }
+
+    #[test]
+    fn youtube_channel_gets_videos_tab() {
+        assert_eq!(normalize_url("https://www.youtube.com/@kanal"), "https://www.youtube.com/@kanal/videos");
+        assert_eq!(normalize_url("https://www.youtube.com/@kanal/"), "https://www.youtube.com/@kanal/videos");
+        assert_eq!(normalize_url("https://www.youtube.com/channel/UCx/streams"), "https://www.youtube.com/channel/UCx/streams");
+        assert_eq!(normalize_url("https://www.youtube.com/playlist?list=PL1"), "https://www.youtube.com/playlist?list=PL1");
+        assert_eq!(normalize_url("https://example.com/feed.xml"), "https://example.com/feed.xml");
+    }
+}
