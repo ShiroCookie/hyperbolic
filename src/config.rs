@@ -44,6 +44,20 @@ impl Quality {
         }
     }
 
+    /// Kurz für Badges: "Beste", "1080p", "MP3" …
+    pub fn short(self) -> &'static str {
+        match self {
+            Quality::Best => "Beste",
+            Quality::P2160 => "4K",
+            Quality::P1440 => "1440p",
+            Quality::P1080 => "1080p",
+            Quality::P720 => "720p",
+            Quality::P480 => "480p",
+            Quality::AudioBest => "Audio",
+            Quality::AudioMp3 => "MP3",
+        }
+    }
+
     pub fn max_height(self) -> Option<u32> {
         match self {
             Quality::P2160 => Some(2160),
@@ -178,6 +192,12 @@ pub struct Config {
     pub resume_downloads: bool,
     /// Mit mpv abspielen: erstes Video startet mpv, weitere werden an die Playlist angehängt
     pub use_mpv: bool,
+    /// Akzentfarbe als Hex, z. B. "#7c5cff"
+    pub accent: String,
+    /// Abos als Kacheln statt Liste
+    pub subs_grid: bool,
+    /// Abos: schon geladene Videos ausblenden
+    pub subs_hide_downloaded: bool,
     /// Verbindungen pro Datei für aria2c (-x/-s, max. 16)
     pub aria2_connections: u32,
     pub filename_template: String,
@@ -223,6 +243,9 @@ impl Default for Config {
             notifications: true,
             resume_downloads: true,
             use_mpv: true,
+            accent: crate::accent::DEFAULT.to_string(),
+            subs_grid: false,
+            subs_hide_downloaded: false,
             aria2_connections: 8,
             filename_template: "%(title)s [%(id)s].%(ext)s".into(),
             cookies_browser: String::new(),

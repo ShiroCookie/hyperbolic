@@ -3207,11 +3207,12 @@ dependencies = [
 
 [[package]]
 name = "hyperbolic"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "dirs 7.0.0",
  "gpui-kit",
  "image",
+ "libc",
  "notify-rust",
  "rfd",
  "serde",

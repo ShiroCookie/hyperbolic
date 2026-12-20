@@ -1,3 +1,4 @@
+mod accent;
 mod config;
 mod launch;
 mod notify;
@@ -13,6 +14,7 @@ use std::collections::BTreeMap;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::*;
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement;
@@ -78,6 +80,8 @@ struct Job {
     pid: Option<u32>,
     /// SponsorBlock-Einstellungen beim Start (für die Statistik)
     sb_actions: BTreeMap<String, SbAction>,
+    /// Wann der Download fertig wurde (Unix-Zeit)
+    finished_at: Option<u64>,
 }
 
 struct HyperApp {
@@ -114,6 +118,18 @@ struct HyperApp {
     /// Vorschaubilder neu laden lassen (GPUI merkt sich Bilder pro Pfad)
     thumbs_epoch: u32,
     _subs_timer: Task<()>,
+    /// Freier Platz im Zielordner: (frei, gesamt, ist RAM-Disk)
+    free_space: Option<(u64, u64, bool)>,
+    poll_ticks: u32,
+    /// Bereich "Fertig" eingeklappt
+    done_collapsed: bool,
+    /// Abos: nur dieser Kanal (Abo-URL)
+    sub_filter: Option<String>,
+    /// Einblendung verschwindet nach ein paar Sekunden; Zähler erkennt neuere
+    notice_epoch: u32,
+    accent_input: Entity<InputState>,
+    /// Fokus des Fensters selbst (für Strg+V außerhalb von Eingabefeldern)
+    focus: FocusHandle,
 
     url_input: Entity<InputState>,
     quality_override: Choice,
@@ -164,6 +180,33 @@ fn fmt_speed(bps: f64) -> String {
     }
 }
 
+/// "gerade eben", "vor 5 Min.", "vor 3 Std.", "gestern", sonst Datum
+fn fmt_ago(ts: u64) -> String {
+    let secs = stats::now().saturating_sub(ts);
+    match secs {
+        0..=59 => "gerade eben".into(),
+        60..=3599 => format!("vor {} Min.", secs / 60),
+        3600..=86399 => format!("vor {} Std.", secs / 3600),
+        86400..=172799 => "gestern".into(),
+        _ => stats::fmt_date(ts),
+    }
+}
+
+/// Freier Platz am Zielordner (bzw. dem nächsten existierenden Elternordner):
+/// (frei, gesamt, ist RAM-Disk/tmpfs)
+fn free_space(dir: &std::path::Path) -> Option<(u64, u64, bool)> {
+    use std::os::unix::ffi::OsStrExt;
+    let existing = dir.ancestors().find(|p| p.exists())?;
+    let c = std::ffi::CString::new(existing.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    const TMPFS_MAGIC: i64 = 0x0102_1994;
+    let bs = st.f_bsize as u64;
+    Some((st.f_bavail as u64 * bs, st.f_blocks as u64 * bs, st.f_type as i64 == TMPFS_MAGIC))
+}
+
 fn fmt_eta(s: u64) -> String {
     if s >= 3600 {
         format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
@@ -183,9 +226,11 @@ impl HyperApp {
         });
 
         let url_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Link einfügen (YouTube, Vimeo, … – mehrere durch Leerzeichen getrennt)")
+            InputState::new(window, cx).placeholder("Link einfügen – oder einfach Strg+V im Fenster")
         });
-        let sub_input = cx.new(|cx| InputState::new(window, cx).placeholder("Kanal- oder Playlist-Link (YouTube-Kanal, Playlist, RSS-Feed …)"));
+        let sub_input = cx.new(|cx| InputState::new(window, cx).placeholder("Kanal abonnieren – z. B. youtube.com/@kanalname"));
+        let accent_input = cx.new(|cx| InputState::new(window, cx).placeholder("#7c5cff").default_value(cfg.accent.clone()));
+        let cfg_dir = cfg.output_dir.clone();
         let text = |v: String, ph: &'static str, window: &mut Window, cx: &mut Context<Self>| {
             cx.new(|cx| InputState::new(window, cx).placeholder(ph).default_value(v))
         };
@@ -217,6 +262,14 @@ impl HyperApp {
         subs.push(cx.subscribe_in(&sub_input, window, |this, _, ev: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = ev {
                 this.add_sub(window, cx);
+            }
+        }));
+        subs.push(cx.subscribe_in(&accent_input, window, |this, input, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let v = input.read(cx).value().to_string();
+                if accent::parse(&v).is_some() {
+                    this.set_accent(&v, window, cx);
+                }
             }
         }));
         // Texteingaben in den Einstellungen
@@ -300,6 +353,13 @@ impl HyperApp {
             subs_error: None,
             thumbs_epoch: 0,
             _subs_timer: subs_timer,
+            free_space: free_space(&cfg_dir),
+            poll_ticks: 0,
+            done_collapsed: false,
+            sub_filter: None,
+            notice_epoch: 0,
+            accent_input,
+            focus: cx.focus_handle(),
             url_input,
             quality_override,
             dir_input,
@@ -316,6 +376,7 @@ impl HyperApp {
             _poll: poll,
         };
         app.refresh_tools(cx);
+        window.focus(&app.focus, cx);
         app.startup_update(cx);
 
         // Download-Liste vom letzten Mal (unterbrochene Downloads laufen weiter)
@@ -340,6 +401,7 @@ impl HyperApp {
                 files: saved.files,
                 pid: None,
                 sb_actions: saved.sb_actions,
+                finished_at: saved.finished_at,
             });
         }
         app.start_queued();
@@ -465,11 +527,11 @@ impl HyperApp {
                 let file = existing.files.iter().find(|f| f.exists()).cloned();
                 match existing.state {
                     JobState::Queued | JobState::Running => {
-                        self.notice = Some(Notice { text: format!("Wird schon geladen: {name}"), file: None });
+                        self.show_notice(Notice { text: format!("Wird schon geladen: {name}"), file: None }, cx);
                         continue;
                     }
                     JobState::Done if file.is_some() => {
-                        self.notice = Some(Notice { text: format!("Schon heruntergeladen: {name}"), file });
+                        self.show_notice(Notice { text: format!("Schon heruntergeladen: {name}"), file }, cx);
                         continue;
                     }
                     _ => {}
@@ -490,9 +552,11 @@ impl HyperApp {
                 files: vec![],
                 pid: None,
                 sb_actions: self.cfg.sponsor_actions.clone(),
+                finished_at: None,
             });
             self.next_id += 1;
             n += 1;
+            self.fetch_job_thumb(url, cx);
         }
         self.start_queued();
         cx.notify();
@@ -549,6 +613,14 @@ impl HyperApp {
     }
 
     fn poll(&mut self, cx: &mut Context<Self>) {
+        self.poll_ticks = self.poll_ticks.wrapping_add(1);
+        if self.poll_ticks % 20 == 0 {
+            let fs = free_space(&self.cfg.output_dir);
+            if fs != self.free_space {
+                self.free_space = fs;
+                cx.notify();
+            }
+        }
         while let Ok(req) = self.browser_rx.try_recv() {
             let quality = req.quality.unwrap_or(self.cfg.quality);
             self.add_urls(&req.url, quality, cx);
@@ -583,6 +655,7 @@ impl HyperApp {
                             Ok(infos) => {
                                 job.state = JobState::Done;
                                 job.fraction = Some(1.0);
+                                job.finished_at = Some(stats::now());
                                 for info in &infos {
                                     self.stats.downloads.push(stats::Download::from_info(info));
                                     if let Some(entry) = stats::Entry::from_info(info, |c| job.sb_actions.get(c).copied().unwrap_or_default()) {
@@ -634,6 +707,7 @@ impl HyperApp {
                 state: j.state.to_saved(),
                 files: j.files.clone(),
                 sb_actions: j.sb_actions.clone(),
+                finished_at: j.finished_at,
             })
             .collect();
         queue::save_if_changed(&saved, &mut self.queue_saved);
@@ -772,100 +846,252 @@ impl HyperApp {
 
     // ---------------------------------------------------------------- UI ----
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let page = self.page;
-        let tab = |id: &'static str, label: &'static str, icon: IconName, p: Page, cx: &mut Context<Self>| {
-            let b = Button::new(id).label(label).icon(icon);
-            let b = if page == p { b.primary() } else { b.ghost() };
-            b.on_click(cx.listener(move |this, _, _, cx| {
-                this.page = p;
-                cx.notify();
-            }))
-        };
-        let active = self.jobs.iter().filter(|j| j.state == JobState::Running).count();
-        h_flex()
-            .px_4()
-            .py_3()
-            .gap_2()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(Icon::new(IconName::CloudDownload).size_5().text_color(cx.theme().primary))
-            .child(div().text_lg().font_weight(FontWeight::BOLD).child("Hyperbolic"))
-            .when(active > 0, |this| {
-                this.child(div().text_sm().text_color(cx.theme().muted_foreground).child(format!("· {active} aktiv")))
-            })
-            .child(div().flex_1())
-            .child(tab("tab-dl", "Downloads", IconName::Download, Page::Downloads, cx))
-            .child(tab("tab-subs", "Abos", IconName::Rss, Page::Subs, cx))
-            .child(tab("tab-stats", "Statistik", IconName::ChartColumn, Page::Stats, cx))
-            .child(tab("tab-set", "Einstellungen", IconName::Settings, Page::Settings, cx))
+    // ----------------------------------------------------- Hilfen fürs UI ----
+
+    /// Steht der Cursor gerade in einem Eingabefeld? Dann gehört Strg+V dem Feld.
+    fn input_focused(&self, window: &Window, cx: &App) -> bool {
+        [&self.url_input, &self.sub_input, &self.accent_input, &self.dir_input, &self.template_input, &self.subs_input, &self.ytdlp_input]
+            .iter()
+            .any(|i| i.read(cx).focus_handle(cx).contains_focused(window, cx))
     }
 
-    fn render_downloads(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
-        let (n_rm, n_mk) = (self.cfg.sb_categories(SbAction::Remove).len(), self.cfg.sb_categories(SbAction::Mark).len());
-        let sb = match (n_rm, n_mk) {
-            (0, 0) => "aus".to_string(),
-            (r, 0) => format!("{r} Kat. schneiden"),
-            (0, m) => format!("{m} Kat. markieren"),
-            (r, m) => format!("{r} Kat. schneiden, {m} markieren"),
+    fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
+        // Abos verlassen: "Neu"-Markierungen gelten als gesehen
+        if self.page == Page::Subs && page != Page::Subs && self.subs.clear_new() {
+            self.subs.save();
+        }
+        self.page = page;
+        cx.notify();
+    }
+
+    /// Kurze Einblendung unten rechts, verschwindet nach 8 Sekunden
+    fn show_notice(&mut self, notice: Notice, cx: &mut Context<Self>) {
+        self.notice_epoch = self.notice_epoch.wrapping_add(1);
+        let epoch = self.notice_epoch;
+        self.notice = Some(notice);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(8)).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.notice_epoch == epoch {
+                    app.notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn set_accent(&mut self, hex: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.cfg.accent = hex.trim().to_string();
+        self.cfg.save();
+        accent::apply(&self.cfg.accent, cx);
+        window.refresh();
+        cx.notify();
+    }
+
+    /// Vorschaubild für einen Download (YouTube) im Hintergrund holen
+    fn fetch_job_thumb(&mut self, url: &str, cx: &mut Context<Self>) {
+        let Some((path, thumb_url)) = subs::thumb_for_url(url) else { return };
+        if path.exists() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let got = cx.background_executor().spawn(async move { subs::fetch_thumb(&thumb_url, &path) }).await;
+            if got {
+                let _ = this.update(cx, |app, cx| {
+                    app.thumbs_epoch += 1;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Vorschaubild eines Downloads: aus den Abos oder aus dem Cache (YouTube)
+    fn job_thumb(&self, url: &str) -> Option<PathBuf> {
+        self.subs
+            .items
+            .iter()
+            .find(|i| i.url == url)
+            .map(subs::thumb_path)
+            .filter(|p| p.exists())
+            .or_else(|| subs::thumb_for_url(url).map(|(p, _)| p).filter(|p| p.exists()))
+    }
+
+    fn thumb(&self, path: Option<PathBuf>, w: f32, h: f32, audio: bool, cx: &App) -> Div {
+        let theme = cx.theme();
+        let base = div().w(px(w)).h(px(h)).flex_none().rounded_md().overflow_hidden().bg(theme.border).relative();
+        match path {
+            Some(p) => base.child(img(p).size_full().object_fit(ObjectFit::Cover)),
+            None => base
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Icon::new(if audio { IconName::Music } else { IconName::Film }).text_color(theme.muted_foreground)),
+        }
+    }
+
+    fn badge(text: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> Div {
+        div().px_1p5().py_0p5().rounded_sm().text_xs().text_color(fg).bg(bg).child(text.into())
+    }
+
+    // --------------------------------------------------------- Seitenleiste ----
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (accent, muted, fg, border) = (theme.primary, theme.muted_foreground, theme.foreground, theme.border);
+        let selected_bg = theme.secondary;
+        let on_accent = theme.primary_foreground;
+        let active = self.active_count();
+        let new_subs = self.subs.new_count();
+        let page = self.page;
+
+        let item = |id: &'static str, label: &'static str, icon: IconName, p: Page, badge: Option<String>, cx: &mut Context<Self>| {
+            let selected = page == p;
+            h_flex()
+                .id(id)
+                .gap_2p5()
+                .px_2p5()
+                .py_2()
+                .rounded_lg()
+                .cursor_pointer()
+                .text_color(if selected { fg } else { muted })
+                .when(selected, |d| d.bg(selected_bg).font_weight(FontWeight::MEDIUM))
+                .hover(|s| s.bg(selected_bg))
+                .on_click(cx.listener(move |this, _, _, cx| this.navigate(p, cx)))
+                .child(Icon::new(icon).text_color(if selected { accent } else { muted }))
+                .child(div().flex_1().child(label))
+                .when_some(badge, |d, b| {
+                    d.child(
+                        div()
+                            .px_1p5()
+                            .rounded_full()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .bg(if selected { accent } else { border })
+                            .text_color(if selected { on_accent } else { fg })
+                            .child(b),
+                    )
+                })
         };
-        let has_finished = self.jobs.iter().any(|j| !matches!(j.state, JobState::Running | JobState::Queued));
+
+        let dot = |ok: bool, text: String| {
+            h_flex()
+                .gap_1p5()
+                .child(div().size(px(7.)).rounded_full().flex_none().bg(if ok { theme.success } else { theme.danger }))
+                .child(div().min_w_0().truncate().child(text))
+        };
+        let mut status = v_flex().gap_2().p_3().rounded_lg().border_1().border_color(border).text_xs().text_color(muted);
+        if let Some((free, total, tmpfs)) = self.free_space {
+            let used = if total > 0 { 1.0 - free as f32 / total as f32 } else { 0.0 };
+            status = status
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .child(if tmpfs { "Zielordner (RAM-Disk)" } else { "Zielordner" })
+                        .child(div().text_color(fg).child(format!("{} frei", stats::fmt_bytes(free)))),
+                )
+                .child(div().h(px(4.)).rounded_full().bg(border).child(div().h_full().rounded_full().bg(accent).w(relative(used))));
+        }
+        if let Some(t) = &self.tools {
+            status = status.child(match &t.ytdlp {
+                Some((_, _, v)) => dot(self.ytdlp_outdated.is_none(), format!("yt-dlp {v}")),
+                None => dot(false, "yt-dlp fehlt".into()),
+            });
+        }
+        status = status.child(match &self.server_error {
+            None => dot(true, "Browser-Add-on bereit".into()),
+            Some(_) => dot(false, "Add-on nicht verfügbar".into()),
+        });
+
+        v_flex()
+            .w(px(220.))
+            .flex_none()
+            .h_full()
+            .p_3()
+            .gap_1()
+            .bg(theme.sidebar)
+            .border_r_1()
+            .border_color(border)
+            .child(
+                h_flex()
+                    .gap_2p5()
+                    .px_2p5()
+                    .pt_1()
+                    .pb_4()
+                    .child(
+                        div()
+                            .size(px(28.))
+                            .rounded_lg()
+                            .bg(accent)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::new(IconName::Download).text_color(on_accent)),
+                    )
+                    .child(div().text_base().font_weight(FontWeight::BOLD).child("Hyperbolic")),
+            )
+            .child(item("nav-dl", "Downloads", IconName::Download, Page::Downloads, (active > 0).then(|| active.to_string()), cx))
+            .child(item("nav-subs", "Abos", IconName::Rss, Page::Subs, (new_subs > 0).then(|| format!("{new_subs} neu")), cx))
+            .child(item("nav-stats", "Statistik", IconName::ChartColumn, Page::Stats, None, cx))
+            .child(item("nav-set", "Einstellungen", IconName::Settings, Page::Settings, None, cx))
+            .child(div().flex_1())
+            .child(status)
+    }
+
+    // ----------------------------------------------------------- Downloads ----
+
+    fn render_downloads(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (muted, warning) = (theme.muted_foreground, theme.warning);
 
         let input_row = h_flex()
             .gap_2()
-            .child(div().flex_1().child(Input::new(&self.url_input).cleanable(true)))
-            .child(div().w(px(190.)).child(Select::new(&self.quality_override).title_prefix("Qualität: ")))
+            .child(div().flex_1().child(Input::new(&self.url_input).large().cleanable(true).prefix(Icon::new(IconName::Link).text_color(muted))))
+            .child(div().w(px(230.)).child(Select::new(&self.quality_override).large().title_prefix("Qualität: ")))
             .child(
                 Button::new("paste")
+                    .large()
                     .icon(IconName::ClipboardPaste)
-                    .tooltip("Aus Zwischenablage einfügen & laden")
+                    .tooltip("Aus Zwischenablage einfügen & laden (Strg+V)")
                     .on_click(cx.listener(|this, _, _, cx| this.paste_and_add(cx))),
             )
             .child(
                 Button::new("go")
                     .primary()
-                    .icon(IconName::Download)
-                    .label("Herunterladen")
+                    .large()
+                    .label("Laden")
                     .on_click(cx.listener(|this, _, window, cx| this.add_from_input(window, cx))),
             );
 
-        let info = h_flex()
-            .gap_1()
-            .text_xs()
-            .text_color(muted)
-            .child(div().min_w_0().truncate().child(format!(
-                "Ziel: {}  ·  Standard: {}  ·  SponsorBlock: {}",
-                self.cfg.output_dir.display(),
-                self.cfg.quality.label(),
-                sb
-            )))
-            .child(div().flex_1())
-            .when(has_finished, |this| {
-                this.child(
-                    Button::new("clear")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::BrushCleaning)
-                        .label("Abgeschlossene entfernen")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.jobs.retain(|j| matches!(j.state, JobState::Running | JobState::Queued));
-                            cx.notify();
-                        })),
-                )
-            });
-
-        let warning = self.tools.as_ref().and_then(|t| {
+        let banner = |icon: IconName, color: Hsla, text: String| {
+            h_flex()
+                .gap_2()
+                .p_2()
+                .px_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(color)
+                .text_sm()
+                .child(Icon::new(icon).text_color(color))
+                .child(div().flex_1().min_w_0().child(text))
+        };
+        let warning_text = self.tools.as_ref().and_then(|t| {
             if t.ytdlp.is_none() {
                 Some("yt-dlp wurde nicht gefunden. Installiere es mit „sudo pacman -S yt-dlp“ oder unter Einstellungen → yt-dlp herunterladen.")
             } else if t.ffmpeg.is_none() {
-                Some("ffmpeg fehlt – ohne ffmpeg gibt es keine beste Qualität (Video+Audio zusammenführen) und kein SponsorBlock-Schneiden. „sudo pacman -S ffmpeg“")
+                Some("ffmpeg fehlt – ohne ffmpeg gibt es keine beste Qualität und kein SponsorBlock-Schneiden. „sudo pacman -S ffmpeg“")
             } else {
                 None
             }
         });
 
-        let list = if self.jobs.is_empty() {
+        let active: Vec<&Job> = self.jobs.iter().rev().filter(|j| matches!(j.state, JobState::Running | JobState::Queued)).collect();
+        let done: Vec<&Job> = self.jobs.iter().rev().filter(|j| !matches!(j.state, JobState::Running | JobState::Queued)).collect();
+        let heading = |text: String| div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(text.to_uppercase());
+
+        let content: AnyElement = if self.jobs.is_empty() {
             v_flex()
                 .flex_1()
                 .items_center()
@@ -874,128 +1100,141 @@ impl HyperApp {
                 .text_color(muted)
                 .child(Icon::new(IconName::Film).size_8())
                 .child("Noch keine Downloads")
-                .child(div().text_xs().child("Link einfügen und Enter drücken"))
+                .child(div().text_xs().child("Link einfügen und Enter drücken – oder einfach Strg+V"))
                 .into_any_element()
         } else {
+            let collapsed = self.done_collapsed;
             div()
-                .id("jobs")
+                .id(("jobs", self.thumbs_epoch as usize))
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scrollbar()
-                .child(v_flex().gap_2().pr_2().children(self.jobs.iter().rev().map(|j| self.render_job(j, cx))))
+                .child(
+                    v_flex()
+                        .gap_5()
+                        .pr_2()
+                        .when(!active.is_empty(), |this| {
+                            this.child(
+                                v_flex()
+                                    .gap_2p5()
+                                    .child(heading(format!("Aktiv · {}", active.len())))
+                                    .children(active.iter().map(|j| self.render_active(j, cx))),
+                            )
+                        })
+                        .when(!done.is_empty(), |this| {
+                            this.child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .child(
+                                                h_flex()
+                                                    .id("done-toggle")
+                                                    .gap_1()
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.done_collapsed = !this.done_collapsed;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown }).text_color(muted).size_3p5())
+                                                    .child(heading(format!("Fertig · {}", done.len()))),
+                                            )
+                                            .child(div().flex_1())
+                                            .child(
+                                                Button::new("clear")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Liste leeren")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.jobs.retain(|j| matches!(j.state, JobState::Running | JobState::Queued));
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                    .when(!collapsed, |this| this.children(done.iter().map(|j| self.render_done(j, cx)))),
+                            )
+                        }),
+                )
                 .into_any_element()
         };
 
         v_flex()
             .size_full()
-            .p_4()
-            .gap_3()
+            .px_8()
+            .py_6()
+            .gap_5()
             .child(input_row)
-            .child(info)
             .when_some(self.ytdlp_outdated.clone(), |this, (installed, latest)| {
                 this.child(
-                    h_flex()
-                        .gap_2()
-                        .p_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(cx.theme().warning)
-                        .text_sm()
-                        .child(Icon::new(IconName::TriangleAlert).text_color(cx.theme().warning))
-                        .child(div().flex_1().min_w_0().child(format!(
-                            "yt-dlp ist veraltet ({installed}, aktuell {latest}). Bei YouTube-Fehlern hilft „sudo pacman -Syu yt-dlp“ – oder eine eigene, automatisch aktuelle Kopie:"
-                        )))
-                        .child(
-                            Button::new("outdated-fix")
-                                .small()
-                                .label("Eigene Kopie verwenden")
-                                .loading(self.updating)
-                                .on_click(cx.listener(|this, _, _, cx| this.update_ytdlp(cx))),
-                        ),
-                )
-            })
-            .when_some(self.notice.as_ref(), |this, notice| {
-                let file = notice.file.clone();
-                let use_mpv = self.cfg.use_mpv;
-                this.child(
-                    h_flex()
-                        .gap_2()
-                        .p_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .text_sm()
-                        .child(Icon::new(IconName::Info).text_color(muted))
-                        .child(div().flex_1().min_w_0().truncate().child(notice.text.clone()))
-                        .when_some(file, |row, f| {
-                            row.child(
-                                Button::new("notice-play")
-                                    .small()
-                                    .icon(IconName::Play)
-                                    .label("Abspielen")
-                                    .on_click(move |_, _, _| player::play_in_background(f.clone(), use_mpv)),
-                            )
-                        })
-                        .child(
-                            Button::new("notice-close")
-                                .ghost()
-                                .small()
-                                .icon(IconName::X)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.notice = None;
-                                    cx.notify();
-                                })),
-                        ),
+                    banner(
+                        IconName::TriangleAlert,
+                        warning,
+                        format!("yt-dlp ist veraltet ({installed}, aktuell {latest}). Bei YouTube-Fehlern hilft „sudo pacman -Syu yt-dlp“ – oder eine eigene, automatisch aktuelle Kopie."),
+                    )
+                    .child(
+                        Button::new("outdated-fix")
+                            .small()
+                            .label("Eigene Kopie verwenden")
+                            .loading(self.updating)
+                            .on_click(cx.listener(|this, _, _, cx| this.update_ytdlp(cx))),
+                    ),
                 )
             })
             .when(self.quit_when_done, |this| {
                 this.child(
-                    h_flex()
-                        .gap_2()
-                        .p_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .text_sm()
-                        .child(Icon::new(IconName::Power).text_color(muted))
-                        .child(div().flex_1().child("Hyperbolic beendet sich, sobald alle Downloads fertig sind."))
-                        .child(
-                            Button::new("quit-undo")
-                                .ghost()
-                                .small()
-                                .label("Doch nicht")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.quit_when_done = false;
-                                    cx.notify();
-                                })),
-                        ),
+                    banner(IconName::Power, muted, "Hyperbolic beendet sich, sobald alle Downloads fertig sind.".into()).child(
+                        Button::new("quit-undo")
+                            .ghost()
+                            .small()
+                            .label("Doch nicht")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.quit_when_done = false;
+                                cx.notify();
+                            })),
+                    ),
                 )
             })
-            .when_some(warning, |this, w| {
-                this.child(
-                    h_flex()
-                        .gap_2()
-                        .p_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(cx.theme().warning)
-                        .text_sm()
-                        .child(Icon::new(IconName::TriangleAlert).text_color(cx.theme().warning))
-                        .child(w),
-                )
-            })
-            .child(list)
+            .when_some(warning_text, |this, w| this.child(banner(IconName::TriangleAlert, warning, w.to_string())))
+            .child(content)
     }
 
-    fn render_job(&self, job: &Job, cx: &mut Context<Self>) -> AnyElement {
+    /// Badges eines Downloads: Qualität, Container, SponsorBlock-Ersparnis
+    fn job_badges(&self, job: &Job, cx: &App) -> Div {
         let theme = cx.theme();
-        let muted = theme.muted_foreground;
+        let (fg, bg) = (theme.foreground.opacity(0.85), theme.foreground.opacity(0.09));
+        let mut row = h_flex().gap_1p5().flex_wrap().child(Self::badge(job.quality.short(), fg, bg));
+        let ext = job
+            .files
+            .first()
+            .and_then(|f| f.extension())
+            .map(|e| e.to_string_lossy().to_uppercase())
+            .or_else(|| (!job.quality.is_audio()).then(|| self.cfg.container.ext().map(str::to_uppercase)).flatten());
+        if let Some(ext) = ext {
+            row = row.child(Self::badge(ext, fg, bg));
+        }
+        let saved = self
+            .stats
+            .entries
+            .iter()
+            .rev()
+            .find(|e| e.url == job.url)
+            .map(|e| e.seconds(SbAction::Remove))
+            .unwrap_or(0.0);
+        if saved >= 1.0 {
+            row = row.child(Self::badge(format!("SponsorBlock −{}", fmt_eta(saved as u64)), theme.success, theme.success.opacity(0.15)));
+        }
+        row
+    }
+
+    fn render_active(&self, job: &Job, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, border, card) = (theme.muted_foreground, theme.border, theme.secondary);
         let id = job.id;
         let title = job.title.clone().unwrap_or_else(|| job.url.clone());
-
-        let (status, color) = match &job.state {
-            JobState::Queued => ("Warteschlange".to_string(), muted),
-            JobState::Running => {
+        let status = match job.state {
+            JobState::Queued => "Wartet…".to_string(),
+            _ => {
                 let mut parts = vec![];
                 if let Some(f) = job.fraction {
                     parts.push(format!("{:.0} %", f * 100.0));
@@ -1009,49 +1248,83 @@ impl HyperApp {
                 if parts.is_empty() || job.phase != "Lade herunter…" {
                     parts.insert(0, job.phase.clone());
                 }
-                (parts.join("  ·  "), muted)
+                parts.join("  ·  ")
             }
+        };
+        h_flex()
+            .gap_4()
+            .p_3()
+            .rounded_xl()
+            .border_1()
+            .border_color(border)
+            .bg(card)
+            .child(self.thumb(self.job_thumb(&job.url), 128., 72., job.quality.is_audio(), cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(title))
+                    .child(self.job_badges(job, cx))
+                    .child(Progress::new(("p", id)).value(job.fraction.unwrap_or(0.0) * 100.0).loading(job.fraction.is_none() && job.state == JobState::Running))
+                    .child(div().text_xs().text_color(muted).truncate().child(status)),
+            )
+            .child(
+                Button::new(("cancel", id))
+                    .ghost()
+                    .icon(IconName::X)
+                    .tooltip("Abbrechen")
+                    .on_click(cx.listener(move |this, _, _, cx| this.cancel(id, cx))),
+            )
+            .into_any_element()
+    }
+
+    fn render_done(&self, job: &Job, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, hover_bg) = (theme.muted_foreground, theme.secondary);
+        let id = job.id;
+        let group = SharedString::from(format!("done-{id}"));
+        let title = job.title.clone().unwrap_or_else(|| job.url.clone());
+        let file = job.files.iter().find(|f| f.exists()).cloned();
+        let use_mpv = self.cfg.use_mpv;
+
+        let mut meta: Vec<String> = vec![];
+        let (status, status_color) = match &job.state {
             JobState::Done => {
-                let name = job
-                    .files
-                    .first()
-                    .and_then(|f| f.file_name())
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "Fertig".into());
-                let more = if job.files.len() > 1 { format!(" (+{} weitere)", job.files.len() - 1) } else { String::new() };
-                (format!("Fertig: {name}{more}"), theme.success)
+                let bytes: u64 = job.files.iter().filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum();
+                if bytes > 0 {
+                    meta.push(stats::fmt_bytes(bytes));
+                } else {
+                    meta.push("Datei nicht mehr vorhanden".into());
+                }
+                if let Some(t) = job.finished_at {
+                    meta.push(fmt_ago(t));
+                }
+                ("✓ Fertig".to_string(), theme.success)
             }
-            JobState::Failed(e) => (format!("Fehler: {e}"), theme.danger),
-            JobState::Cancelled => ("Abgebrochen".to_string(), muted),
+            JobState::Failed(e) => {
+                meta.push(e.clone());
+                ("Fehler".to_string(), theme.danger)
+            }
+            _ => ("Abgebrochen".to_string(), muted),
         };
 
-        let mut buttons = h_flex().gap_1();
+        let mut actions = h_flex().gap_1().invisible().group_hover(group.clone(), |s| s.visible());
         match job.state {
-            JobState::Running | JobState::Queued => {
-                buttons = buttons.child(
-                    Button::new(("cancel", id))
-                        .ghost()
-                        .small()
-                        .icon(IconName::X)
-                        .tooltip("Abbrechen")
-                        .on_click(cx.listener(move |this, _, _, cx| this.cancel(id, cx))),
-                );
-            }
             JobState::Done => {
-                let file = job.files.first().cloned();
-                let dir = self.cfg.output_dir.clone();
-                let use_mpv = self.cfg.use_mpv;
                 if let Some(f) = file.clone() {
-                    buttons = buttons.child(
+                    actions = actions.child(
                         Button::new(("play", id))
-                            .ghost()
+                            .primary()
                             .small()
                             .icon(IconName::Play)
-                            .tooltip(if use_mpv && player::mpv_available() { "Abspielen (mpv, wird eingereiht)" } else { "Abspielen" })
+                            .label("Abspielen")
+                            .tooltip(if use_mpv && player::mpv_available() { "Mit mpv abspielen (wird eingereiht)" } else { "Abspielen" })
                             .on_click(move |_, _, _| player::play_in_background(f.clone(), use_mpv)),
                     );
                 }
-                buttons = buttons.child(
+                let dir = self.cfg.output_dir.clone();
+                actions = actions.child(
                     Button::new(("folder", id))
                         .ghost()
                         .small()
@@ -1063,65 +1336,53 @@ impl HyperApp {
                         }),
                 );
             }
-            JobState::Failed(_) | JobState::Cancelled => {
-                buttons = buttons.child(
+            _ => {
+                actions = actions.child(
                     Button::new(("retry", id))
-                        .ghost()
                         .small()
                         .icon(IconName::RotateCw)
-                        .tooltip("Erneut versuchen")
+                        .label("Erneut")
                         .on_click(cx.listener(move |this, _, _, cx| this.retry(id, cx))),
                 );
             }
         }
-        if !matches!(job.state, JobState::Running) {
-            buttons = buttons.child(
-                Button::new(("remove", id))
-                    .ghost()
-                    .small()
-                    .icon(IconName::Trash)
-                    .tooltip("Aus Liste entfernen")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.jobs.retain(|j| j.id != id);
-                        cx.notify();
-                    })),
-            );
-        }
+        actions = actions.child(
+            Button::new(("remove", id))
+                .ghost()
+                .small()
+                .icon(IconName::Trash)
+                .tooltip("Aus Liste entfernen")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.jobs.retain(|j| j.id != id);
+                    cx.notify();
+                })),
+        );
 
-        let icon = if job.quality.is_audio() { IconName::Music } else { IconName::Film };
-        let progress = match job.state {
-            JobState::Running => Some(Progress::new(("p", id)).value(job.fraction.unwrap_or(0.0) * 100.0).loading(job.fraction.is_none())),
-            _ => None,
-        };
-
-        v_flex()
-            .p_3()
-            .gap_2()
+        h_flex()
+            .id(("done-row", id))
+            .group(group.clone())
+            .gap_3()
+            .px_2()
+            .py_1p5()
             .rounded_lg()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.secondary)
+            .hover(|s| s.bg(hover_bg))
+            .child(self.thumb(self.job_thumb(&job.url), 80., 45., job.quality.is_audio(), cx))
             .child(
-                h_flex()
-                    .gap_3()
-                    .child(Icon::new(icon).text_color(muted))
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(div().font_weight(FontWeight::MEDIUM).truncate().child(title))
                     .child(
-                        v_flex()
-                            .flex_1()
+                        h_flex()
+                            .gap_2()
                             .min_w_0()
-                            .gap_0p5()
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).truncate().child(title))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(color)
-                                    .truncate()
-                                    .child(format!("{}  ·  {}", job.quality.label(), status)),
-                            ),
-                    )
-                    .child(buttons),
+                            .child(self.job_badges(job, cx))
+                            .child(div().min_w_0().truncate().text_xs().text_color(if job.state == JobState::Done { muted } else { status_color }).child(meta.join("  ·  "))),
+                    ),
             )
-            .children(progress)
+            .child(div().text_xs().text_color(status_color).group_hover(group, |s| s.invisible()).child(status))
+            .child(actions)
             .into_any_element()
     }
 
@@ -1150,7 +1411,7 @@ impl HyperApp {
                 let mut errors = vec![];
                 for (url, res) in results {
                     match res {
-                        Ok((_, items)) => app.subs.merge(&url, items),
+                        Ok((_, items)) => app.subs.merge(&url, items, true),
                         Err(e) => {
                             let name = app.subs.subs.iter().find(|s| s.url == url).map_or(url.clone(), |s| s.name.clone());
                             errors.push(format!("{name}: {e}"));
@@ -1170,12 +1431,13 @@ impl HyperApp {
 
     fn load_thumbs(&mut self, cx: &mut Context<Self>) {
         let items = self.subs.items.clone();
+        let keep: Vec<PathBuf> = self.jobs.iter().filter_map(|j| subs::thumb_for_url(&j.url)).map(|(p, _)| p).collect();
         cx.spawn(async move |this, cx| {
             let new = cx
                 .background_executor()
                 .spawn(async move {
                     let new = subs::fetch_thumbs(&items);
-                    subs::prune_thumbs(&items);
+                    subs::prune_thumbs(&items, &keep);
                     new
                 })
                 .await;
@@ -1218,7 +1480,7 @@ impl HyperApp {
                 match res {
                     Ok((name, items)) => {
                         app.subs.subs.push(subs::Subscription { url: url.clone(), name });
-                        app.subs.merge(&url, items);
+                        app.subs.merge(&url, items, false);
                         app.subs.save();
                         app.load_thumbs(cx);
                     }
@@ -1232,9 +1494,63 @@ impl HyperApp {
 
     fn render_subs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (muted, border, card_bg, success) = (theme.muted_foreground, theme.border, theme.secondary, theme.success);
+        let (muted, border, card_bg, success, accent, fg, on_accent) =
+            (theme.muted_foreground, theme.border, theme.secondary, theme.success, theme.primary, theme.foreground, theme.primary_foreground);
+        let grid = self.cfg.subs_grid;
 
+        let status = if self.subs_busy {
+            "Wird abgefragt…".to_string()
+        } else if self.subs.last_refresh > 0 {
+            let mins = (stats::now() as i64 - self.subs.last_refresh).max(0) / 60;
+            let ago = match mins {
+                0 => "gerade eben".to_string(),
+                1 => "vor 1 Min.".to_string(),
+                m => format!("vor {m} Min."),
+            };
+            format!("Aktualisiert {ago} · automatisch alle 30 Min. · geladen wird nur per Klick")
+        } else {
+            "Automatisch alle 30 Min. · geladen wird nur per Klick".to_string()
+        };
+
+        let view_btn = |id: &'static str, label: &'static str, icon: IconName, on: bool, cx: &mut Context<Self>| {
+            let b = Button::new(id).small().icon(icon).label(label);
+            let b = if on { b } else { b.ghost() };
+            b.on_click(cx.listener(move |this, _, _, cx| {
+                this.cfg.subs_grid = id == "view-grid";
+                this.cfg.save();
+                cx.notify();
+            }))
+        };
         let header = h_flex()
+            .gap_3()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_xl().font_weight(FontWeight::BOLD).child("Abos"))
+                    .child(div().text_xs().text_color(muted).truncate().child(status))
+                    .when_some(self.subs_error.clone(), |this, e| this.child(div().text_xs().text_color(theme.danger).truncate().child(e))),
+            )
+            .child(
+                h_flex()
+                    .gap_0p5()
+                    .p_0p5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(border)
+                    .child(view_btn("view-list", "Liste", IconName::List, !grid, cx))
+                    .child(view_btn("view-grid", "Kacheln", IconName::LayoutGrid, grid, cx)),
+            )
+            .child(
+                Button::new("sub-refresh")
+                    .icon(IconName::RefreshCw)
+                    .tooltip("Jetzt aktualisieren")
+                    .loading(self.subs_busy)
+                    .disabled(self.subs.subs.is_empty())
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_subs(cx))),
+            );
+
+        let add_row = h_flex()
             .gap_2()
             .child(div().flex_1().child(Input::new(&self.sub_input)))
             .child(
@@ -1244,54 +1560,165 @@ impl HyperApp {
                     .label("Abonnieren")
                     .loading(self.subs_busy)
                     .on_click(cx.listener(|this, _, window, cx| this.add_sub(window, cx))),
-            )
-            .child(
-                Button::new("sub-refresh")
-                    .icon(IconName::RefreshCw)
-                    .tooltip("Jetzt aktualisieren")
-                    .disabled(self.subs.subs.is_empty() || self.subs_busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh_subs(cx))),
             );
 
-        let status = if self.subs_busy {
-            "Wird abgefragt…".to_string()
-        } else if self.subs.last_refresh > 0 {
-            let mins = (stats::now() as i64 - self.subs.last_refresh).max(0) / 60;
-            let ago = match mins {
-                0 => "gerade eben".to_string(),
-                1 => "vor 1 Minute".to_string(),
-                m => format!("vor {m} Minuten"),
-            };
-            format!("Aktualisiert {ago} · automatisch alle 30 Minuten")
-        } else {
-            "Automatisch alle 30 Minuten".to_string()
-        };
-
-        let chips = h_flex().gap_2().flex_wrap().children(self.subs.subs.iter().enumerate().map(|(i, sub)| {
-            let url = sub.url.clone();
+        // Kanal-Chips: Klick filtert, × entfernt das Abo
+        let filter = self.sub_filter.clone();
+        let chip = |id: (&'static str, usize), label: String, selected: bool, target: Option<String>, removable: Option<String>, cx: &mut Context<Self>| {
             h_flex()
+                .id(id)
                 .gap_1()
+                .h(px(30.))
                 .pl_3()
-                .pr_1()
-                .py_0p5()
+                .pr(px(if removable.is_some() { 4. } else { 12. }))
                 .rounded_full()
                 .border_1()
-                .border_color(border)
+                .border_color(if selected { accent } else { border })
+                .when(selected, |d| d.bg(card_bg))
                 .text_sm()
-                .child(sub.name.clone())
-                .child(
-                    Button::new(("sub-rm", i))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::X)
-                        .tooltip("Abo entfernen")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.subs.remove(&url);
-                            this.subs.save();
-                            cx.notify();
-                        })),
-                )
-        }));
+                .text_color(if selected { fg } else { muted })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.sub_filter = target.clone();
+                    cx.notify();
+                }))
+                .child(label)
+                .when_some(removable, |d, url| {
+                    d.child(
+                        Button::new(("sub-rm", id.1))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::X)
+                            .tooltip("Abo entfernen")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.subs.remove(&url);
+                                if this.sub_filter.as_deref() == Some(url.as_str()) {
+                                    this.sub_filter = None;
+                                }
+                                this.subs.save();
+                                cx.notify();
+                            })),
+                    )
+                })
+        };
+        let mut chips = h_flex().gap_2().flex_wrap().items_center().child(chip(
+            ("chip-all", 0),
+            format!("Alle · {}", self.subs.items.len()),
+            filter.is_none(),
+            None,
+            None,
+            cx,
+        ));
+        for (i, sub) in self.subs.subs.iter().enumerate() {
+            let sel = filter.as_deref() == Some(sub.url.as_str());
+            chips = chips.child(chip(("chip", i + 1), sub.name.clone(), sel, Some(sub.url.clone()), Some(sub.url.clone()), cx));
+        }
+        chips = chips.child(div().flex_1()).child(
+            Switch::new("hide-dl")
+                .checked(self.cfg.subs_hide_downloaded)
+                .label("Geladene ausblenden")
+                .on_click(cx.listener(|this, v: &bool, _, cx| {
+                    this.cfg.subs_hide_downloaded = *v;
+                    this.cfg.save();
+                    cx.notify();
+                })),
+        );
+
+        let items: Vec<(usize, &subs::FeedItem)> = self
+            .subs
+            .items
+            .iter()
+            .filter(|i| filter.as_deref().is_none_or(|f| i.sub_url == f))
+            .filter(|i| !(self.cfg.subs_hide_downloaded && i.downloaded))
+            .take(300)
+            .enumerate()
+            .collect();
+
+        // Aktion je Video: Laden / Lädt… / Geladen (+ Abspielen bzw. Erneut laden)
+        let action = |i: usize, item: &subs::FeedItem, cx: &mut Context<Self>| -> AnyElement {
+            let job = self.jobs.iter().rev().find(|j| j.url == item.url);
+            let file = job.and_then(|j| j.files.iter().find(|f| f.exists()).cloned());
+            let url = item.url.clone();
+            match job.map(|j| &j.state) {
+                Some(JobState::Running) | Some(JobState::Queued) => {
+                    let pct = job.and_then(|j| j.fraction).map(|f| format!(" {:.0} %", f * 100.0)).unwrap_or_default();
+                    div().text_xs().text_color(muted).child(format!("Lädt…{pct}")).into_any_element()
+                }
+                _ if item.downloaded => {
+                    let use_mpv = self.cfg.use_mpv;
+                    h_flex()
+                        .gap_1()
+                        .child(h_flex().gap_1().text_xs().text_color(success).child(Icon::new(IconName::CircleCheck).text_color(success)).child("Geladen"))
+                        .map(|this| match file {
+                            Some(f) => this.child(
+                                Button::new(("sub-play", i))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Play)
+                                    .tooltip("Abspielen")
+                                    .on_click(move |_, _, _| player::play_in_background(f.clone(), use_mpv)),
+                            ),
+                            None => this.child(
+                                Button::new(("sub-redl", i))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::RotateCw)
+                                    .tooltip("Datei nicht mehr vorhanden – erneut laden")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let q = this.cfg.quality;
+                                        this.add_urls(&url, q, cx);
+                                    })),
+                            ),
+                        })
+                        .into_any_element()
+                }
+                _ => Button::new(("sub-dl", i))
+                    .small()
+                    .icon(IconName::Download)
+                    .label("Laden")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let q = this.cfg.quality;
+                        this.add_urls(&url, q, cx);
+                    }))
+                    .into_any_element(),
+            }
+        };
+        let new_badge = || {
+            div()
+                .px_1p5()
+                .rounded_sm()
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .bg(accent)
+                .text_color(on_accent)
+                .child("NEU")
+        };
+        let thumb_with_overlays = |item: &subs::FeedItem, w: Option<f32>, h: f32, cx: &App| {
+            let p = Some(subs::thumb_path(item)).filter(|p| p.exists());
+            let base = match w {
+                Some(w) => self.thumb(p, w, h, false, cx),
+                None => {
+                    let t = self.thumb(p, 10., h, false, cx);
+                    t.w_full()
+                }
+            };
+            base.when(item.downloaded, |d| d.opacity(0.55))
+                .when_some(item.duration, |d, dur| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .right(px(6.))
+                            .bottom(px(6.))
+                            .px_1()
+                            .rounded_sm()
+                            .text_xs()
+                            .bg(gpui_kit::black().opacity(0.75))
+                            .text_color(gpui_kit::white())
+                            .child(fmt_eta(dur as u64)),
+                    )
+                })
+                .when(item.is_new && w.is_none(), |d| d.child(div().absolute().left(px(8.)).top(px(8.)).child(new_badge())))
+        };
 
         let list: AnyElement = if self.subs.subs.is_empty() {
             v_flex()
@@ -1304,98 +1731,68 @@ impl HyperApp {
                 .child("Noch keine Abos")
                 .child(div().text_xs().child("Kanal-Link oben einfügen, z. B. https://www.youtube.com/@kanalname"))
                 .into_any_element()
+        } else if items.is_empty() {
+            v_flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .text_color(muted)
+                .child("Keine Videos für diese Auswahl")
+                .into_any_element()
+        } else if grid {
+            let cards = items.into_iter().map(|(i, item)| {
+                let mut meta = vec![item.channel.clone(), subs::fmt_relative(item.time())];
+                if filter.is_some() {
+                    meta.remove(0);
+                }
+                v_flex()
+                    .gap_2()
+                    .min_w_0()
+                    .child(thumb_with_overlays(item, None, 132., cx))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).line_clamp(2).h(px(44.)).child(item.title.clone()))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(meta.join(" · ")))
+                            .child(action(i, item, cx)),
+                    )
+            });
+            div()
+                .id(("subs-grid", self.thumbs_epoch as usize))
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .child(div().grid().grid_cols(4).gap_4().pr_2().children(cards))
+                .into_any_element()
         } else {
-            let rows = self.subs.items.iter().take(300).enumerate().map(|(i, item)| {
-                let thumb = subs::thumb_path(item);
-                let thumb_el: AnyElement = if thumb.exists() {
-                    img(thumb).w(px(128.)).h(px(72.)).rounded_md().object_fit(ObjectFit::Cover).into_any_element()
-                } else {
-                    div()
-                        .w(px(128.))
-                        .h(px(72.))
-                        .rounded_md()
-                        .bg(border)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(Icon::new(IconName::Film).text_color(muted))
-                        .into_any_element()
-                };
+            let rows = items.into_iter().map(|(i, item)| {
                 let mut meta = vec![item.channel.clone(), subs::fmt_relative(item.time())];
                 if let Some(d) = item.duration {
                     meta.push(fmt_eta(d as u64));
                 }
-                let job = self.jobs.iter().rev().find(|j| j.url == item.url);
-                let file = job.and_then(|j| j.files.iter().find(|f| f.exists()).cloned());
-                let url = item.url.clone();
-                let action: AnyElement = match job.map(|j| &j.state) {
-                    Some(JobState::Running) | Some(JobState::Queued) => {
-                        let pct = job.and_then(|j| j.fraction).map(|f| format!(" {:.0} %", f * 100.0)).unwrap_or_default();
-                        div().text_xs().text_color(muted).child(format!("Lädt…{pct}")).into_any_element()
-                    }
-                    _ if item.downloaded => {
-                        let use_mpv = self.cfg.use_mpv;
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .text_xs()
-                                    .text_color(success)
-                                    .child(Icon::new(IconName::CircleCheck).text_color(success))
-                                    .child("Geladen"),
-                            )
-                            .map(|this| match file {
-                                Some(f) => this.child(
-                                    Button::new(("sub-play", i))
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::Play)
-                                        .tooltip("Abspielen")
-                                        .on_click(move |_, _, _| player::play_in_background(f.clone(), use_mpv)),
-                                ),
-                                // Datei weg (z. B. RAM-Disk nach Neustart) -> erneut laden
-                                None => this.child(
-                                    Button::new(("sub-redl", i))
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::RotateCw)
-                                        .tooltip("Datei nicht mehr vorhanden – erneut laden")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            let q = this.cfg.quality;
-                                            this.add_urls(&url, q, cx);
-                                        })),
-                                ),
-                            })
-                            .into_any_element()
-                    }
-                    _ => Button::new(("sub-dl", i))
-                        .small()
-                        .icon(IconName::Download)
-                        .label("Laden")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let q = this.cfg.quality;
-                            this.add_urls(&url, q, cx);
-                        }))
-                        .into_any_element(),
-                };
                 h_flex()
-                    .gap_3()
+                    .gap_4()
                     .p_2()
-                    .rounded_lg()
+                    .rounded_xl()
                     .border_1()
                     .border_color(border)
                     .bg(card_bg)
-                    .child(thumb_el)
+                    .child(thumb_with_overlays(item, Some(128.), 72., cx))
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap_1()
-                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).line_clamp(2).child(item.title.clone()))
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .when(item.is_new, |d| d.child(new_badge()))
+                                    .child(div().min_w_0().font_weight(FontWeight::SEMIBOLD).truncate().child(item.title.clone())),
+                            )
                             .child(div().text_xs().text_color(muted).truncate().child(meta.join("  ·  "))),
                     )
-                    .child(div().flex_none().child(action))
+                    .child(div().flex_none().child(action(i, item, cx)))
             });
             div()
                 .id(("subs-list", self.thumbs_epoch as usize))
@@ -1408,19 +1805,11 @@ impl HyperApp {
 
         v_flex()
             .size_full()
-            .p_4()
-            .gap_3()
+            .px_8()
+            .py_6()
+            .gap_4()
             .child(header)
-            .child(
-                h_flex()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(status)
-                    .when_some(self.subs_error.clone(), |this, e| {
-                        this.child(div().min_w_0().truncate().text_color(cx.theme().danger).child(e))
-                    }),
-            )
+            .child(add_row)
             .when(!self.subs.subs.is_empty(), |this| this.child(chips))
             .child(list)
     }
@@ -1429,7 +1818,7 @@ impl HyperApp {
         use stats::{fmt_bytes, fmt_date, fmt_duration};
         let theme = cx.theme();
         // Akzentfarbe wie im App-Icon
-        let primary: Hsla = rgb(0x7c5cff).into();
+        let primary = theme.primary;
         let (muted, border, card_bg) = (theme.muted_foreground, theme.border, theme.secondary);
         let s = self.stats.summary();
         let d = self.stats.download_summary();
@@ -1788,8 +2177,46 @@ impl HyperApp {
                     this.cfg.dark_mode = *v;
                     this.cfg.save();
                     Theme::change(if *v { ThemeMode::Dark } else { ThemeMode::Light }, Some(window), cx);
+                    accent::apply(&this.cfg.accent, cx);
                     cx.notify();
                 })),
+                muted,
+            ))
+            .child(Self::row(
+                "Akzentfarbe",
+                Some("Färbt Knöpfe, Fortschritt, Markierungen und Zähler"),
+                {
+                    let current = accent::parse(&self.cfg.accent);
+                    let fg = cx.theme().foreground;
+                    let swatches = h_flex().gap_2().flex_wrap().children(accent::PRESETS.iter().enumerate().map(|(i, (name, hex))| {
+                        let c = accent::parse(hex).unwrap();
+                        let selected = current == Some(c);
+                        let hex = hex.to_string();
+                        div()
+                            .id(("accent", i))
+                            .size(px(28.))
+                            .rounded_full()
+                            .bg(c)
+                            .cursor_pointer()
+                            .border_2()
+                            .border_color(if selected { fg } else { c })
+                            .tooltip({
+                                let name = name.to_string();
+                                move |window, cx| gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_accent(&hex, window, cx);
+                                let h = hex.clone();
+                                this.accent_input.update(cx, |s, cx| s.set_value(h, window, cx));
+                            }))
+                    }));
+                    v_flex().gap_2().child(swatches).child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().text_xs().text_color(muted).child("Eigene Farbe (Hex):"))
+                            .child(div().w(px(120.)).child(Input::new(&self.accent_input).small())),
+                    )
+                },
                 muted,
             ));
 
@@ -2002,12 +2429,62 @@ impl Render for HyperApp {
             Page::Stats => self.render_stats(cx).into_any_element(),
             Page::Settings => self.render_settings(cx).into_any_element(),
         };
-        v_flex()
+        let toast = self.notice.as_ref().map(|notice| {
+            let theme = cx.theme();
+            let file = notice.file.clone();
+            let use_mpv = self.cfg.use_mpv;
+            h_flex()
+                .absolute()
+                .right(px(24.))
+                .bottom(px(24.))
+                .max_w(px(520.))
+                .gap_3()
+                .py_2p5()
+                .px_3p5()
+                .rounded_xl()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.popover)
+                .shadow_lg()
+                .text_sm()
+                .child(Icon::new(IconName::Info).text_color(theme.primary))
+                .child(div().min_w_0().truncate().child(notice.text.clone()))
+                .when_some(file, |row, f| {
+                    row.child(
+                        Button::new("toast-play")
+                            .primary()
+                            .small()
+                            .icon(IconName::Play)
+                            .label("Abspielen")
+                            .on_click(move |_, _, _| player::play_in_background(f.clone(), use_mpv)),
+                    )
+                })
+                .child(
+                    Button::new("toast-close")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::X)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.notice = None;
+                            cx.notify();
+                        })),
+                )
+        });
+        h_flex()
             .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let k = &ev.keystroke;
+                if k.modifiers.control && !k.modifiers.alt && !k.modifiers.shift && k.key == "v" && !this.input_focused(window, cx) {
+                    this.paste_and_add(cx);
+                    this.navigate(Page::Downloads, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(self.render_header(cx))
-            .child(div().flex_1().min_h_0().child(body))
+            .child(self.render_sidebar(cx))
+            .child(div().relative().flex_1().min_w_0().h_full().child(body).children(toast))
     }
 }
 
@@ -2021,17 +2498,18 @@ fn main() {
 
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
-        let dark = Config::load().dark_mode;
-        Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
+        let cfg = Config::load();
+        Theme::change(if cfg.dark_mode { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
+        accent::apply(&cfg.accent, cx);
 
-        let bounds = Bounds::centered(None, size(px(960.), px(720.)), cx);
+        let bounds = Bounds::centered(None, size(px(1200.), px(780.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions { title: Some("Hyperbolic".into()), ..Default::default() }),
             app_id: Some(launch::APP_ID.into()),
             // Fenster-Icon für X11/XWayland; unter Wayland kommt es über die .desktop-Datei (App-ID)
             icon: image::load_from_memory(launch::ICON_PNG).ok().map(|i| std::sync::Arc::new(i.to_rgba8())),
-            window_min_size: Some(size(px(640.), px(480.))),
+            window_min_size: Some(size(px(900.), px(560.))),
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| HyperApp::new(initial_urls, window, cx))).expect("Fenster konnte nicht geöffnet werden");

@@ -34,6 +34,9 @@ pub struct FeedItem {
     /// Schon heruntergeladen (bleibt über Neustarts erhalten)
     #[serde(default)]
     pub downloaded: bool,
+    /// Neu seit dem letzten Besuch im Abos-Tab (nicht beim ersten Abonnieren)
+    #[serde(default)]
+    pub is_new: bool,
 }
 
 impl FeedItem {
@@ -85,7 +88,8 @@ impl Subs {
 
     /// Ergebnis einer Abfrage einarbeiten. Bekannte Videos behalten ihren Status
     /// (geladen, erstes Auftauchen), neue kommen dazu, alte fallen pro Abo über PER_SUB weg.
-    pub fn merge(&mut self, sub_url: &str, fetched: Vec<FeedItem>) {
+    /// `mark_new`: neue Videos als "Neu" markieren (beim Aktualisieren, nicht beim ersten Abonnieren)
+    pub fn merge(&mut self, sub_url: &str, fetched: Vec<FeedItem>, mark_new: bool) {
         let t = now();
         for mut item in fetched {
             match self.items.iter_mut().find(|i| i.id == item.id && i.sub_url == sub_url) {
@@ -100,6 +104,7 @@ impl Subs {
                 None => {
                     item.first_seen = t;
                     item.downloaded = self.downloaded.contains(&item.url);
+                    item.is_new = mark_new && !item.downloaded;
                     self.items.push(item);
                 }
             }
@@ -115,6 +120,20 @@ impl Subs {
     /// Neueste oben; gleiche Zeit (z. B. gleicher Tag) -> Reihenfolge im Kanal
     pub fn sort(&mut self) {
         self.items.sort_by(|a, b| b.time().cmp(&a.time()).then(a.sub_url.cmp(&b.sub_url)).then(a.rank.cmp(&b.rank)));
+    }
+
+    pub fn new_count(&self) -> usize {
+        self.items.iter().filter(|i| i.is_new).count()
+    }
+
+    /// Nach dem Besuch des Abos-Tabs: alles gesehen
+    pub fn clear_new(&mut self) -> bool {
+        let mut changed = false;
+        for i in self.items.iter_mut().filter(|i| i.is_new) {
+            i.is_new = false;
+            changed = true;
+        }
+        changed
     }
 
     pub fn remove(&mut self, sub_url: &str) {
@@ -228,6 +247,7 @@ pub fn parse_flat(json: &str, sub_url: &str) -> Result<(String, Vec<FeedItem>), 
                 duration: e.duration,
                 thumb_url,
                 downloaded: false,
+                is_new: false,
             })
         })
         .collect();
@@ -270,6 +290,58 @@ pub fn thumb_path(item: &FeedItem) -> PathBuf {
     thumbs_dir().join(format!("{name}.jpg"))
 }
 
+/// YouTube-Video-ID aus einem Link (watch, youtu.be, shorts, live, embed)
+pub fn youtube_id(url: &str) -> Option<String> {
+    if !crate::ytdlp::is_youtube(url) {
+        return None;
+    }
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let (host_path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let path = host_path.split_once('/').map_or("", |(_, p)| p);
+    let id = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("v="))
+        .map(str::to_string)
+        .or_else(|| {
+            let mut parts = path.split('/');
+            match parts.next()? {
+                "shorts" | "live" | "embed" => parts.next().map(str::to_string),
+                p if host_path.contains("youtu.be") => Some(p.to_string()),
+                _ => None,
+            }
+        })?;
+    let id: String = id.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    (id.len() >= 6).then_some(id)
+}
+
+/// Vorschaubild für einen beliebigen Download-Link (nur YouTube): (Pfad im Cache, Bild-URL)
+pub fn thumb_for_url(url: &str) -> Option<(PathBuf, String)> {
+    let id = youtube_id(url)?;
+    Some((thumbs_dir().join(format!("{id}.jpg")), format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg")))
+}
+
+/// Lädt ein einzelnes Bild in den Cache (blockierend)
+pub fn fetch_thumb(url: &str, path: &Path) -> bool {
+    if path.exists() {
+        return false;
+    }
+    let _ = std::fs::create_dir_all(thumbs_dir());
+    let tmp = path.with_extension("part");
+    let ok = Command::new("curl")
+        .args(["-sfL", "--max-time", "15", "-o"])
+        .arg(&tmp)
+        .arg("--")
+        .arg(url)
+        .status()
+        .is_ok_and(|s| s.success());
+    if ok && std::fs::rename(&tmp, path).is_ok() {
+        true
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+        false
+    }
+}
+
 /// Lädt fehlende Vorschaubilder (blockierend). Gibt zurück, ob neue dazugekommen sind.
 pub fn fetch_thumbs(items: &[FeedItem]) -> bool {
     let _ = std::fs::create_dir_all(thumbs_dir());
@@ -297,8 +369,10 @@ pub fn fetch_thumbs(items: &[FeedItem]) -> bool {
 }
 
 /// Alte Vorschaubilder löschen, die zu keinem Video in der Liste mehr gehören
-pub fn prune_thumbs(items: &[FeedItem]) {
-    let keep: std::collections::HashSet<PathBuf> = items.iter().map(thumb_path).collect();
+/// (`extra`: weitere, z. B. die der Download-Liste)
+pub fn prune_thumbs(items: &[FeedItem], extra: &[PathBuf]) {
+    let mut keep: std::collections::HashSet<PathBuf> = items.iter().map(thumb_path).collect();
+    keep.extend(extra.iter().cloned());
     if let Ok(dir) = std::fs::read_dir(thumbs_dir()) {
         for e in dir.flatten() {
             if !keep.contains(&e.path()) {
@@ -354,24 +428,24 @@ mod tests {
     fn merge_keeps_state_sorts_and_limits() {
         let mut s = Subs::default();
         let (_, a) = parse_flat(YT, "A").unwrap();
-        s.merge("A", a);
+        s.merge("A", a, false);
         s.items[1].downloaded = true; // "Älter" geladen
         // Zweiter Kanal ohne Datum (z. B. RSS ohne pubDate) -> erstes Auftauchen = jetzt -> oben
         let b = vec![FeedItem { id: "b1".into(), url: "http://b/1".into(), title: "B".into(), channel: "B".into(), sub_url: "B".into(),
-            timestamp: None, first_seen: 0, rank: 0, duration: None, thumb_url: None, downloaded: false }];
-        s.merge("B", b);
+            timestamp: None, first_seen: 0, rank: 0, duration: None, thumb_url: None, downloaded: false, is_new: false }];
+        s.merge("B", b, false);
         assert_eq!(s.items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["B", "Neuestes", "Älter"]);
         // Erneute Abfrage: Status bleibt, nichts doppelt
         let (_, a2) = parse_flat(YT, "A").unwrap();
-        s.merge("A", a2);
+        s.merge("A", a2, false);
         assert_eq!(s.items.len(), 3);
         assert!(s.items.iter().find(|i| i.title == "Älter").unwrap().downloaded);
         // Limit pro Abo
         let many: Vec<FeedItem> = (0..PER_SUB + 5)
             .map(|n| FeedItem { id: format!("m{n}"), url: format!("http://m/{n}"), title: format!("M{n}"), channel: "M".into(), sub_url: "M".into(),
-                timestamp: Some(1_000_000 - n as i64), first_seen: 0, rank: n as u32, duration: None, thumb_url: None, downloaded: false })
+                timestamp: Some(1_000_000 - n as i64), first_seen: 0, rank: n as u32, duration: None, thumb_url: None, downloaded: false, is_new: false })
             .collect();
-        s.merge("M", many);
+        s.merge("M", many, false);
         assert_eq!(s.items.iter().filter(|i| i.sub_url == "M").count(), PER_SUB);
         s.remove("A");
         assert!(s.items.iter().all(|i| i.sub_url != "A"));
@@ -379,9 +453,38 @@ mod tests {
         // Geladen gemerkt, auch nach Entfernen und Neu-Abonnieren
         assert!(s.mark_downloaded("https://www.youtube.com/watch?v=vid00000003"));
         let (_, a3) = parse_flat(YT, "A").unwrap();
-        s.merge("A", a3);
+        s.merge("A", a3, false);
         assert!(s.items.iter().find(|i| i.title == "Älter").unwrap().downloaded);
         assert!(!s.items.iter().find(|i| i.title == "Neuestes").unwrap().downloaded);
+    }
+
+    #[test]
+    fn youtube_ids() {
+        for (u, id) in [
+            ("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=1", "dQw4w9WgXcQ"),
+            ("https://youtu.be/dQw4w9WgXcQ?si=x", "dQw4w9WgXcQ"),
+            ("https://www.youtube.com/shorts/abcDEF12345", "abcDEF12345"),
+            ("https://m.youtube.com/watch?feature=x&v=dQw4w9WgXcQ", "dQw4w9WgXcQ"),
+        ] {
+            assert_eq!(youtube_id(u).as_deref(), Some(id), "{u}");
+        }
+        assert_eq!(youtube_id("https://www.youtube.com/@kanal"), None);
+        assert_eq!(youtube_id("https://vimeo.com/123456"), None);
+        assert!(thumb_for_url("https://youtu.be/dQw4w9WgXcQ").unwrap().1.ends_with("/vi/dQw4w9WgXcQ/mqdefault.jpg"));
+    }
+
+    #[test]
+    fn new_marker() {
+        let mut s = Subs::default();
+        let (_, a) = parse_flat(YT, "A").unwrap();
+        s.merge("A", a, false);
+        assert_eq!(s.new_count(), 0, "erstes Abonnieren markiert nichts");
+        let b = vec![FeedItem { id: "x".into(), url: "http://x".into(), title: "X".into(), channel: "A".into(), sub_url: "A".into(),
+            timestamp: None, first_seen: 0, rank: 0, duration: None, thumb_url: None, downloaded: false, is_new: false }];
+        s.merge("A", b, true);
+        assert_eq!(s.new_count(), 1);
+        assert!(s.clear_new());
+        assert_eq!(s.new_count(), 0);
     }
 
     #[test]

@@ -24,6 +24,9 @@ pub struct SavedJob {
     pub files: Vec<PathBuf>,
     #[serde(default)]
     pub sb_actions: BTreeMap<String, SbAction>,
+    /// Wann der Download fertig wurde (Unix-Zeit)
+    #[serde(default)]
+    pub finished_at: Option<u64>,
 }
 
 pub fn path() -> PathBuf {
@@ -79,7 +82,7 @@ mod tests {
     use super::*;
 
     fn job(state: SavedState, files: Vec<PathBuf>) -> SavedJob {
-        SavedJob { url: "https://x".into(), title: None, quality: Quality::Best, state, files, sb_actions: BTreeMap::new() }
+        SavedJob { url: "https://x".into(), title: None, quality: Quality::Best, state, files, sb_actions: BTreeMap::new(), finished_at: None }
     }
 
     #[test]
