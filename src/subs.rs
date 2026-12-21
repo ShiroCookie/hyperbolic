@@ -34,6 +34,9 @@ pub struct FeedItem {
     /// Schon heruntergeladen (bleibt über Neustarts erhalten)
     #[serde(default)]
     pub downloaded: bool,
+    /// Abgespielt oder von Hand als gesehen markiert (unabhängig vom Laden)
+    #[serde(default)]
+    pub watched: bool,
     /// Neu seit dem letzten Besuch im Abos-Tab (nicht beim ersten Abonnieren)
     #[serde(default)]
     pub is_new: bool,
@@ -58,6 +61,9 @@ pub struct Subs {
     /// eines Kanals und gilt für Videos, die vorher über "Downloads" geladen wurden.
     #[serde(default)]
     pub downloaded: std::collections::BTreeSet<String>,
+    /// Alle gesehenen Videos, überlebt ebenfalls das Neu-Abonnieren
+    #[serde(default)]
+    pub watched: std::collections::BTreeSet<String>,
 }
 
 fn now() -> i64 {
@@ -103,8 +109,9 @@ impl Subs {
                 }
                 None => {
                     item.first_seen = t;
-                    item.downloaded = self.downloaded.contains(&item.url);
-                    item.is_new = mark_new && !item.downloaded;
+                    item.downloaded = self.downloaded.contains(&video_key(&item.url));
+                    item.watched = self.watched.contains(&video_key(&item.url));
+                    item.is_new = mark_new && !item.downloaded && !item.watched;
                     self.items.push(item);
                 }
             }
@@ -141,14 +148,31 @@ impl Subs {
         self.items.retain(|i| i.sub_url != sub_url);
     }
 
+    /// Als gesehen bzw. ungesehen markieren
+    pub fn set_watched(&mut self, url: &str, watched: bool) -> bool {
+        let key = video_key(url);
+        let mut changed = if watched { self.watched.insert(key.clone()) } else { self.watched.remove(&key) };
+        for i in self.items.iter_mut().filter(|i| i.watched != watched && video_key(&i.url) == key) {
+            i.watched = watched;
+            changed = true;
+        }
+        changed
+    }
+
     pub fn mark_downloaded(&mut self, url: &str) -> bool {
-        let mut changed = self.downloaded.insert(url.to_string());
-        for i in self.items.iter_mut().filter(|i| i.url == url && !i.downloaded) {
+        let key = video_key(url);
+        let mut changed = self.downloaded.insert(key.clone());
+        for i in self.items.iter_mut().filter(|i| !i.downloaded && video_key(&i.url) == key) {
             i.downloaded = true;
             changed = true;
         }
         changed
     }
+}
+
+/// Dasselbe Video trotz anderer Schreibweise (youtu.be, &t=…, Shorts) erkennen
+fn video_key(url: &str) -> String {
+    youtube_id(url).map_or_else(|| url.to_string(), |id| format!("https://www.youtube.com/watch?v={id}"))
 }
 
 /// YouTube-Kanal ohne Tab -> /videos (sonst kämen Shorts/Livestreams/Startseiten-Regale dazu)
@@ -248,6 +272,7 @@ pub fn parse_flat(json: &str, sub_url: &str) -> Result<(String, Vec<FeedItem>), 
                 thumb_url,
                 downloaded: false,
                 is_new: false,
+                watched: false,
             })
         })
         .collect();
@@ -432,7 +457,7 @@ mod tests {
         s.items[1].downloaded = true; // "Älter" geladen
         // Zweiter Kanal ohne Datum (z. B. RSS ohne pubDate) -> erstes Auftauchen = jetzt -> oben
         let b = vec![FeedItem { id: "b1".into(), url: "http://b/1".into(), title: "B".into(), channel: "B".into(), sub_url: "B".into(),
-            timestamp: None, first_seen: 0, rank: 0, duration: None, thumb_url: None, downloaded: false, is_new: false }];
+            timestamp: None, first_seen: 0, rank: 0, duration: None, thumb_url: None, downloaded: false, is_new: false, watched: false }];
         s.merge("B", b, false);
         assert_eq!(s.items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["B", "Neuestes", "Älter"]);
         // Erneute Abfrage: Status bleibt, nichts doppelt
@@ -443,7 +468,7 @@ mod tests {
         // Limit pro Abo
         let many: Vec<FeedItem> = (0..PER_SUB + 5)
             .map(|n| FeedItem { id: format!("m{n}"), url: format!("http://m/{n}"), title: format!("M{n}"), channel: "M".into(), sub_url: "M".into(),
-                timestamp: Some(1_000_000 - n as i64), first_seen: 0, rank: n as u32, duration: None, thumb_url: None, downloaded: false, is_new: false })
+                timestamp: Some(1_000_000 - n as i64), first_seen: 0, rank: n as u32, duration: None, thumb_url: None, downloaded: false, is_new: false, watched: false })
             .collect();
         s.merge("M", many, false);
         assert_eq!(s.items.iter().filter(|i| i.sub_url == "M").count(), PER_SUB);
@@ -474,13 +499,34 @@ mod tests {
     }
 
     #[test]
+    fn watched_is_independent_of_downloaded() {
+        let mut s = Subs::default();
+        s.merge("A", parse_flat(YT, "A").unwrap().1, false);
+        // Laden allein heißt nicht gesehen; andere Link-Schreibweise trifft dasselbe Video
+        s.mark_downloaded("https://youtu.be/vid00000001?t=5");
+        let first = |s: &Subs| s.items.iter().find(|i| i.id == "vid00000001").unwrap().clone();
+        assert!(first(&s).downloaded && !first(&s).watched);
+        assert!(s.set_watched("https://www.youtube.com/watch?v=vid00000001&t=9", true));
+        assert!(first(&s).watched);
+        // bleibt nach Speichern und Neu-Abonnieren erhalten
+        let mut s: Subs = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        s.remove("A");
+        s.merge("A", parse_flat(YT, "A").unwrap().1, false);
+        assert!(first(&s).watched);
+        // und zurück auf ungesehen
+        assert!(s.set_watched("https://www.youtube.com/watch?v=vid00000001", false));
+        assert!(!first(&s).watched && first(&s).downloaded);
+        assert!(!s.set_watched("https://www.youtube.com/watch?v=vid00000001", false));
+    }
+
+    #[test]
     fn new_marker() {
         let mut s = Subs::default();
         let (_, a) = parse_flat(YT, "A").unwrap();
         s.merge("A", a, false);
         assert_eq!(s.new_count(), 0, "erstes Abonnieren markiert nichts");
         let b = vec![FeedItem { id: "x".into(), url: "http://x".into(), title: "X".into(), channel: "A".into(), sub_url: "A".into(),
-            timestamp: None, first_seen: 0, rank: 0, duration: None, thumb_url: None, downloaded: false, is_new: false }];
+            timestamp: None, first_seen: 0, rank: 0, duration: None, thumb_url: None, downloaded: false, is_new: false, watched: false }];
         s.merge("A", b, true);
         assert_eq!(s.new_count(), 1);
         assert!(s.clear_new());

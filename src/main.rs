@@ -64,6 +64,8 @@ impl JobState {
 struct Notice {
     text: String,
     file: Option<PathBuf>,
+    /// Video-Link, um es beim Abspielen als gesehen zu merken
+    url: String,
 }
 
 struct Job {
@@ -93,6 +95,9 @@ struct HyperApp {
     rx: Receiver<(usize, Event)>,
     /// Aufträge vom Browser-Add-on
     browser_rx: Receiver<server::Request>,
+    /// Links abgespielter Videos (aus Knöpfen und Benachrichtigungen) -> "gesehen"
+    played_tx: Sender<String>,
+    played_rx: Receiver<String>,
     /// Fehlermeldung, falls die lokale Schnittstelle nicht starten konnte
     server_error: Option<String>,
     /// Startmenü-Eintrag / hyperbolic://-Links
@@ -220,6 +225,7 @@ impl HyperApp {
         let cfg = Config::load();
         let (tx, rx) = channel();
         let (browser_tx, browser_rx) = channel();
+        let (played_tx, played_rx) = channel();
         let server_error = server::start(browser_tx).err().map(|e| match e.kind() {
             std::io::ErrorKind::AddrInUse => format!("Port {} ist belegt – läuft Hyperbolic schon?", server::PORT),
             _ => e.to_string(),
@@ -336,6 +342,8 @@ impl HyperApp {
             tx,
             rx,
             browser_rx,
+            played_tx,
+            played_rx,
             server_error,
             integration: None,
             tools: None,
@@ -527,11 +535,11 @@ impl HyperApp {
                 let file = existing.files.iter().find(|f| f.exists()).cloned();
                 match existing.state {
                     JobState::Queued | JobState::Running => {
-                        self.show_notice(Notice { text: format!("Wird schon geladen: {name}"), file: None }, cx);
+                        self.show_notice(Notice { text: format!("Wird schon geladen: {name}"), file: None, url: url.to_string() }, cx);
                         continue;
                     }
                     JobState::Done if file.is_some() => {
-                        self.show_notice(Notice { text: format!("Schon heruntergeladen: {name}"), file }, cx);
+                        self.show_notice(Notice { text: format!("Schon heruntergeladen: {name}"), file, url: url.to_string() }, cx);
                         continue;
                     }
                     _ => {}
@@ -621,6 +629,12 @@ impl HyperApp {
                 cx.notify();
             }
         }
+        while let Ok(url) = self.played_rx.try_recv() {
+            if self.subs.set_watched(&url, true) {
+                self.subs.save();
+                cx.notify();
+            }
+        }
         while let Ok(req) = self.browser_rx.try_recv() {
             let quality = req.quality.unwrap_or(self.cfg.quality);
             self.add_urls(&req.url, quality, cx);
@@ -672,7 +686,10 @@ impl HyperApp {
                                 }
                                 if self.cfg.notifications {
                                     let title = job.title.clone().unwrap_or_else(|| job.url.clone());
-                                    notify::finished(&title, &job.files, &self.cfg.output_dir, self.cfg.use_mpv);
+                                    let (played, url) = (self.played_tx.clone(), job.url.clone());
+                                    notify::finished(&title, &job.files, &self.cfg.output_dir, self.cfg.use_mpv, move || {
+                                        let _ = played.send(url.clone());
+                                    });
                                 }
                             }
                             Err(e) => {
@@ -989,8 +1006,9 @@ impl HyperApp {
                 .child(
                     h_flex()
                         .justify_between()
-                        .child(if tmpfs { "Zielordner (RAM-Disk)" } else { "Zielordner" })
-                        .child(div().text_color(fg).child(format!("{} frei", stats::fmt_bytes(free)))),
+                        .gap_2()
+                        .child(div().min_w_0().truncate().child(if tmpfs { "RAM-Disk" } else { "Zielordner" }))
+                        .child(div().flex_none().text_color(fg).child(format!("{} frei", stats::fmt_bytes(free)))),
                 )
                 .child(div().h(px(4.)).rounded_full().bg(border).child(div().h_full().rounded_full().bg(accent).w(relative(used))));
         }
@@ -1313,6 +1331,7 @@ impl HyperApp {
         match job.state {
             JobState::Done => {
                 if let Some(f) = file.clone() {
+                    let (played, play_url) = (self.played_tx.clone(), job.url.clone());
                     actions = actions.child(
                         Button::new(("play", id))
                             .primary()
@@ -1320,7 +1339,10 @@ impl HyperApp {
                             .icon(IconName::Play)
                             .label("Abspielen")
                             .tooltip(if use_mpv && player::mpv_available() { "Mit mpv abspielen (wird eingereiht)" } else { "Abspielen" })
-                            .on_click(move |_, _, _| player::play_in_background(f.clone(), use_mpv)),
+                            .on_click(move |_, _, _| {
+                                let _ = played.send(play_url.clone());
+                                player::play_in_background(f.clone(), use_mpv);
+                            }),
                     );
                 }
                 let dir = self.cfg.output_dir.clone();
@@ -1615,10 +1637,10 @@ impl HyperApp {
         }
         chips = chips.child(div().flex_1()).child(
             Switch::new("hide-dl")
-                .checked(self.cfg.subs_hide_downloaded)
-                .label("Geladene ausblenden")
+                .checked(self.cfg.subs_hide_watched)
+                .label("Gesehene ausblenden")
                 .on_click(cx.listener(|this, v: &bool, _, cx| {
-                    this.cfg.subs_hide_downloaded = *v;
+                    this.cfg.subs_hide_watched = *v;
                     this.cfg.save();
                     cx.notify();
                 })),
@@ -1629,7 +1651,7 @@ impl HyperApp {
             .items
             .iter()
             .filter(|i| filter.as_deref().is_none_or(|f| i.sub_url == f))
-            .filter(|i| !(self.cfg.subs_hide_downloaded && i.downloaded))
+            .filter(|i| !(self.cfg.subs_hide_watched && i.watched))
             .take(300)
             .enumerate()
             .collect();
@@ -1646,6 +1668,7 @@ impl HyperApp {
                 }
                 _ if item.downloaded => {
                     let use_mpv = self.cfg.use_mpv;
+                    let (played, play_url) = (self.played_tx.clone(), item.url.clone());
                     h_flex()
                         .gap_1()
                         .child(h_flex().gap_1().text_xs().text_color(success).child(Icon::new(IconName::CircleCheck).text_color(success)).child("Geladen"))
@@ -1656,7 +1679,10 @@ impl HyperApp {
                                     .xsmall()
                                     .icon(IconName::Play)
                                     .tooltip("Abspielen")
-                                    .on_click(move |_, _, _| player::play_in_background(f.clone(), use_mpv)),
+                                    .on_click(move |_, _, _| {
+                                let _ = played.send(play_url.clone());
+                                player::play_in_background(f.clone(), use_mpv);
+                            }),
                             ),
                             None => this.child(
                                 Button::new(("sub-redl", i))
@@ -1683,6 +1709,21 @@ impl HyperApp {
                     .into_any_element(),
             }
         };
+        // Auge: gesehen/ungesehen von Hand umschalten
+        let eye = |i: usize, item: &subs::FeedItem, cx: &mut Context<Self>| {
+            let (url, watched) = (item.url.clone(), item.watched);
+            Button::new(("sub-eye", i))
+                .ghost()
+                .xsmall()
+                .icon(if watched { IconName::EyeOff } else { IconName::Eye })
+                .tooltip(if watched { "Als ungesehen markieren" } else { "Als gesehen markieren" })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.subs.set_watched(&url, !watched) {
+                        this.subs.save();
+                    }
+                    cx.notify();
+                }))
+        };
         let new_badge = || {
             div()
                 .px_1p5()
@@ -1702,7 +1743,7 @@ impl HyperApp {
                     t.w_full()
                 }
             };
-            base.when(item.downloaded, |d| d.opacity(0.55))
+            base.when(item.watched, |d| d.opacity(0.45))
                 .when_some(item.duration, |d, dur| {
                     d.child(
                         div()
@@ -1750,10 +1791,12 @@ impl HyperApp {
                     .min_w_0()
                     .child(thumb_with_overlays(item, None, 132., cx))
                     .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).line_clamp(2).h(px(44.)).child(item.title.clone()))
+                    .child(div().min_w_0().truncate().text_xs().text_color(muted).child(meta.join(" · ")))
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(meta.join(" · ")))
+                            .justify_between()
+                            .child(eye(i, item, cx))
                             .child(action(i, item, cx)),
                     )
             });
@@ -1769,6 +1812,9 @@ impl HyperApp {
                 let mut meta = vec![item.channel.clone(), subs::fmt_relative(item.time())];
                 if let Some(d) = item.duration {
                     meta.push(fmt_eta(d as u64));
+                }
+                if item.watched {
+                    meta.push("gesehen".into());
                 }
                 h_flex()
                     .gap_4()
@@ -1792,7 +1838,7 @@ impl HyperApp {
                             )
                             .child(div().text_xs().text_color(muted).truncate().child(meta.join("  ·  "))),
                     )
-                    .child(div().flex_none().child(action(i, item, cx)))
+                    .child(h_flex().flex_none().gap_2().child(eye(i, item, cx)).child(action(i, item, cx)))
             });
             div()
                 .id(("subs-list", self.thumbs_epoch as usize))
@@ -2433,6 +2479,7 @@ impl Render for HyperApp {
             let theme = cx.theme();
             let file = notice.file.clone();
             let use_mpv = self.cfg.use_mpv;
+            let (played, play_url) = (self.played_tx.clone(), notice.url.clone());
             h_flex()
                 .absolute()
                 .right(px(24.))
@@ -2456,7 +2503,10 @@ impl Render for HyperApp {
                             .small()
                             .icon(IconName::Play)
                             .label("Abspielen")
-                            .on_click(move |_, _, _| player::play_in_background(f.clone(), use_mpv)),
+                            .on_click(move |_, _, _| {
+                                let _ = played.send(play_url.clone());
+                                player::play_in_background(f.clone(), use_mpv);
+                            }),
                     )
                 })
                 .child(

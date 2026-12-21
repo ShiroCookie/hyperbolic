@@ -196,8 +196,9 @@ pub struct Config {
     pub accent: String,
     /// Abos als Kacheln statt Liste
     pub subs_grid: bool,
-    /// Abos: schon geladene Videos ausblenden
-    pub subs_hide_downloaded: bool,
+    /// Abos: gesehene Videos ausblenden (hieß bis 0.6 "geladene ausblenden")
+    #[serde(alias = "subs_hide_downloaded")]
+    pub subs_hide_watched: bool,
     /// Verbindungen pro Datei für aria2c (-x/-s, max. 16)
     pub aria2_connections: u32,
     pub filename_template: String,
@@ -245,7 +246,7 @@ impl Default for Config {
             use_mpv: true,
             accent: crate::accent::DEFAULT.to_string(),
             subs_grid: false,
-            subs_hide_downloaded: false,
+            subs_hide_watched: false,
             aria2_connections: 8,
             filename_template: "%(title)s [%(id)s].%(ext)s".into(),
             cookies_browser: String::new(),
@@ -320,6 +321,11 @@ mod tests {
         assert!(cfg.sb_categories(SbAction::Mark).is_empty());
         let cfg = Config::parse("sponsor_mode = \"Off\"\nsponsor_categories = [\"sponsor\"]\n").unwrap();
         assert!(cfg.sb_categories(SbAction::Remove).is_empty());
+    }
+
+    #[test]
+    fn old_hide_downloaded_becomes_hide_watched() {
+        assert!(Config::parse("subs_hide_downloaded = true\n").unwrap().subs_hide_watched);
     }
 
     #[test]
