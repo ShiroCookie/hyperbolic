@@ -20,8 +20,16 @@ fn base(summary: &str, body: &str) -> Notification {
     n
 }
 
+/// Reicht der Platz voraussichtlich nicht?
+pub fn low_space(title: &str, warning: &str) {
+    let n = base("Speicherplatz wird knapp", &format!("{title}\n{warning}"));
+    std::thread::spawn(move || {
+        let _ = n.show();
+    });
+}
+
 /// "Fertig" mit Abspielen (auch Klick auf die Meldung) und Ordner öffnen.
-pub fn finished(title: &str, files: &[PathBuf], dir: &Path, use_mpv: bool, on_play: impl Fn() + Send + 'static) {
+pub fn finished(title: &str, files: &[PathBuf], dir: &Path, play: Option<crate::player::Request>) {
     let file = files.first().cloned();
     let dir = file.as_ref().and_then(|f| f.parent().map(Path::to_path_buf)).unwrap_or_else(|| dir.to_path_buf());
     let body = match files.len() {
@@ -29,7 +37,7 @@ pub fn finished(title: &str, files: &[PathBuf], dir: &Path, use_mpv: bool, on_pl
         n => format!("{title} ({n} Dateien)"),
     };
     let mut n = base("Download fertig", &body);
-    if file.is_some() {
+    if play.is_some() {
         // "default" = Klick auf die Meldung selbst
         n.action("default", "Abspielen").action("play", "Abspielen");
     }
@@ -39,9 +47,8 @@ pub fn finished(title: &str, files: &[PathBuf], dir: &Path, use_mpv: bool, on_pl
         if let Ok(handle) = n.show() {
             handle.wait_for_action(|action| match action {
                 "default" | "play" => {
-                    if let Some(f) = &file {
-                        on_play();
-                        crate::player::play(f, use_mpv);
+                    if let Some(p) = &play {
+                        p.play();
                     }
                 }
                 "folder" => open(&dir),

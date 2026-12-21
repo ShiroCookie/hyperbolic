@@ -9,6 +9,8 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 
 pub const PROGRESS_PREFIX: &str = "HYPDL|";
+/// Erwartete Größe (Video + Audio), kurz vor dem Download
+const SIZE_PREFIX: &str = "HYPSIZE|";
 const YTDLP_RELEASE_URL: &str =
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux";
 
@@ -21,6 +23,8 @@ pub enum Event {
         eta: Option<u64>,
     },
     Phase(String),
+    /// Erwartete Download-Größe in Bytes (oft nur geschätzt)
+    Size(u64),
     /// Titel aus dem Dateinamen, falls yt-dlp (z. B. mit aria2c) keinen Fortschritt mit Titel meldet
     TitleHint(String),
     Finished(Result<Vec<VideoInfo>, String>),
@@ -382,6 +386,8 @@ fn build_args_with(cfg: &Config, quality: Quality, url: &str, print_file: &Path,
         "after_move:%(.{filepath,id,title,webpage_url,extractor_key,duration,sponsorblock_chapters})j",
         &print_file.to_string_lossy(),
     ]);
+    // Nach stdout statt per --print: das würde yt-dlp stumm schalten
+    push(&["--print-to-file", &format!("before_dl:{SIZE_PREFIX}%(filesize,filesize_approx)s"), "/dev/stdout"]);
     let tmpl = format!(
         "download:{PROGRESS_PREFIX}%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.title)s"
     );
@@ -470,6 +476,9 @@ pub fn parse_line(line: &str) -> Vec<Event> {
     }
     if let Some(t) = title_from_destination(line) {
         return vec![Event::TitleHint(t), Event::Phase("Lade herunter…".into())];
+    }
+    if let Some(size) = line.strip_prefix(SIZE_PREFIX) {
+        return num(size).filter(|s| *s > 0.0).map(|s| Event::Size(s as u64)).into_iter().collect();
     }
     if let Some(rest) = line.strip_prefix(PROGRESS_PREFIX) {
         let f: Vec<&str> = rest.splitn(7, '|').collect();
@@ -611,6 +620,8 @@ mod tests {
         let ev = parse_line("HYPDL|downloading|50|200|NA|1024.5|7|Mein | Titel");
         assert_eq!(ev[0], Event::Title("Mein | Titel".into()));
         assert_eq!(ev[1], Event::Progress { fraction: Some(0.25), speed: Some(1024.5), eta: Some(7) });
+        assert_eq!(parse_line("HYPSIZE|1234567.8"), [Event::Size(1234567)]);
+        assert_eq!(parse_line("HYPSIZE|NA"), []);
         let ev = parse_line("HYPDL|downloading|50|NA|NA|NA|NA|NA");
         assert_eq!(ev, vec![Event::Progress { fraction: None, speed: None, eta: None }]);
     }

@@ -64,7 +64,28 @@ pub struct Subs {
     /// Alle gesehenen Videos, überlebt ebenfalls das Neu-Abonnieren
     #[serde(default)]
     pub watched: std::collections::BTreeSet<String>,
+    /// Angefangene Videos: letzte Stelle in mpv
+    #[serde(default)]
+    pub progress: std::collections::BTreeMap<String, Progress>,
 }
+
+/// Bis wohin ein angefangenes Video lief (Sekunden)
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Progress {
+    pub pos: f64,
+    pub dur: f64,
+}
+
+impl Progress {
+    pub fn fraction(&self) -> f32 {
+        if self.dur > 0.0 { (self.pos / self.dur).clamp(0.0, 1.0) as f32 } else { 0.0 }
+    }
+}
+
+/// Darunter lohnt sich kein "Weiter ab" – das Video beginnt einfach von vorn
+const MIN_PROGRESS: f64 = 10.0;
+/// So weit vor die gemerkte Stelle springen, um wieder reinzukommen
+const REWIND: f64 = 3.0;
 
 fn now() -> i64 {
     crate::stats::now() as i64
@@ -152,11 +173,67 @@ impl Subs {
     pub fn set_watched(&mut self, url: &str, watched: bool) -> bool {
         let key = video_key(url);
         let mut changed = if watched { self.watched.insert(key.clone()) } else { self.watched.remove(&key) };
+        if watched {
+            // Fertig gesehen: beim nächsten Mal wieder von vorn
+            changed |= self.progress.remove(&key).is_some();
+        }
         for i in self.items.iter_mut().filter(|i| i.watched != watched && video_key(&i.url) == key) {
             i.watched = watched;
             changed = true;
         }
         changed
+    }
+
+    pub fn is_watched(&self, url: &str) -> bool {
+        self.watched.contains(&video_key(url))
+    }
+
+    /// Stelle merken; `true`, wenn sich die Anzeige dadurch ändert (ganze Sekunde)
+    pub fn set_progress(&mut self, url: &str, pos: f64, dur: f64) -> bool {
+        let key = video_key(url);
+        if pos < MIN_PROGRESS {
+            return self.progress.remove(&key).is_some();
+        }
+        let old = self.progress.insert(key, Progress { pos, dur });
+        old.is_none_or(|o| o.pos as u64 != pos as u64)
+    }
+
+    pub fn progress(&self, url: &str) -> Option<Progress> {
+        self.progress.get(&video_key(url)).copied()
+    }
+
+    /// Ab hier weiterspielen
+    pub fn resume_at(&self, url: &str) -> Option<f64> {
+        self.progress(url).map(|p| (p.pos - REWIND).max(0.0))
+    }
+
+    /// Alle Videos (oder nur die eines Abos) als gesehen markieren.
+    /// Liefert, was sich geändert hat, für `undo_watched`.
+    pub fn mark_all_watched(&mut self, sub_url: Option<&str>) -> Vec<(String, Option<Progress>)> {
+        let urls: Vec<String> = self
+            .items
+            .iter()
+            .filter(|i| !i.watched && sub_url.is_none_or(|s| i.sub_url == s))
+            .map(|i| i.url.clone())
+            .collect();
+        let mut undo = vec![];
+        for url in urls {
+            let progress = self.progress(&url);
+            // Dasselbe Video kann in zwei Abos stecken -> nur einmal
+            if self.set_watched(&url, true) {
+                undo.push((url, progress));
+            }
+        }
+        undo
+    }
+
+    pub fn undo_watched(&mut self, undo: &[(String, Option<Progress>)]) {
+        for (url, progress) in undo {
+            self.set_watched(url, false);
+            if let Some(p) = progress {
+                self.progress.insert(video_key(url), *p);
+            }
+        }
     }
 
     pub fn mark_downloaded(&mut self, url: &str) -> bool {
@@ -517,6 +594,49 @@ mod tests {
         assert!(s.set_watched("https://www.youtube.com/watch?v=vid00000001", false));
         assert!(!first(&s).watched && first(&s).downloaded);
         assert!(!s.set_watched("https://www.youtube.com/watch?v=vid00000001", false));
+    }
+
+    #[test]
+    fn progress_resume_and_watched() {
+        let mut s = Subs::default();
+        let url = "https://www.youtube.com/watch?v=vid00000001";
+        assert!(!s.set_progress(url, 4.0, 600.0), "Anfang nicht merken");
+        assert!(s.set_progress(url, 120.2, 600.0));
+        assert!(!s.set_progress(url, 120.7, 600.0), "gleiche Sekunde");
+        assert_eq!(s.resume_at("https://youtu.be/vid00000001"), Some(117.7));
+        let mut s: Subs = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(s.progress(url).unwrap().pos, 120.7);
+        // zurück an den Anfang gespult -> wieder von vorn
+        assert!(s.set_progress(url, 2.0, 600.0));
+        assert_eq!(s.resume_at(url), None);
+        s.set_progress(url, 300.0, 600.0);
+        assert!(s.set_watched(url, true));
+        assert_eq!(s.progress(url), None);
+    }
+
+    #[test]
+    fn mark_all_and_undo() {
+        let mut s = Subs::default();
+        s.merge("A", parse_flat(YT, "A").unwrap().1, false);
+        s.merge("B", parse_flat(YT, "B").unwrap().1, false);
+        let url = s.items[0].url.clone();
+        s.items.push(FeedItem { id: "x".into(), url: "http://x".into(), sub_url: "B".into(), ..s.items[0].clone() });
+        s.set_progress(&url, 50.0, 100.0);
+        let already = s.items.iter().map(|i| i.url.clone()).find(|u| *u != url && u != "http://x");
+        if let Some(u) = &already {
+            s.set_watched(u, true);
+        }
+        let undo = s.mark_all_watched(Some("A"));
+        assert!(s.items.iter().filter(|i| i.sub_url == "A").all(|i| i.watched));
+        assert!(!s.is_watched("http://x"), "anderes Abo bleibt");
+        s.undo_watched(&undo);
+        assert!(!s.is_watched(&url));
+        assert_eq!(s.progress(&url).unwrap().pos, 50.0);
+        if let Some(u) = &already {
+            assert!(s.is_watched(u), "vorher Gesehenes bleibt gesehen");
+        }
+        s.mark_all_watched(None);
+        assert!(s.items.iter().all(|i| i.watched));
     }
 
     #[test]

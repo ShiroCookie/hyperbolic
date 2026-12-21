@@ -192,6 +192,8 @@ pub struct Config {
     pub resume_downloads: bool,
     /// Mit mpv abspielen: erstes Video startet mpv, weitere werden an die Playlist angehängt
     pub use_mpv: bool,
+    /// Datei löschen, sobald das Video in mpv zu Ende gesehen und verlassen wurde
+    pub delete_watched: bool,
     /// Akzentfarbe als Hex, z. B. "#7c5cff"
     pub accent: String,
     /// Abos als Kacheln statt Liste
@@ -244,6 +246,7 @@ impl Default for Config {
             notifications: true,
             resume_downloads: true,
             use_mpv: true,
+            delete_watched: false,
             accent: crate::accent::DEFAULT.to_string(),
             subs_grid: false,
             subs_hide_watched: false,

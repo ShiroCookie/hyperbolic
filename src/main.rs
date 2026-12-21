@@ -23,10 +23,10 @@ use gpui_kit::component::theme::{ActiveTheme, Theme, ThemeMode};
 use gpui_kit::component::*;
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use ytdlp::{Event, ToolStatus};
 
 type Choice = Entity<SelectState<SearchableVec<SharedString>>>;
@@ -66,6 +66,23 @@ struct Notice {
     file: Option<PathBuf>,
     /// Video-Link, um es beim Abspielen als gesehen zu merken
     url: String,
+    /// Gerade als gesehen markierte Videos (für "Rückgängig")
+    undo: Vec<(String, Option<subs::Progress>)>,
+}
+
+/// Schlüssel für "gesehen" und die gemerkte Stelle: der Video-Link. Enthält ein Auftrag
+/// mehrere Videos (Playlist), zählt jede Datei für sich.
+fn media_key(url: &str, files: &[PathBuf], file: &Path) -> String {
+    if files.len() > 1 { format!("file://{}", file.display()) } else { url.to_string() }
+}
+
+/// Reicht der Platz? Beim Zusammenführen (und beim Schneiden) liegt das Video kurz
+/// doppelt auf der Platte, deshalb zählt die Größe zweimal.
+fn space_shortage(size: u64, others: u64, free: u64) -> Option<String> {
+    let need = size.saturating_mul(2).saturating_add(others);
+    (need > free).then(|| {
+        format!("Platz reicht evtl. nicht: braucht zeitweise ~{}, frei sind {}", stats::fmt_bytes(need), stats::fmt_bytes(free))
+    })
 }
 
 struct Job {
@@ -84,6 +101,9 @@ struct Job {
     sb_actions: BTreeMap<String, SbAction>,
     /// Wann der Download fertig wurde (Unix-Zeit)
     finished_at: Option<u64>,
+    /// Erwartete Größe laut yt-dlp
+    size: Option<u64>,
+    space_warning: Option<String>,
 }
 
 struct HyperApp {
@@ -95,9 +115,14 @@ struct HyperApp {
     rx: Receiver<(usize, Event)>,
     /// Aufträge vom Browser-Add-on
     browser_rx: Receiver<server::Request>,
-    /// Links abgespielter Videos (aus Knöpfen und Benachrichtigungen) -> "gesehen"
-    played_tx: Sender<String>,
-    played_rx: Receiver<String>,
+    /// Meldungen des Players: Stelle, zu Ende gesehen, geschlossen
+    played_tx: Sender<player::Playback>,
+    played_rx: Receiver<player::Playback>,
+    /// Dateien, die gerade in mpv laufen oder eingereiht sind -> Schlüssel (`media_key`)
+    playing: BTreeMap<PathBuf, String>,
+    /// Gemerkte Stelle noch nicht auf der Platte / wann zuletzt gespeichert
+    progress_dirty: bool,
+    progress_saved: Instant,
     /// Fehlermeldung, falls die lokale Schnittstelle nicht starten konnte
     server_error: Option<String>,
     /// Startmenü-Eintrag / hyperbolic://-Links
@@ -344,6 +369,9 @@ impl HyperApp {
             browser_rx,
             played_tx,
             played_rx,
+            playing: BTreeMap::new(),
+            progress_dirty: false,
+            progress_saved: Instant::now(),
             server_error,
             integration: None,
             tools: None,
@@ -410,9 +438,15 @@ impl HyperApp {
                 pid: None,
                 sb_actions: saved.sb_actions,
                 finished_at: saved.finished_at,
+                size: None,
+                space_warning: None,
             });
         }
         app.start_queued();
+        // Läuft vom letzten Mal noch ein mpv, dessen Stelle weiter mitlesen
+        if app.cfg.use_mpv {
+            player::watch(app.played_tx.clone(), false);
+        }
 
         // Fenster schließen, während Downloads laufen -> nachfragen statt abbrechen
         let weak = cx.entity().downgrade();
@@ -535,11 +569,11 @@ impl HyperApp {
                 let file = existing.files.iter().find(|f| f.exists()).cloned();
                 match existing.state {
                     JobState::Queued | JobState::Running => {
-                        self.show_notice(Notice { text: format!("Wird schon geladen: {name}"), file: None, url: url.to_string() }, cx);
+                        self.show_notice(Notice { text: format!("Wird schon geladen: {name}"), file: None, url: url.to_string(), undo: vec![] }, cx);
                         continue;
                     }
                     JobState::Done if file.is_some() => {
-                        self.show_notice(Notice { text: format!("Schon heruntergeladen: {name}"), file, url: url.to_string() }, cx);
+                        self.show_notice(Notice { text: format!("Schon heruntergeladen: {name}"), file, url: url.to_string(), undo: vec![] }, cx);
                         continue;
                     }
                     _ => {}
@@ -561,6 +595,8 @@ impl HyperApp {
                 pid: None,
                 sb_actions: self.cfg.sponsor_actions.clone(),
                 finished_at: None,
+                size: None,
+                space_warning: None,
             });
             self.next_id += 1;
             n += 1;
@@ -629,11 +665,11 @@ impl HyperApp {
                 cx.notify();
             }
         }
-        while let Ok(url) = self.played_rx.try_recv() {
-            if self.subs.set_watched(&url, true) {
-                self.subs.save();
-                cx.notify();
-            }
+        while let Ok(ev) = self.played_rx.try_recv() {
+            self.on_playback(ev, cx);
+        }
+        if self.progress_dirty && self.progress_saved.elapsed() > Duration::from_secs(10) {
+            self.save_progress();
         }
         while let Ok(req) = self.browser_rx.try_recv() {
             let quality = req.quality.unwrap_or(self.cfg.quality);
@@ -643,6 +679,13 @@ impl HyperApp {
         let mut changed = false;
         while let Ok((id, ev)) = self.rx.try_recv() {
             changed = true;
+            // Was die anderen laufenden Downloads noch brauchen
+            let others: u64 = self
+                .jobs
+                .iter()
+                .filter(|j| j.id != id && j.state == JobState::Running)
+                .filter_map(|j| j.size.map(|s| (s as f64 * (2.0 - j.fraction.unwrap_or(0.0) as f64)) as u64))
+                .sum();
             let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) else { continue };
             match ev {
                 Event::Title(t) => job.title = Some(t),
@@ -657,6 +700,15 @@ impl HyperApp {
                         job.title = Some(t);
                     }
                 }
+                Event::Size(size) => {
+                    job.size = Some(size);
+                    job.space_warning = free_space(&self.cfg.output_dir).and_then(|(free, ..)| space_shortage(size, others, free));
+                    if let Some(w) = &job.space_warning
+                        && self.cfg.notifications
+                    {
+                        notify::low_space(job.title.as_deref().unwrap_or(&job.url), w);
+                    }
+                }
                 Event::Phase(p) => {
                     job.phase = p;
                     job.speed = None;
@@ -664,6 +716,7 @@ impl HyperApp {
                 }
                 Event::Finished(res) => {
                     job.pid = None;
+                    job.space_warning = None;
                     if job.state != JobState::Cancelled {
                         match res {
                             Ok(infos) => {
@@ -686,10 +739,17 @@ impl HyperApp {
                                 }
                                 if self.cfg.notifications {
                                     let title = job.title.clone().unwrap_or_else(|| job.url.clone());
-                                    let (played, url) = (self.played_tx.clone(), job.url.clone());
-                                    notify::finished(&title, &job.files, &self.cfg.output_dir, self.cfg.use_mpv, move || {
-                                        let _ = played.send(url.clone());
+                                    let play = job.files.first().map(|f| {
+                                        let key = media_key(&job.url, &job.files, f);
+                                        player::Request {
+                                            file: f.clone(),
+                                            start: self.subs.resume_at(&key),
+                                            key,
+                                            use_mpv: self.cfg.use_mpv,
+                                            tx: self.played_tx.clone(),
+                                        }
                                     });
+                                    notify::finished(&title, &job.files, &self.cfg.output_dir, play);
                                 }
                             }
                             Err(e) => {
@@ -711,6 +771,109 @@ impl HyperApp {
         if self.quit_when_done && self.active_count() == 0 {
             cx.quit();
         }
+    }
+
+    // ---------------------------------------------------------- Abspielen ----
+
+    fn play_request(&self, url: &str, file: &Path) -> player::Request {
+        let key = self.jobs.iter().find(|j| j.files.iter().any(|f| f == file)).map_or_else(|| url.to_string(), |j| media_key(&j.url, &j.files, file));
+        player::Request {
+            file: file.to_path_buf(),
+            start: self.subs.resume_at(&key),
+            key,
+            use_mpv: self.cfg.use_mpv,
+            tx: self.played_tx.clone(),
+        }
+    }
+
+    /// Zu welchem Video gehört die Datei in mpv? Fremde Dateien (z. B. selbst ins Fenster
+    /// gezogen) kennt Hyperbolic nicht und lässt sie in Ruhe.
+    fn playing_key(&mut self, file: &Path) -> Option<String> {
+        if let Some(key) = self.playing.get(file) {
+            return Some(key.clone());
+        }
+        let key = self.jobs.iter().find(|j| j.files.iter().any(|f| f == file)).map(|j| media_key(&j.url, &j.files, file))?;
+        self.playing.insert(file.to_path_buf(), key.clone());
+        Some(key)
+    }
+
+    fn on_playback(&mut self, ev: player::Playback, cx: &mut Context<Self>) {
+        use player::Playback;
+        match ev {
+            Playback::Started { file, key, tracked: true } => {
+                self.playing.insert(file, key);
+            }
+            // Standard-Player: mehr als "geöffnet" erfahren wir nicht
+            Playback::Started { key, .. } => {
+                self.subs.set_watched(&key, true);
+                self.save_progress();
+            }
+            Playback::Position { file, pos, dur } => {
+                let Some(key) = self.playing_key(&file) else { return };
+                self.progress_dirty = true;
+                if !self.subs.set_progress(&key, pos, dur) {
+                    return;
+                }
+            }
+            Playback::Finished { file } => {
+                let Some(key) = self.playing_key(&file) else { return };
+                self.subs.set_watched(&key, true);
+                self.save_progress();
+            }
+            Playback::Left { file, finished } => {
+                self.playing.remove(&file);
+                self.save_progress();
+                if finished && self.cfg.delete_watched {
+                    self.delete_files(&[file], cx);
+                }
+            }
+            Playback::Closed => self.playing.clear(),
+        }
+        cx.notify();
+    }
+
+    fn save_progress(&mut self) {
+        self.subs.save();
+        self.progress_dirty = false;
+        self.progress_saved = Instant::now();
+    }
+
+    /// Dateien gesehener Videos samt Größe – ohne das, was gerade in mpv läuft oder wartet
+    fn watched_files(&self) -> (Vec<PathBuf>, u64) {
+        let mut bytes = 0;
+        let mut files = vec![];
+        for job in self.jobs.iter().filter(|j| j.state == JobState::Done) {
+            for f in &job.files {
+                if self.playing.contains_key(f) || !self.subs.is_watched(&media_key(&job.url, &job.files, f)) {
+                    continue;
+                }
+                if let Ok(m) = std::fs::metadata(f) {
+                    bytes += m.len();
+                    files.push(f.clone());
+                }
+            }
+        }
+        (files, bytes)
+    }
+
+    /// Löscht nur Dateien aus fertigen Downloads; Einträge ohne Datei verschwinden aus der Liste.
+    fn delete_files(&mut self, files: &[PathBuf], cx: &mut Context<Self>) {
+        let mut failed = None;
+        for f in files {
+            if !self.jobs.iter().any(|j| j.state == JobState::Done && j.files.contains(f)) {
+                continue;
+            }
+            match std::fs::remove_file(f) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => failed = Some(format!("{}: {e}", f.display())),
+                _ => {}
+            }
+        }
+        self.jobs.retain(|j| !(j.state == JobState::Done && j.files.iter().any(|f| files.contains(f)) && j.files.iter().all(|f| !f.exists())));
+        self.free_space = free_space(&self.cfg.output_dir);
+        if let Some(e) = failed {
+            self.show_notice(Notice { text: format!("Löschen fehlgeschlagen – {e}"), file: None, url: String::new(), undo: vec![] }, cx);
+        }
+        cx.notify();
     }
 
     fn save_queue(&mut self) {
@@ -744,6 +907,9 @@ impl HyperApp {
         }
         // Explizit speichern: nach cx.quit() läuft kein poll() mehr
         self.save_queue();
+        if self.progress_dirty {
+            self.save_progress();
+        }
     }
 
     /// Laufende + wartende Downloads
@@ -1122,6 +1288,7 @@ impl HyperApp {
                 .into_any_element()
         } else {
             let collapsed = self.done_collapsed;
+            let (watched_files, watched_bytes) = self.watched_files();
             div()
                 .id(("jobs", self.thumbs_epoch as usize))
                 .flex_1()
@@ -1159,6 +1326,23 @@ impl HyperApp {
                                                     .child(heading(format!("Fertig · {}", done.len()))),
                                             )
                                             .child(div().flex_1())
+                                            .when(!watched_files.is_empty(), |d| {
+                                                d.child(
+                                                    Button::new("delete-watched")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(IconName::Trash)
+                                                        .label(format!("Gesehene löschen · {}", stats::fmt_bytes(watched_bytes)))
+                                                        .tooltip(format!(
+                                                            "{} endgültig von der Platte löschen",
+                                                            if watched_files.len() == 1 { "1 Datei".to_string() } else { format!("{} Dateien", watched_files.len()) }
+                                                        ))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            let (files, _) = this.watched_files();
+                                                            this.delete_files(&files, cx);
+                                                        })),
+                                                )
+                                            })
                                             .child(
                                                 Button::new("clear")
                                                     .ghost()
@@ -1285,7 +1469,8 @@ impl HyperApp {
                     .child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(title))
                     .child(self.job_badges(job, cx))
                     .child(Progress::new(("p", id)).value(job.fraction.unwrap_or(0.0) * 100.0).loading(job.fraction.is_none() && job.state == JobState::Running))
-                    .child(div().text_xs().text_color(muted).truncate().child(status)),
+                    .child(div().text_xs().text_color(muted).truncate().child(status))
+                    .when_some(job.space_warning.clone(), |d, w| d.child(div().text_xs().text_color(theme.warning).truncate().child(w))),
             )
             .child(
                 Button::new(("cancel", id))
@@ -1305,6 +1490,7 @@ impl HyperApp {
         let title = job.title.clone().unwrap_or_else(|| job.url.clone());
         let file = job.files.iter().find(|f| f.exists()).cloned();
         let use_mpv = self.cfg.use_mpv;
+        let play = file.as_ref().map(|f| self.play_request(&job.url, f));
 
         let mut meta: Vec<String> = vec![];
         let (status, status_color) = match &job.state {
@@ -1318,6 +1504,13 @@ impl HyperApp {
                 if let Some(t) = job.finished_at {
                     meta.push(fmt_ago(t));
                 }
+                if let Some(p) = &play {
+                    if let Some(at) = self.subs.progress(&p.key) {
+                        meta.push(format!("bis {} gesehen", fmt_eta(at.pos as u64)));
+                    } else if self.subs.is_watched(&p.key) {
+                        meta.push("gesehen".into());
+                    }
+                }
                 ("✓ Fertig".to_string(), theme.success)
             }
             JobState::Failed(e) => {
@@ -1330,19 +1523,16 @@ impl HyperApp {
         let mut actions = h_flex().gap_1().invisible().group_hover(group.clone(), |s| s.visible());
         match job.state {
             JobState::Done => {
-                if let Some(f) = file.clone() {
-                    let (played, play_url) = (self.played_tx.clone(), job.url.clone());
+                if let Some(play) = play {
+                    let resume = play.start.is_some() && use_mpv && player::mpv_available();
                     actions = actions.child(
                         Button::new(("play", id))
                             .primary()
                             .small()
                             .icon(IconName::Play)
-                            .label("Abspielen")
+                            .label(if resume { "Fortsetzen" } else { "Abspielen" })
                             .tooltip(if use_mpv && player::mpv_available() { "Mit mpv abspielen (wird eingereiht)" } else { "Abspielen" })
-                            .on_click(move |_, _, _| {
-                                let _ = played.send(play_url.clone());
-                                player::play_in_background(f.clone(), use_mpv);
-                            }),
+                            .on_click(move |_, _, _| play.play_in_background()),
                     );
                 }
                 let dir = self.cfg.output_dir.clone();
@@ -1635,7 +1825,28 @@ impl HyperApp {
             let sel = filter.as_deref() == Some(sub.url.as_str());
             chips = chips.child(chip(("chip", i + 1), sub.name.clone(), sel, Some(sub.url.clone()), Some(sub.url.clone()), cx));
         }
+        let unwatched = self.subs.items.iter().any(|i| !i.watched && filter.as_deref().is_none_or(|f| i.sub_url == f));
+        let mark_filter = filter.clone();
         chips = chips.child(div().flex_1()).child(
+            Button::new("mark-all")
+                .ghost()
+                .small()
+                .icon(IconName::Eye)
+                .label("Alle als gesehen")
+                .tooltip(if filter.is_some() { "Alle Videos dieses Kanals als gesehen markieren" } else { "Alle Videos aller Abos als gesehen markieren" })
+                .disabled(!unwatched)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let undo = this.subs.mark_all_watched(mark_filter.as_deref());
+                    this.subs.save();
+                    let text = match undo.len() {
+                        1 => "1 Video als gesehen markiert".to_string(),
+                        n => format!("{n} Videos als gesehen markiert"),
+                    };
+                    this.show_notice(Notice { text, file: None, url: String::new(), undo }, cx);
+                    cx.notify();
+                })),
+        );
+        chips = chips.child(
             Switch::new("hide-dl")
                 .checked(self.cfg.subs_hide_watched)
                 .label("Gesehene ausblenden")
@@ -1667,22 +1878,21 @@ impl HyperApp {
                     div().text_xs().text_color(muted).child(format!("Lädt…{pct}")).into_any_element()
                 }
                 _ if item.downloaded => {
-                    let use_mpv = self.cfg.use_mpv;
-                    let (played, play_url) = (self.played_tx.clone(), item.url.clone());
+                    let play = file.map(|f| self.play_request(&item.url, &f));
                     h_flex()
                         .gap_1()
                         .child(h_flex().gap_1().text_xs().text_color(success).child(Icon::new(IconName::CircleCheck).text_color(success)).child("Geladen"))
-                        .map(|this| match file {
-                            Some(f) => this.child(
+                        .map(|this| match play {
+                            Some(play) => this.child(
                                 Button::new(("sub-play", i))
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::Play)
-                                    .tooltip("Abspielen")
-                                    .on_click(move |_, _, _| {
-                                let _ = played.send(play_url.clone());
-                                player::play_in_background(f.clone(), use_mpv);
-                            }),
+                                    .tooltip(match self.subs.progress(&play.key) {
+                                        Some(p) if play.use_mpv && player::mpv_available() => format!("Fortsetzen bei {}", fmt_eta(p.pos as u64)),
+                                        _ => "Abspielen".to_string(),
+                                    })
+                                    .on_click(move |_, _, _| play.play_in_background()),
                             ),
                             None => this.child(
                                 Button::new(("sub-redl", i))
@@ -1744,6 +1954,18 @@ impl HyperApp {
                 }
             };
             base.when(item.watched, |d| d.opacity(0.45))
+                .when_some(self.subs.progress(&item.url), |d, p| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(px(4.))
+                            .bg(gpui_kit::black().opacity(0.6))
+                            .child(div().h_full().bg(accent).w(relative(p.fraction()))),
+                    )
+                })
                 .when_some(item.duration, |d, dur| {
                     d.child(
                         div()
@@ -1813,7 +2035,9 @@ impl HyperApp {
                 if let Some(d) = item.duration {
                     meta.push(fmt_eta(d as u64));
                 }
-                if item.watched {
+                if let Some(p) = self.subs.progress(&item.url) {
+                    meta.push(format!("bis {} gesehen", fmt_eta(p.pos as u64)));
+                } else if item.watched {
                     meta.push("gesehen".into());
                 }
                 h_flex()
@@ -2211,6 +2435,12 @@ impl HyperApp {
                 muted,
             ))
             .child(Self::row(
+                "Nach dem Ansehen",
+                Some("Löscht die Datei, wenn sie in mpv zu mindestens 90 % lief und du zum nächsten Video gehst oder mpv schließt"),
+                self.cfg_check("delete-watched", "Datei automatisch löschen", |c| c.delete_watched, |c, v| c.delete_watched = v, cx),
+                muted,
+            ))
+            .child(Self::row(
                 "Benachrichtigungen",
                 Some("„Fertig“ mit Abspielen/Ordner-Knopf, außerdem bei Fehlern"),
                 self.cfg_check("notify", "Bei fertigen Downloads melden", |c| c.notifications, |c, v| c.notifications = v, cx),
@@ -2478,8 +2708,8 @@ impl Render for HyperApp {
         let toast = self.notice.as_ref().map(|notice| {
             let theme = cx.theme();
             let file = notice.file.clone();
-            let use_mpv = self.cfg.use_mpv;
-            let (played, play_url) = (self.played_tx.clone(), notice.url.clone());
+            let file = file.map(|f| self.play_request(&notice.url, &f));
+            let undo = notice.undo.clone();
             h_flex()
                 .absolute()
                 .right(px(24.))
@@ -2496,17 +2726,22 @@ impl Render for HyperApp {
                 .text_sm()
                 .child(Icon::new(IconName::Info).text_color(theme.primary))
                 .child(div().min_w_0().truncate().child(notice.text.clone()))
-                .when_some(file, |row, f| {
+                .when(!undo.is_empty(), |row| {
+                    row.child(Button::new("toast-undo").small().label("Rückgängig").on_click(cx.listener(move |this, _, _, cx| {
+                        this.subs.undo_watched(&undo);
+                        this.subs.save();
+                        this.notice = None;
+                        cx.notify();
+                    })))
+                })
+                .when_some(file, |row, play| {
                     row.child(
                         Button::new("toast-play")
                             .primary()
                             .small()
                             .icon(IconName::Play)
                             .label("Abspielen")
-                            .on_click(move |_, _, _| {
-                                let _ = played.send(play_url.clone());
-                                player::play_in_background(f.clone(), use_mpv);
-                            }),
+                            .on_click(move |_, _, _| play.play_in_background()),
                     )
                 })
                 .child(
@@ -2565,4 +2800,26 @@ fn main() {
         gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| HyperApp::new(initial_urls, window, cx))).expect("Fenster konnte nicht geöffnet werden");
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    // Nicht super::*: gpui_kit bringt ein eigenes #[test] mit
+    use super::{media_key, space_shortage};
+    use std::path::PathBuf;
+
+    #[test]
+    fn space_counts_merge_copy_and_other_downloads() {
+        let gb = 1_000_000_000;
+        assert_eq!(space_shortage(2 * gb, 0, 4 * gb), None);
+        assert!(space_shortage(2 * gb, gb, 4 * gb).is_some());
+        assert!(space_shortage(3 * gb, 0, 4 * gb).is_some());
+    }
+
+    #[test]
+    fn playlist_files_have_their_own_key() {
+        let (a, b) = (PathBuf::from("/x/a.mkv"), PathBuf::from("/x/b.mkv"));
+        assert_eq!(media_key("https://v", std::slice::from_ref(&a), &a), "https://v");
+        assert_eq!(media_key("https://list", &[a.clone(), b], &a), "file:///x/a.mkv");
+    }
 }
