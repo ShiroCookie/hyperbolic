@@ -1,6 +1,6 @@
 //! Ablage: eine Tabelle mit allen Einträgen, je Eintrag gewinnt die neueste Änderung.
 
-use crate::SyncRequest;
+use crate::app::SyncRequest;
 use rusqlite::{Connection, OptionalExtension, Result, Row, params};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -25,6 +25,7 @@ impl Db {
         c.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
              CREATE TABLE IF NOT EXISTS records (
                  kind TEXT NOT NULL, key TEXT NOT NULL,
                  updated INTEGER NOT NULL, device TEXT NOT NULL,
@@ -39,10 +40,24 @@ impl Db {
         Ok(Self(c))
     }
 
-    /// Einmal erzeugter Zugangsschlüssel, falls keiner vorgegeben ist
-    pub fn own_key(&self) -> Result<String> {
-        self.0.execute("INSERT OR IGNORE INTO meta VALUES ('key', lower(hex(randomblob(16))))", [])?;
-        self.0.query_row("SELECT value FROM meta WHERE name = 'key'", [], |r| r.get(0))
+    /// 128 Bit Zufall
+    pub fn random(&self) -> Result<String> {
+        self.0.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))
+    }
+
+    /// Einmal erzeugtes Geheimnis (`key` oder `password`), falls keines vorgegeben ist
+    pub fn own(&self, name: &str) -> Result<String> {
+        self.0.execute("INSERT OR IGNORE INTO meta VALUES (?1, lower(hex(randomblob(16))))", [name])?;
+        self.0.query_row("SELECT value FROM meta WHERE name = ?1", [name], |r| r.get(0))
+    }
+
+    pub fn has(&self, name: &str) -> Result<bool> {
+        self.0.query_row("SELECT count(*) FROM meta WHERE name = ?1", [name], |r| r.get::<_, i64>(0)).map(|n| n > 0)
+    }
+
+    pub fn renew(&self, name: &str) -> Result<String> {
+        self.0.execute("DELETE FROM meta WHERE name = ?1", [name])?;
+        self.own(name)
     }
 
     pub fn sync(&mut self, r: &SyncRequest, now: i64) -> Result<Value> {
@@ -154,7 +169,7 @@ pub mod tests {
     #[test]
     fn key_is_stable() {
         let d = db();
-        let k = d.own_key().unwrap();
-        assert_eq!((k.len(), d.own_key().unwrap()), (32, k));
+        let k = d.own("key").unwrap();
+        assert_eq!((k.len(), d.own("key").unwrap()), (32, k));
     }
 }

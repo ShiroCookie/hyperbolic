@@ -1525,11 +1525,11 @@ impl HyperApp {
         };
         let color = if self.sync_error.is_some() { cx.theme().danger } else { muted };
         let field = |i: &Entity<InputState>| div().w(px(400.)).child(Input::new(i).disabled(on));
-        let web = self.sync.url.clone();
+        let web = self.sync.web_link();
         Self::section("Sync")
             .child(div().text_sm().text_color(muted).child("Gleicht Abos, gesehene Videos, Stellen, Merkliste und Statistik mit deinen anderen Geräten ab, über einen kleinen eigenen Server (Docker). Videos, Einstellungen und Cookies bleiben hier."))
             .child(Self::row("Server", Some("Adresse im Heimnetz oder VPN, oder ein Kopplungs-Link"), field(&self.ui.sync_url), muted))
-            .child(Self::row("Zugangsschlüssel", Some("Zeigt der Server beim ersten Start in seinem Protokoll"), div().w(px(400.)).child(Input::new(&self.ui.sync_key).disabled(on)), muted))
+            .child(Self::row("Zugangsschlüssel", Some("Steht auf der Webseite des Servers unter „App koppeln“"), div().w(px(400.)).child(Input::new(&self.ui.sync_key).disabled(on)), muted))
             .child(Self::row("Name dieses Geräts", None, field(&self.ui.sync_name), muted))
             .child(Self::row(
                 "Abgleichen",
@@ -1553,7 +1553,7 @@ impl HyperApp {
                     .child(div().flex_1().min_w(px(200.)).text_sm().text_color(color).child(status))
                     .when(!on, |d| d.child(Button::new("sync-on").primary().icon(IconName::RefreshCw).label("Verbinden").on_click(cx.listener(|this, _, window, cx| this.connect_sync(window, cx)))))
                     .when(on, |d| {
-                        d.child(Button::new("sync-web").icon(IconName::ExternalLink).label("Statistik im Browser").on_click(move |_, _, cx| cx.open_url(&web)))
+                        d.when_some(web, |d, web| d.child(Button::new("sync-web").icon(IconName::ExternalLink).label("Statistik im Browser").on_click(move |_, _, cx| cx.open_url(&web))))
                             .child(Button::new("sync-now").icon(IconName::RefreshCw).label("Jetzt abgleichen").loading(self.sync_busy).on_click(cx.listener(|this, _, _, cx| this.run_sync(cx))))
                             .child(Button::new("sync-pair").icon(IconName::Smartphone).label("Gerät koppeln").on_click(cx.listener(|this, _, _, cx| {
                                 this.sync_qr = !this.sync_qr;
@@ -1598,7 +1598,7 @@ impl HyperApp {
                 .min_w(px(240.))
                 .gap_3()
                 .text_sm()
-                .child("Mit der Kamera des Handys scannen. Es öffnet sich die Webseite des Servers; dort lässt sich der Link für die App kopieren.")
+                .child("Mit der Kamera des Handys scannen. Den Link dann in der App einfügen.")
                 .child(div().text_color(muted).child("Der Code enthält den Zugangsschlüssel. Zeig ihn nur deinen eigenen Geräten."))
                 .when(local, |d| d.child(div().text_color(cx.theme().danger).child("Die Adresse gilt nur auf diesem PC. Trag für andere Geräte die Adresse im Heimnetz ein.")))
                 .child(h_flex().child(Button::new("pair-copy").icon(IconName::Copy).label("Link kopieren").on_click(cx.listener(move |this, _, _, cx| {

@@ -1,0 +1,332 @@
+//! Was auf welchem Port geht. Sync-Port: nur Abgleich, mit dem Zugangsschlüssel der Geräte.
+//! Web-Port: Statistik und Verwaltung, mit eigenem Passwort. Keines öffnet die andere Seite.
+
+use crate::{db::Db, overview};
+use hyper::Method;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{Mutex, MutexGuard, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const MAX_SYNC: usize = 32 << 20;
+const MAX_LOGIN: usize = 4 << 10;
+/// So viele falsche Passwörter je Adresse, dann ist Pause
+const TRIES: u32 = 10;
+const PAUSE: Duration = Duration::from_secs(15 * 60);
+/// Eine Anmeldung gilt so lange nach dem letzten Aufruf
+const SESSION: Duration = Duration::from_secs(7 * 24 * 3600);
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Side {
+    Sync,
+    Web,
+}
+
+pub struct Head {
+    pub method: Method,
+    pub path: String,
+    pub query: String,
+    pub bearer: String,
+    pub ip: IpAddr,
+}
+
+pub struct Reply {
+    pub status: u16,
+    pub html: bool,
+    pub body: String,
+}
+
+impl Reply {
+    fn json(v: Value) -> Self {
+        Self { status: 200, html: false, body: v.to_string() }
+    }
+    fn html(page: &str) -> Self {
+        Self { status: 200, html: true, body: page.into() }
+    }
+    pub fn error(status: u16, text: &str) -> Self {
+        Self { status, html: false, body: json!({ "error": text }).to_string() }
+    }
+    fn db(r: rusqlite::Result<Value>) -> Self {
+        r.map_or_else(
+            |e| {
+                eprintln!("Datenbank: {e}");
+                Self::error(500, "Datenbankfehler, siehe Server-Protokoll")
+            },
+            Self::json,
+        )
+    }
+}
+
+pub struct App {
+    db: Mutex<Db>,
+    /// Zugangsschlüssel der Geräte
+    key: RwLock<String>,
+    key_fixed: bool,
+    /// Aus der Umgebung; sonst gilt das erzeugte aus der Datenbank
+    password: Option<String>,
+    /// Öffentliche Adresse des Sync-Ports oder ":Port"
+    sync_url: String,
+    /// Adresse der Webseite oder ":Port"
+    web_url: String,
+    sessions: Mutex<HashMap<String, Instant>>,
+    tries: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+}
+
+#[derive(Deserialize)]
+pub struct SyncRequest {
+    /// Zufällige, gleichbleibende Kennung des Geräts
+    pub device: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub app: String,
+    /// `seq` der letzten Antwort, 0 = alles
+    #[serde(default)]
+    pub since: i64,
+    #[serde(default)]
+    pub changes: Vec<Change>,
+}
+
+#[derive(Deserialize)]
+pub struct Change {
+    pub kind: String,
+    pub key: String,
+    /// Unix-Zeit der Änderung in Millisekunden
+    pub updated: i64,
+    /// null = gelöscht
+    pub data: Value,
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Vergleich in gleichbleibender Zeit
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && std::hint::black_box(a.bytes().zip(b.bytes()).fold(0, |x, (a, b)| x | (a ^ b))) == 0
+}
+
+/// Ein abgestürzter Aufruf soll nicht alle weiteren mitreißen; SQLite macht Halbfertiges rückgängig
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl App {
+    pub fn new(db: Db, key: String, key_fixed: bool, password: Option<String>, sync_url: String, web_url: String) -> Self {
+        Self { db: Mutex::new(db), key: RwLock::new(key), key_fixed, password, sync_url, web_url, sessions: Default::default(), tries: Default::default() }
+    }
+
+    fn key(&self) -> String {
+        self.key.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// So viel Inhalt darf mitkommen; 0 = nicht lesen
+    pub fn body_limit(&self, side: Side, h: &Head) -> usize {
+        match (side, &h.method, h.path.as_str()) {
+            (Side::Sync, &Method::POST, "/api/sync") if same(&h.bearer, &self.key()) => MAX_SYNC,
+            (Side::Web, &Method::POST, "/api/login") => MAX_LOGIN,
+            _ => 0,
+        }
+    }
+
+    pub fn handle(&self, side: Side, h: &Head, body: &[u8]) -> Reply {
+        if h.method == Method::GET && h.path == "/api/ping" {
+            return Reply::json(json!({ "app": "hyperbolic-sync", "version": env!("CARGO_PKG_VERSION") }));
+        }
+        match side {
+            Side::Sync => match (&h.method, h.path.as_str()) {
+                // Nur eine feste Hilfsseite zum Koppeln, ohne Daten
+                (&Method::GET, "/") => Reply::html(include_str!("pair.html")),
+                (&Method::POST, "/api/sync") if same(&h.bearer, &self.key()) => self.sync(body),
+                (&Method::POST, "/api/sync") => {
+                    println!("Abgleich mit falschem Schlüssel von {}", h.ip);
+                    Reply::error(401, "Zugangsschlüssel falsch")
+                }
+                _ => Reply::error(404, "Nicht gefunden"),
+            },
+            Side::Web => match (&h.method, h.path.as_str()) {
+                (&Method::GET, "/") => Reply::html(include_str!("page.html")),
+                (&Method::POST, "/api/login") => self.login(h.ip, body, Instant::now()),
+                (_, p) if !p.starts_with("/api/") => Reply::error(404, "Nicht gefunden"),
+                _ if !self.session(&h.bearer, Instant::now()) => Reply::error(401, "Nicht angemeldet"),
+                (&Method::POST, "/api/logout") => {
+                    lock(&self.sessions).remove(&h.bearer);
+                    Reply::json(json!({}))
+                }
+                (&Method::GET, "/api/overview") => {
+                    let tz = h.query.strip_prefix("tz=").and_then(|v| v.parse::<i64>().ok()).filter(|t| t.abs() <= 24 * 60).unwrap_or(0);
+                    Reply::db(overview::build(&lock(&self.db), tz, now_ms()))
+                }
+                (&Method::GET, "/api/export") => Reply::db(lock(&self.db).since(0, i64::MAX).map(|(records, _)| json!({ "app": "hyperbolic-sync", "format": 1, "records": records }))),
+                (&Method::GET, "/api/key") => self.show_key(),
+                (&Method::POST, "/api/key") if self.key_fixed => Reply::error(409, "Der Schlüssel ist über SYNC_KEY vorgegeben"),
+                (&Method::POST, "/api/key") => match lock(&self.db).renew("key") {
+                    Ok(k) => {
+                        *self.key.write().unwrap_or_else(|e| e.into_inner()) = k;
+                        println!("Neuer Zugangsschlüssel erzeugt, von {}", h.ip);
+                        self.show_key()
+                    }
+                    Err(e) => Reply::db(Err(e)),
+                },
+                _ => Reply::error(404, "Nicht gefunden"),
+            },
+        }
+    }
+
+    fn show_key(&self) -> Reply {
+        Reply::json(json!({ "key": self.key(), "url": self.sync_url, "fixed": self.key_fixed }))
+    }
+
+    fn login(&self, ip: IpAddr, body: &[u8], now: Instant) -> Reply {
+        {
+            // Erst zählen, dann prüfen: so helfen auch gleichzeitige Versuche nicht
+            let mut tries = lock(&self.tries);
+            tries.retain(|_, (_, last)| now.duration_since(*last) < PAUSE);
+            let t = tries.entry(ip).or_insert((0, now));
+            if t.0 >= TRIES {
+                return Reply::error(429, "Zu viele Versuche. Bitte in 15 Minuten noch einmal.");
+            }
+            *t = (t.0 + 1, now);
+        }
+        let given = serde_json::from_slice::<Value>(body).ok().and_then(|v| Some(v["password"].as_str()?.trim().to_string())).unwrap_or_default();
+        let db = lock(&self.db);
+        let password = match self.password.clone().map_or_else(|| db.own("password"), Ok) {
+            Ok(p) => p,
+            Err(e) => return Reply::db(Err(e)),
+        };
+        if !same(&given, &password) {
+            println!("Anmeldung mit falschem Passwort von {ip}");
+            return Reply::error(401, "Das Passwort stimmt nicht.");
+        }
+        let token = match db.random() {
+            Ok(t) => t,
+            Err(e) => return Reply::db(Err(e)),
+        };
+        lock(&self.tries).remove(&ip);
+        let mut sessions = lock(&self.sessions);
+        sessions.retain(|_, end| *end > now);
+        sessions.insert(token.clone(), now + SESSION);
+        Reply::json(json!({ "token": token }))
+    }
+
+    fn session(&self, token: &str, now: Instant) -> bool {
+        match lock(&self.sessions).get_mut(token) {
+            Some(end) if *end > now => {
+                *end = now + SESSION;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn sync(&self, body: &[u8]) -> Reply {
+        let r: SyncRequest = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return Reply::error(400, &format!("Anfrage nicht verstanden: {e}")),
+        };
+        if r.device.is_empty() || r.device.len() > 64 || r.name.len() > 256 || r.app.len() > 256 || r.changes.iter().any(|c| c.key.is_empty() || c.key.len() > 2048 || c.kind.len() > 32) {
+            return Reply::error(400, "Gerät oder Schlüssel ungültig");
+        }
+        Reply::db(lock(&self.db).sync(&r, now_ms()).map(|mut v| {
+            v["web"] = json!(self.web_url);
+            v
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::tests::db;
+
+    const KEY: &str = "geraete-schluessel";
+    const PASSWORD: &str = "web-passwort";
+
+    fn app() -> App {
+        App::new(db(), KEY.into(), false, Some(PASSWORD.into()), ":8080".into(), ":8081".into())
+    }
+
+    fn call(a: &App, side: Side, method: Method, path: &str, bearer: &str, body: Value) -> (u16, Value) {
+        let h = Head { method, path: path.into(), query: String::new(), bearer: bearer.into(), ip: [10, 0, 0, 1].into() };
+        let r = a.handle(side, &h, body.to_string().as_bytes());
+        (r.status, serde_json::from_str(&r.body).unwrap_or_default())
+    }
+
+    fn login(a: &App) -> String {
+        call(a, Side::Web, Method::POST, "/api/login", "", json!({ "password": PASSWORD })).1["token"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn sides_are_separate() {
+        let a = app();
+        let token = login(&a);
+        let sync = json!({ "device": "a" });
+        // Der Sync-Port kennt keine Verwaltung, egal womit
+        for path in ["/api/overview", "/api/export", "/api/key", "/api/login", "/api/logout"] {
+            for m in [Method::GET, Method::POST] {
+                for b in [KEY, PASSWORD, &token] {
+                    assert_eq!(call(&a, Side::Sync, m.clone(), path, b, json!({ "password": PASSWORD })).0, 404, "{path}");
+                }
+            }
+        }
+        // Der Web-Port nimmt den Geräteschlüssel nicht und gleicht nicht ab
+        for path in ["/api/overview", "/api/export", "/api/key"] {
+            for b in ["", KEY, PASSWORD] {
+                assert_eq!(call(&a, Side::Web, Method::GET, path, b, json!(null)).0, 401, "{path}");
+            }
+            assert_eq!(call(&a, Side::Web, Method::GET, path, &token, json!(null)).0, 200, "{path}");
+        }
+        assert_eq!(call(&a, Side::Web, Method::POST, "/api/sync", KEY, sync.clone()).0, 401);
+        assert_eq!(call(&a, Side::Web, Method::POST, "/api/sync", &token, sync.clone()).0, 404);
+        // Abgleich nur mit dem Geräteschlüssel
+        assert_eq!(call(&a, Side::Sync, Method::POST, "/api/sync", KEY, sync.clone()).1["web"], ":8081");
+        for b in ["", PASSWORD, &token] {
+            assert_eq!(call(&a, Side::Sync, Method::POST, "/api/sync", b, sync.clone()).0, 401);
+        }
+    }
+
+    #[test]
+    fn body_is_only_read_when_allowed() {
+        let a = app();
+        let limit = |side, bearer: &str, path: &str| a.body_limit(side, &Head { method: Method::POST, path: path.into(), query: String::new(), bearer: bearer.into(), ip: [10, 0, 0, 1].into() });
+        assert_eq!((limit(Side::Sync, KEY, "/api/sync"), limit(Side::Sync, "x", "/api/sync"), limit(Side::Web, KEY, "/api/sync")), (MAX_SYNC, 0, 0));
+        assert_eq!((limit(Side::Web, "", "/api/login"), limit(Side::Sync, "", "/api/login")), (MAX_LOGIN, 0));
+    }
+
+    #[test]
+    fn guessing_passwords_is_stopped() {
+        let a = app();
+        let (now, ip) = (Instant::now(), IpAddr::from([10, 0, 0, 2]));
+        let (wrong, right) = (br#"{"password":"falsch"}"#, format!(r#"{{"password":"{PASSWORD}"}}"#));
+        for _ in 0..TRIES {
+            assert_eq!(a.login(ip, wrong, now).status, 401);
+        }
+        assert_eq!(a.login(ip, right.as_bytes(), now).status, 429);
+        assert_eq!(a.login([10, 0, 0, 3].into(), right.as_bytes(), now).status, 200, "andere Adressen sind nicht betroffen");
+        assert_eq!(a.login(ip, right.as_bytes(), now + PAUSE).status, 200);
+    }
+
+    #[test]
+    fn sessions_end() {
+        let a = app();
+        let (t, now) = (login(&a), Instant::now());
+        assert!(a.session(&t, now) && !a.session("", now) && !a.session(&t, now + SESSION * 2));
+        assert_eq!(call(&a, Side::Web, Method::POST, "/api/logout", &t, json!(null)).0, 200);
+        assert_eq!(call(&a, Side::Web, Method::GET, "/api/overview", &t, json!(null)).0, 401);
+    }
+
+    #[test]
+    fn key_can_be_renewed() {
+        let mut a = app();
+        let t = login(&a);
+        let new = call(&a, Side::Web, Method::POST, "/api/key", &t, json!(null)).1["key"].as_str().unwrap().to_string();
+        assert!(new.len() == 32 && new != KEY);
+        let sync = |a: &App, k: &str| call(a, Side::Sync, Method::POST, "/api/sync", k, json!({ "device": "a" })).0;
+        assert_eq!((sync(&a, KEY), sync(&a, &new)), (401, 200));
+        assert_eq!(lock(&a.db).own("key").unwrap(), new, "gilt auch nach einem Neustart");
+        a.key_fixed = true;
+        assert_eq!(call(&a, Side::Web, Method::POST, "/api/key", &t, json!(null)).0, 409);
+    }
+}

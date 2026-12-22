@@ -40,6 +40,7 @@ Zeit und JSON-Inhalt. Je Eintrag gewinnt die neueste Änderung.
 - `more: true`: gleich noch einmal anfragen (höchstens 5000 Einträge je Antwort).
 - `reset: true`: Der Server hat eine neue, leere Datenbank. `since` auf 0 setzen und neu beitreten.
 - Eigene Änderungen kommen nicht zurück, außer bei `since: 0`. Hat eine eigene Änderung verloren, steht der gültige Eintrag in `changes`.
+- `web` (seit 0.2, optional): wo die Webseite liegt. Entweder ein ganzer Link oder `":8081"`, dann gilt derselbe Rechner.
 - `401` Schlüssel falsch, `400`/`413`/`500` mit `{"error": "…"}`.
 
 ## Regeln für Clients
@@ -135,11 +136,12 @@ zusätzlich als `download` oder `sponsor` kommen.
 
 `<Adresse>/#key=<Zugangsschlüssel, URL-kodiert>`, zum Beispiel `http://192.168.1.10:8080/#key=abc%2B1`.
 Clients trennen am `#key=`; ein Pfad davor (Reverse-Proxy) gehört zur Adresse. Hyperbolic zeigt den Link
-als QR-Code. Im Browser geöffnet meldet er an und bietet den Link zum Kopieren an.
+als QR-Code. Im Browser geöffnet zeigt der Sync-Port eine Hilfsseite, von der sich der Link kopieren lässt
+(nicht im stillen Betrieb).
 
 ## Austausch als Datei
 
-`GET /api/export` und „Als Datei exportieren“ in Hyperbolic liefern dasselbe Format, mit Einträgen wie in `changes`:
+`GET /api/export` (Web-Port, nur angemeldet) und „Als Datei exportieren“ in Hyperbolic liefern dasselbe Format, mit Einträgen wie in `changes`:
 
 ```json
 { "app": "hyperbolic-sync", "format": 1, "records": [ ] }
@@ -149,5 +151,9 @@ Beim Import kommt nur dazu, was fehlt; gelöscht wird nichts. Bei `video` schlä
 sonst gilt das größere `at`.
 
 ## Sonstiges
+
+**Stiller Betrieb:** Mit `SILENT=true` bricht der Server bei falschem Schlüssel die Verbindung ohne Antwort ab, hinter
+einem Reverse-Proxy wird daraus meist `502`. Clients sollten dann auch auf den Schlüssel hinweisen. `ping` und die Hilfsseite
+gibt es auf dem Sync-Port dann nicht; zum Prüfen der Verbindung dient `POST /api/sync`.
 
 `GET /api/ping` antwortet ohne Schlüssel mit `{"app":"hyperbolic-sync","version":"…"}`.

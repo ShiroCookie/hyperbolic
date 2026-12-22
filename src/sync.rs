@@ -68,6 +68,8 @@ pub struct Sync {
     /// Einmal vollständig mit dem Server zusammengeführt
     joined: bool,
     pub last_ok: u64,
+    /// Adresse der Webseite laut Server: ganzer Link oder ":Port". Leer bei alten Servern.
+    web: String,
     /// Arten, die nicht abgeglichen werden
     off: Vec<String>,
     /// Art -> Schlüssel -> Stand
@@ -103,6 +105,8 @@ pub struct Reply {
     more: bool,
     #[serde(default)]
     reset: bool,
+    #[serde(default)]
+    web: String,
     changes: Vec<Change>,
 }
 
@@ -310,6 +314,21 @@ impl Sync {
         }
     }
 
+    /// Link zur Webseite mit der Statistik, sofern bekannt
+    pub fn web_link(&self) -> Option<String> {
+        if self.web.is_empty() {
+            return Some(self.url.clone()); // Server vor 0.2: alles auf einem Port
+        }
+        if self.web.starts_with("http://") || self.web.starts_with("https://") {
+            return Some(self.web.clone());
+        }
+        // Nur der Port: gilt für denselben Rechner, nicht für einen Reverse-Proxy
+        let port: u16 = self.web.strip_prefix(':')?.parse().ok()?;
+        let host = self.url.strip_prefix("http://")?.split('/').next()?;
+        let host = host.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(host, |(h, _)| h);
+        Some(format!("http://{host}:{port}"))
+    }
+
     fn collect(&self, subs: &Subs, stats: &Stats) -> Records {
         let mut r = collect(subs, stats);
         r.retain(|(kind, _), _| !self.off.contains(kind));
@@ -403,6 +422,7 @@ impl Sync {
         let mut out = self.take(reply.changes, subs, stats);
         self.since = reply.seq;
         self.last_ok = crate::stats::now();
+        self.web = reply.web;
         if !reply.more && !self.joined {
             self.joined = true;
             out.again = true;
@@ -501,6 +521,8 @@ pub fn send(r: &Request, timeout: Duration) -> Result<Reply, String> {
         .into();
     let mut res = agent.post(format!("{}/api/sync", r.url)).header("Authorization", format!("Bearer {}", r.key)).send_json(r).map_err(|e| match e {
         ureq::Error::Timeout(_) => "Server antwortet nicht".to_string(),
+        // Ein still betriebener Server legt bei falschem Schlüssel einfach auf
+        ureq::Error::Io(e) if matches!(e.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted) => "Server antwortet nicht, oder der Zugangsschlüssel ist falsch".to_string(),
         ureq::Error::ConnectionFailed | ureq::Error::HostNotFound | ureq::Error::Io(_) => "Server nicht erreichbar".to_string(),
         ureq::Error::BadUri(_) => "Adresse ist ungültig".to_string(),
         e => format!("Verbindung fehlgeschlagen: {e}"),
@@ -508,6 +530,8 @@ pub fn send(r: &Request, timeout: Duration) -> Result<Reply, String> {
     match res.status().as_u16() {
         200 => {}
         401 => return Err("Zugangsschlüssel falsch".into()),
+        301 | 302 | 307 | 308 => return Err("Der Server leitet weiter. Die Adresse muss wohl mit https:// beginnen".into()),
+        502..=504 => return Err("Der Reverse-Proxy erreicht den Server nicht, oder der Zugangsschlüssel ist falsch".into()),
         s => return Err(format!("Server meldet Fehler {s}")),
     }
     res.body_mut().with_config().limit(64 << 20).read_json().map_err(|_| "Unter der Adresse antwortet kein Hyperbolic-Sync-Server".into())
@@ -535,7 +559,7 @@ mod tests {
                 self.0.push((seq, c.clone()));
             }
             let changes = self.0.iter().filter(|(s, c)| *s > r.since && (r.since == 0 || c.device != r.device)).map(|x| x.1.clone()).collect();
-            Reply { seq: self.0.iter().map(|x| x.0).max().unwrap_or(0), more: false, reset: false, changes }
+            Reply { seq: self.0.iter().map(|x| x.0).max().unwrap_or(0), more: false, reset: false, web: String::new(), changes }
         }
     }
 
@@ -597,6 +621,18 @@ mod tests {
         assert!(a.subs.is_watched(V) && a.subs.progress(V).is_none());
         assert_eq!(a.subs.subs.len(), 2, "Abbestellen kommt an");
         assert_eq!(a.sync(&mut s), 0);
+    }
+
+    #[test]
+    fn web_link_follows_the_server() {
+        let link = |url: &str, web: &str| Sync { url: url.into(), web: web.into(), ..Default::default() }.web_link();
+        assert_eq!(link("http://nas:8080", "").as_deref(), Some("http://nas:8080"));
+        assert_eq!(link("http://nas:8080", ":8081").as_deref(), Some("http://nas:8081"));
+        assert_eq!(link("http://nas", ":8081").as_deref(), Some("http://nas:8081"));
+        assert_eq!(link("http://[fd00::1]:8080", ":8081").as_deref(), Some("http://[fd00::1]:8081"));
+        assert_eq!(link("https://sync.example.de", ":8081"), None);
+        assert_eq!(link("https://sync.example.de", "http://nas:8081").as_deref(), Some("http://nas:8081"));
+        assert_eq!(link("http://nas:8080", "file:///etc/passwd"), None);
     }
 
     #[test]

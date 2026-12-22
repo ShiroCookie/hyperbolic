@@ -4,13 +4,28 @@ services:
     container_name: hyperbolic-sync
     restart: unless-stopped
     ports:
+      # Abgleich der Geräte. Nur dieser Port darf (über einen Reverse-Proxy mit HTTPS) nach außen.
       - "8080:8080"
+      # Webseite mit Statistik und Verwaltung, nur fürs Heimnetz. Ganz abschalten: Zeile entfernen.
+      - "8081:8081"
     volumes:
       - data:/data
-    # Eigener Zugangsschlüssel (mindestens 12 Zeichen). Ohne ihn erzeugt der Server einen
-    # und zeigt ihn mit: docker compose logs hyperbolic-sync
-    # environment:
-    #   SYNC_KEY: "…"
+    environment:
+      # true: Der Sync-Port antwortet nur auf den richtigen Schlüssel, sonst gar nicht
+      SILENT: "false"
+      # Adresse für den Kopplungs-Link, wenn der Abgleich über einen Reverse-Proxy läuft
+      # SYNC_URL: "https://sync.example.de"
+      # Eigenes Passwort für die Webseite (mindestens 10 Zeichen). Ohne wird eines erzeugt und beim
+      # ersten Start einmal angezeigt: docker compose logs hyperbolic-sync
+      # ADMIN_PASSWORD: "…"
+    # Mehr als seinen Datenordner braucht der Server nicht
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options: { max-size: "5m", max-file: "2" }
 
 volumes:
   data:

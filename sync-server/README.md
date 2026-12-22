@@ -12,17 +12,32 @@ die Daten liegen in einer SQLite-Datei. Dazu gibt es eine Webseite mit Statistik
 docker compose up -d
 ```
 
-Den Zugangsschlüssel erzeugt der Server beim ersten Start:
+Der Server hat zwei Ports mit getrennten Zugängen:
+
+| Port | Wofür | Zugang |
+|---|---|---|
+| `8080` | Abgleich der Geräte | Zugangsschlüssel |
+| `8081` | Webseite: Statistik, Koppeln, Datenexport | Passwort |
+
+Der Schlüssel öffnet die Webseite nicht, und auf dem Sync-Port gibt es keine Verwaltung.
+
+1. Das **Passwort** erzeugt der Server beim ersten Start und zeigt es einmal an:
+
+   ```bash
+   docker compose logs hyperbolic-sync
+   ```
+
+2. Die **Webseite** öffnen (z. B. `http://192.168.1.10:8081`) und anmelden. Unter *App koppeln* steht ein Link mit Adresse und Zugangsschlüssel.
+3. In **Hyperbolic** den Link unter *Einstellungen → Sync* als Server einfügen und *Verbinden*.
+4. **Weitere Geräte:** *Einstellungen → Sync → Gerät koppeln* zeigt denselben Link als QR-Code.
+
+Passwort vergessen? Dieser Befehl erzeugt ein neues, es gilt sofort:
 
 ```bash
-docker compose logs hyperbolic-sync
+docker compose exec hyperbolic-sync /hyperbolic-sync --new-password
 ```
 
-Du kannst auch selbst einen vorgeben (`SYNC_KEY`, mindestens 12 Zeichen, ohne Umlaute und Leerzeichen).
-
-- **Hyperbolic:** *Einstellungen → Sync* → Adresse (z. B. `http://192.168.1.10:8080`) und Schlüssel eintragen → *Verbinden*.
-- **Weitere Geräte:** *Einstellungen → Sync → Gerät koppeln* zeigt einen QR-Code und einen Link mit Adresse und Schlüssel. Die Webseite hat denselben Link unter *App koppeln*.
-- **Webseite:** dieselbe Adresse im Browser öffnen und mit dem Schlüssel anmelden.
+Gerät verloren? Auf der Webseite unter *App koppeln* einen neuen Schlüssel erzeugen und die übrigen Geräte neu koppeln.
 
 Aktualisieren:
 
@@ -32,17 +47,75 @@ docker compose pull && docker compose up -d
 
 ## Gut zu wissen
 
-- **Nur im Heimnetz oder per VPN betreiben.** Der Server spricht HTTP ohne Verschlüsselung. Soll er von außen erreichbar sein, gehört ein Reverse-Proxy mit HTTPS davor.
+- **Ohne HTTPS nur im Heimnetz oder per VPN betreiben**, siehe unten. Die Webseite (`8081`) gehört nie ins Internet.
 - Er muss nicht ständig laufen. Geräte merken sich Änderungen samt Uhrzeit und reichen sie nach. Übertragen wird nur, was sich geändert hat.
 - Zusammengeführt wird je Eintrag: Bei demselben Video gilt die neueste Änderung, alles andere bleibt erhalten. Beim ersten Verbinden kommt der Stand von Gerät und Server zusammen; bei Unterschieden gilt der Server.
 - Bei einem Ordner statt eines Volumes (`./data:/data`) muss er dem Benutzer 1000 gehören, oder in der `compose.yaml` steht ein passendes `user:`.
 - Sicherung: auf der Webseite *Daten herunterladen*, oder das Volume sichern.
 
+## Von außen erreichbar (optional)
+
+Am sichersten bleibt ein VPN wie WireGuard. Soll der Abgleich ohne VPN von unterwegs gehen, kommt ein
+Reverse-Proxy mit HTTPS vor Port `8080`, und nur vor diesen. In der `compose.yaml` dazu:
+
+```yaml
+    environment:
+      SYNC_URL: "https://sync.example.de"
+      SILENT: "true"
+```
+
+Beispiel für Caddy. Alles außer dem Abgleich verwirft schon der Proxy, ohne zu antworten:
+
+```caddyfile
+sync.example.de {
+    @sync {
+        method POST
+        path /api/sync
+    }
+    handle @sync {
+        reverse_proxy 192.168.1.10:8080
+    }
+    handle {
+        abort
+    }
+    # Falscher Schlüssel: kein 502, sondern ebenfalls keine Antwort
+    handle_errors {
+        abort
+    }
+}
+```
+
+**Stiller Betrieb (`SILENT`):** Der Sync-Port antwortet nur auf den richtigen Schlüssel. Bei allem anderen
+legt er auf, ohne ein Byte zu senden. Ganz unsichtbar wie WireGuard wird er damit nicht: Dass der Port offen
+ist, und beim Proxy das HTTPS-Zertifikat mit dem Namen, sieht man weiterhin. Ohne `handle_errors` macht der Proxy aus dem
+Auflegen ein `502`. Passive Health-Checks (`fail_duration`) im Proxy nicht einschalten: Sonst gilt der Server
+nach falschen Schlüsseln als ausgefallen. Die Hilfsseite
+hinter dem QR-Code entfällt; den Link zeigt aber auch die Kamera-App an.
+
+Was sonst noch schützt: Falsche Schlüssel werden gebremst, Verbindungen sind in Zahl, Dauer und Größe
+begrenzt, ohne gültigen Schlüssel wird kein Inhalt gelesen. Nach 10 falschen Passwörtern ist die Anmeldung
+für diese Adresse 15 Minuten gesperrt. Der Container läuft ohne Rechte und kann nur in seinen Datenordner schreiben.
+
+Docker öffnet veröffentlichte Ports an `ufw` vorbei. Auf einem Rechner, der direkt im Internet steht, den
+Web-Port deshalb an eine interne Adresse binden: `"192.168.1.10:8081:8081"`.
+
+## Einstellungen
+
 | Variable | Standard | |
 |---|---|---|
-| `SYNC_KEY` | wird erzeugt | Zugangsschlüssel |
-| `PORT` | `8080` | |
+| `SYNC_KEY` | wird erzeugt | Zugangsschlüssel, mindestens 12 Zeichen ohne Umlaute und Leerzeichen, von außen besser ab 20 |
+| `ADMIN_PASSWORD` | wird erzeugt | Passwort der Webseite, mindestens 10 Zeichen |
+| `SILENT` | `false` | nur auf den richtigen Schlüssel antworten |
+| `SYNC_URL` | Rechner der Webseite, `PORT` | Adresse im Kopplungs-Link |
+| `WEB_URL` | Rechner des Servers, `WEB_PORT` | Adresse für „Statistik im Browser“ in Hyperbolic |
+| `PORT` | `8080` | Abgleich |
+| `WEB_PORT` | `8081` | Webseite |
 | `DATA_DIR` | `/data` | Ordner für `sync.db` |
+
+`SYNC_KEY_FILE` und `ADMIN_PASSWORD_FILE` lesen den Wert aus einer Datei (Docker Secrets).
+
+**Umstieg von 0.1:** Die Webseite liegt jetzt auf `8081` und braucht das Passwort statt des Schlüssels. Die
+`compose.yaml` neu holen und eigene Werte übernehmen. Daten, Schlüssel und verbundene Geräte bleiben, wie sie sind.
 
 Schnittstelle für andere Programme: [PROTOKOLL.md](PROTOKOLL.md)
 

@@ -31,9 +31,13 @@ jobs:
           IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/hyperbolic-sync"
           echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
           docker build -t "$IMAGE:${{ matrix.arch }}" --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" sync-server
-          docker run -d --name synctest -p 8080:8080 -v sync-test:/data "$IMAGE:${{ matrix.arch }}"
+          docker run -d --name synctest -p 8080:8080 -p 8081:8081 --read-only --cap-drop ALL --security-opt no-new-privileges -e SILENT=true -v sync-test:/data "$IMAGE:${{ matrix.arch }}"
           sleep 2
-          curl -fsS http://localhost:8080/api/ping
+          curl -fsS http://localhost:8081/api/ping
+          KEY=$(docker exec synctest /hyperbolic-sync --key)
+          curl -fsS -H "Authorization: Bearer $KEY" -d '{"device":"ci"}' http://localhost:8080/api/sync
+          # Still: ohne Schlüssel keine Antwort (curl: 52)
+          curl -sS http://localhost:8080/ && exit 1 || test $? = 52
           docker exec synctest /hyperbolic-sync --health
           docker logs synctest | grep -q Port
           docker stop -t 5 synctest

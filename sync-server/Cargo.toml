@@ -1,16 +1,19 @@
 [package]
 name = "hyperbolic-sync"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 description = "Kleiner Sync-Server für Hyperbolic"
 license = "MIT"
 
 [dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tiny_http = "0.12"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"] }
 
 [profile.release]
 opt-level = "s"
