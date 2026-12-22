@@ -40,14 +40,16 @@ impl Db {
         Ok(Self(c))
     }
 
-    /// 128 Bit Zufall
+    /// 256 Bit Zufall
     pub fn random(&self) -> Result<String> {
-        self.0.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))
+        self.0.query_row("SELECT lower(hex(randomblob(32)))", [], |r| r.get(0))
     }
 
     /// Einmal erzeugtes Geheimnis (`key` oder `password`), falls keines vorgegeben ist
     pub fn own(&self, name: &str) -> Result<String> {
-        self.0.execute("INSERT OR IGNORE INTO meta VALUES (?1, lower(hex(randomblob(16))))", [name])?;
+        // Das Passwort tippt ein Mensch ab, dafür reichen 128 Bit
+        let bytes = if name == "password" { 16 } else { 32 };
+        self.0.execute("INSERT OR IGNORE INTO meta VALUES (?1, lower(hex(randomblob(?2))))", params![name, bytes])?;
         self.0.query_row("SELECT value FROM meta WHERE name = ?1", [name], |r| r.get(0))
     }
 
@@ -170,6 +172,6 @@ pub mod tests {
     fn key_is_stable() {
         let d = db();
         let k = d.own("key").unwrap();
-        assert_eq!((k.len(), d.own("key").unwrap()), (32, k));
+        assert_eq!((k.len(), d.own("key").unwrap()), (64, k));
     }
 }

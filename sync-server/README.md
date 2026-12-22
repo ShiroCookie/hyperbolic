@@ -103,7 +103,7 @@ Web-Port deshalb an eine interne Adresse binden: `"192.168.1.10:8081:8081"`.
 
 | Variable | Standard | |
 |---|---|---|
-| `SYNC_KEY` | wird erzeugt | Zugangsschlüssel, mindestens 12 Zeichen ohne Umlaute und Leerzeichen, von außen besser ab 20 |
+| `SYNC_KEY` | wird erzeugt (256 Bit) | Zugangsschlüssel, mindestens 12 Zeichen ohne Umlaute und Leerzeichen, von außen besser ab 20 |
 | `ADMIN_PASSWORD` | wird erzeugt | Passwort der Webseite, mindestens 10 Zeichen |
 | `SILENT` | `false` | nur auf den richtigen Schlüssel antworten |
 | `SYNC_URL` | Rechner der Webseite, `PORT` | Adresse im Kopplungs-Link |

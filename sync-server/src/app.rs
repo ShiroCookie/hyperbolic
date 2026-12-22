@@ -322,7 +322,7 @@ mod tests {
         let mut a = app();
         let t = login(&a);
         let new = call(&a, Side::Web, Method::POST, "/api/key", &t, json!(null)).1["key"].as_str().unwrap().to_string();
-        assert!(new.len() == 32 && new != KEY);
+        assert!(new.len() == 64 && new != KEY);
         let sync = |a: &App, k: &str| call(a, Side::Sync, Method::POST, "/api/sync", k, json!({ "device": "a" })).0;
         assert_eq!((sync(&a, KEY), sync(&a, &new)), (401, 200));
         assert_eq!(lock(&a.db).own("key").unwrap(), new, "gilt auch nach einem Neustart");
