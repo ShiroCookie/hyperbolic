@@ -58,7 +58,7 @@ jobs:
           TOKEN: ${{ github.token }}
         run: |
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          # ghcr.io antwortet ab und zu mit "unknown blob", wenn beide Architekturen gleichzeitig hochladen
+          # ghcr.io meldet manchmal "unknown blob", obwohl die Schichten gerade hochgeladen wurden. Ein neuer Versuch nutzt sie weiter
           for i in 1 2 3 4; do
             docker push "$IMAGE:${{ matrix.arch }}" && exit 0
             sleep $((i * 10))
