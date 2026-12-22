@@ -40,6 +40,9 @@ pub struct FeedItem {
     /// Neu seit dem letzten Besuch im Abos-Tab (nicht beim ersten Abonnieren)
     #[serde(default)]
     pub is_new: bool,
+    /// Nur für Kanalmitglieder (kann später für alle frei werden)
+    #[serde(default)]
+    pub members_only: bool,
 }
 
 impl FeedItem {
@@ -127,6 +130,11 @@ impl Subs {
         for mut item in fetched {
             match self.items.iter_mut().find(|i| i.id == item.id && i.sub_url == sub_url) {
                 Some(known) => {
+                    // Für alle freigegeben: jetzt erst wirklich neu
+                    if known.members_only && !item.members_only && mark_new {
+                        known.is_new = !known.downloaded && !known.watched;
+                    }
+                    known.members_only = item.members_only;
                     known.title = item.title;
                     known.rank = item.rank;
                     known.duration = item.duration.or(known.duration);
@@ -156,8 +164,13 @@ impl Subs {
         self.items.sort_by(|a, b| b.time().cmp(&a.time()).then(a.sub_url.cmp(&b.sub_url)).then(a.rank.cmp(&b.rank)));
     }
 
-    pub fn new_count(&self) -> usize {
-        self.items.iter().filter(|i| i.is_new).count()
+    /// Videos der Abo-Liste, auf Wunsch ohne die nur für Kanalmitglieder
+    pub fn shown(&self, hide_members: bool) -> impl Iterator<Item = &FeedItem> {
+        self.items.iter().filter(move |i| !(hide_members && i.members_only))
+    }
+
+    pub fn new_count(&self, hide_members: bool) -> usize {
+        self.shown(hide_members).filter(|i| i.is_new).count()
     }
 
     /// Nach dem Besuch des Abos-Tabs: alles gesehen
@@ -237,10 +250,9 @@ impl Subs {
 
     /// Alle Videos (oder nur die eines Abos) als gesehen markieren.
     /// Liefert, was sich geändert hat, für `undo_watched`.
-    pub fn mark_all_watched(&mut self, sub_url: Option<&str>) -> Vec<(String, Option<Progress>)> {
+    pub fn mark_all_watched(&mut self, sub_url: Option<&str>, hide_members: bool) -> Vec<(String, Option<Progress>)> {
         let urls: Vec<String> = self
-            .items
-            .iter()
+            .shown(hide_members)
             .filter(|i| !i.watched && sub_url.is_none_or(|s| i.sub_url == s))
             .map(|i| i.url.clone())
             .collect();
@@ -293,6 +305,8 @@ pub fn normalize_url(url: &str) -> String {
 
 #[derive(Deserialize)]
 struct FlatEntry {
+    #[serde(default)]
+    availability: Option<String>,
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
@@ -378,6 +392,7 @@ pub fn parse_flat(json: &str, sub_url: &str) -> Result<(String, Vec<FeedItem>), 
                 downloaded: false,
                 is_new: false,
                 watched: false,
+                members_only: e.availability.as_deref() == Some("subscriber_only"),
             })
         })
         .collect();
@@ -562,7 +577,7 @@ mod tests {
         s.items[1].downloaded = true; // "Älter" geladen
         // Zweiter Kanal ohne Datum (z. B. RSS ohne pubDate) -> erstes Auftauchen = jetzt -> oben
         let b = vec![FeedItem { id: "b1".into(), url: "http://b/1".into(), title: "B".into(), channel: "B".into(), sub_url: "B".into(),
-            timestamp: None, first_seen: 0, rank: 0, duration: None, thumb_url: None, downloaded: false, is_new: false, watched: false }];
+            timestamp: None, first_seen: 0, rank: 0, duration: None, thumb_url: None, downloaded: false, is_new: false, watched: false, members_only: false }];
         s.merge("B", b, false);
         assert_eq!(s.items.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["B", "Neuestes", "Älter"]);
         // Erneute Abfrage: Status bleibt, nichts doppelt
@@ -573,7 +588,7 @@ mod tests {
         // Limit pro Abo
         let many: Vec<FeedItem> = (0..PER_SUB + 5)
             .map(|n| FeedItem { id: format!("m{n}"), url: format!("http://m/{n}"), title: format!("M{n}"), channel: "M".into(), sub_url: "M".into(),
-                timestamp: Some(1_000_000 - n as i64), first_seen: 0, rank: n as u32, duration: None, thumb_url: None, downloaded: false, is_new: false, watched: false })
+                timestamp: Some(1_000_000 - n as i64), first_seen: 0, rank: n as u32, duration: None, thumb_url: None, downloaded: false, is_new: false, watched: false, members_only: false })
             .collect();
         s.merge("M", many, false);
         assert_eq!(s.items.iter().filter(|i| i.sub_url == "M").count(), PER_SUB);
@@ -586,6 +601,21 @@ mod tests {
         s.merge("A", a3, false);
         assert!(s.items.iter().find(|i| i.title == "Älter").unwrap().downloaded);
         assert!(!s.items.iter().find(|i| i.title == "Neuestes").unwrap().downloaded);
+    }
+
+    #[test]
+    fn members_only_hidden_until_public() {
+        let json = |a: &str| {
+            format!(r#"{{"title":"K","entries":[{{"id":"vid00000009","url":"https://www.youtube.com/watch?v=vid00000009","title":"M","availability":{a}}}]}}"#)
+        };
+        let mut s = Subs::default();
+        s.merge("A", parse_flat(&json(r#""subscriber_only""#), "A").unwrap().1, true);
+        assert_eq!((s.shown(true).count(), s.shown(false).count()), (0, 1));
+        assert_eq!((s.new_count(true), s.new_count(false)), (0, 1));
+        assert!(s.mark_all_watched(None, true).is_empty(), "Ausgeblendetes bleibt ungesehen");
+        s.clear_new();
+        s.merge("A", parse_flat(&json("null"), "A").unwrap().1, true);
+        assert_eq!((s.items.len(), s.new_count(true)), (1, 1), "frei geworden = neu");
     }
 
     #[test]
@@ -662,7 +692,7 @@ mod tests {
         if let Some(u) = &already {
             s.set_watched(u, true);
         }
-        let undo = s.mark_all_watched(Some("A"));
+        let undo = s.mark_all_watched(Some("A"), true);
         assert!(s.items.iter().filter(|i| i.sub_url == "A").all(|i| i.watched));
         assert!(!s.is_watched("http://x"), "anderes Abo bleibt");
         s.undo_watched(&undo);
@@ -671,7 +701,7 @@ mod tests {
         if let Some(u) = &already {
             assert!(s.is_watched(u), "vorher Gesehenes bleibt gesehen");
         }
-        s.mark_all_watched(None);
+        s.mark_all_watched(None, true);
         assert!(s.items.iter().all(|i| i.watched));
     }
 
@@ -680,13 +710,13 @@ mod tests {
         let mut s = Subs::default();
         let (_, a) = parse_flat(YT, "A").unwrap();
         s.merge("A", a, false);
-        assert_eq!(s.new_count(), 0, "erstes Abonnieren markiert nichts");
+        assert_eq!(s.new_count(true), 0, "erstes Abonnieren markiert nichts");
         let b = vec![FeedItem { id: "x".into(), url: "http://x".into(), title: "X".into(), channel: "A".into(), sub_url: "A".into(),
-            timestamp: None, first_seen: 0, rank: 0, duration: None, thumb_url: None, downloaded: false, is_new: false, watched: false }];
+            timestamp: None, first_seen: 0, rank: 0, duration: None, thumb_url: None, downloaded: false, is_new: false, watched: false, members_only: false }];
         s.merge("A", b, true);
-        assert_eq!(s.new_count(), 1);
+        assert_eq!(s.new_count(true), 1);
         assert!(s.clear_new());
-        assert_eq!(s.new_count(), 0);
+        assert_eq!(s.new_count(true), 0);
     }
 
     #[test]

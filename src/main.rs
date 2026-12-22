@@ -3,6 +3,7 @@ mod activation;
 mod config;
 mod home;
 mod launch;
+mod log;
 mod notify;
 mod player;
 mod queue;
@@ -64,9 +65,17 @@ impl JobState {
     }
 }
 
+/// Gruppe "Protokoll" in den Einstellungen
+const LOG_TAB: usize = 5;
+/// So viele Zeilen zeigt die Ansicht; "Kopieren" nimmt alle
+const LOG_SHOWN: usize = 300;
+
 /// Hinweis oben in der Download-Liste (z. B. "Schon heruntergeladen")
+#[derive(Default)]
 struct Notice {
     text: String,
+    /// Rot, steht länger und führt zum Protokoll
+    error: bool,
     file: Option<PathBuf>,
     /// Video-Link, um es beim Abspielen als gesehen zu merken
     url: String,
@@ -240,6 +249,8 @@ struct HyperApp {
     now: Option<player::Now>,
     /// Gewählte Gruppe in den Einstellungen
     settings_tab: usize,
+    /// Zuletzt gezeichneter Stand des Protokolls
+    log_seen: u64,
     /// Eingabefeld "Kanal abonnieren" aufgeklappt
     sub_add_open: bool,
     /// Offenes Fenster; `None` = nur im Tray
@@ -416,6 +427,7 @@ impl HyperApp {
             ui,
             now: None,
             settings_tab: 0,
+            log_seen: 0,
             sub_add_open: false,
             window: None,
             last_size: None,
@@ -631,7 +643,7 @@ impl HyperApp {
             }
             (_, n) => format!("{n} Downloads aktiv"),
         };
-        match self.subs.new_count() {
+        match self.subs.new_count(self.cfg.subs_hide_members) {
             0 => text,
             1 => text + " · 1 neues Video",
             n => text + &format!(" · {n} neue Videos"),
@@ -730,11 +742,11 @@ impl HyperApp {
                 let file = existing.files.iter().find(|f| f.exists()).cloned();
                 match existing.state {
                     JobState::Queued | JobState::Running => {
-                        self.show_notice(Notice { text: format!("Wird schon geladen: {name}"), file: None, url: url.to_string(), undo: vec![] }, cx);
+                        self.show_notice(Notice { text: format!("Wird schon geladen: {name}"), url: url.to_string(), ..Default::default() }, cx);
                         continue;
                     }
                     JobState::Done if file.is_some() => {
-                        self.show_notice(Notice { text: format!("Schon heruntergeladen: {name}"), file, url: url.to_string(), undo: vec![] }, cx);
+                        self.show_notice(Notice { text: format!("Schon heruntergeladen: {name}"), file, url: url.to_string(), ..Default::default() }, cx);
                         continue;
                     }
                     _ => {}
@@ -808,6 +820,7 @@ impl HyperApp {
         let args = ytdlp::build_args(&cfg, job.quality, &job.url, &print_file);
         match ytdlp::spawn(&bin, args, print_file, id, tx) {
             Ok(pid) => {
+                log::push(log::Level::Info, "Hyperbolic", &format!("Download gestartet: {}", job.url));
                 job.pid = Some(pid);
                 job.sb_actions = cfg.sponsor_actions.clone();
                 job.state = JobState::Running;
@@ -818,6 +831,11 @@ impl HyperApp {
     }
 
     fn poll(&mut self, cx: &mut Context<Self>) {
+        // Offenes Protokoll laufend aktualisieren
+        if self.page == Page::Settings && self.settings_tab == LOG_TAB && self.log_seen != log::revision() {
+            self.log_seen = log::revision();
+            cx.notify();
+        }
         self.poll_ticks = self.poll_ticks.wrapping_add(1);
         if self.poll_ticks % 20 == 0 {
             let fs = free_space(&self.cfg.output_dir);
@@ -929,7 +947,7 @@ impl HyperApp {
                             }
                             Err(e) => {
                                 if self.cfg.notifications {
-                                    notify::failed(job.title.as_deref().unwrap_or(&job.url), &e);
+                                    notify::failed(job.title.as_deref().unwrap_or(&job.url), &log::readable(&e));
                                 }
                                 job.state = JobState::Failed(e);
                             }
@@ -969,7 +987,7 @@ impl HyperApp {
     fn stream(&mut self, text: &str, quality: Quality, cx: &mut Context<Self>) -> bool {
         let links: Vec<String> = text.split_whitespace().filter(|u| player::is_link(Path::new(u))).map(str::to_string).collect();
         let Some((bin, _)) = ytdlp::resolve(&self.cfg) else {
-            self.show_notice(Notice { text: "yt-dlp nicht gefunden – siehe Einstellungen".into(), file: None, url: String::new(), undo: vec![] }, cx);
+            self.show_error("yt-dlp nicht gefunden – siehe Einstellungen".into(), cx);
             return false;
         };
         let requests: Vec<player::Request> = links
@@ -993,7 +1011,7 @@ impl HyperApp {
         }
         // Nacheinander, damit die Reihenfolge in der Playlist stimmt
         std::thread::spawn(move || requests.iter().for_each(player::Request::play));
-        self.show_notice(Notice { text: "Stream wird in mpv geöffnet…".into(), file: None, url: String::new(), undo: vec![] }, cx);
+        self.show_notice(Notice { text: "Stream wird in mpv geöffnet…".into(), ..Default::default() }, cx);
         true
     }
 
@@ -1054,12 +1072,11 @@ impl HyperApp {
                 if self.now.as_ref().is_some_and(|n| n.file == file) {
                     self.now = None;
                 }
-                if self.playing.remove(&file).is_none() {
-                    return;
-                }
-                let error = error.trim_start_matches("ERROR:").trim();
-                let text = if error.is_empty() { "mpv konnte das Video nicht öffnen".to_string() } else { format!("Abspielen fehlgeschlagen: {error}") };
-                self.show_notice(Notice { text, file: None, url: String::new(), undo: vec![] }, cx);
+                let Some(key) = self.playing.remove(&file) else { return };
+                let name = self.known_title(&key).unwrap_or_else(|| file.to_string_lossy().into_owned());
+                log::push(log::Level::Error, "Hyperbolic", &format!("Abspielen fehlgeschlagen: {name} ({key})"));
+                let error = if error.is_empty() { "mpv konnte das Video nicht öffnen".to_string() } else { log::readable(&error) };
+                self.show_error(format!("{name}: {error}"), cx);
             }
             Playback::Closed => {
                 self.playing.clear();
@@ -1108,7 +1125,9 @@ impl HyperApp {
         self.jobs.retain(|j| !(j.state == JobState::Done && j.files.iter().any(|f| files.contains(f)) && j.files.iter().all(|f| !f.exists())));
         self.free_space = free_space(&self.cfg.output_dir);
         if let Some(e) = failed {
-            self.show_notice(Notice { text: format!("Löschen fehlgeschlagen – {e}"), file: None, url: String::new(), undo: vec![] }, cx);
+            let text = format!("Löschen fehlgeschlagen – {e}");
+            log::push(log::Level::Error, "Hyperbolic", &text);
+            self.show_error(text, cx);
         }
         cx.notify();
     }
@@ -1292,12 +1311,17 @@ impl HyperApp {
     }
 
     /// Kurze Einblendung unten rechts, verschwindet nach 8 Sekunden
+    fn show_error(&mut self, text: String, cx: &mut Context<Self>) {
+        self.show_notice(Notice { text, error: true, ..Default::default() }, cx);
+    }
+
     fn show_notice(&mut self, notice: Notice, cx: &mut Context<Self>) {
         self.notice_epoch = self.notice_epoch.wrapping_add(1);
         let epoch = self.notice_epoch;
+        let secs = if notice.error { 20 } else { 8 };
         self.notice = Some(notice);
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(8)).await;
+            cx.background_executor().timer(Duration::from_secs(secs)).await;
             let _ = this.update(cx, |app, cx| {
                 if app.notice_epoch == epoch {
                     app.notice = None;
@@ -1375,7 +1399,7 @@ impl HyperApp {
         let selected_bg = theme.secondary;
         let on_accent = theme.primary_foreground;
         let active = self.active_count();
-        let new_subs = self.subs.new_count();
+        let new_subs = self.subs.new_count(self.cfg.subs_hide_members);
         let page = self.page;
         let slim = self.cfg.sidebar_slim;
 
@@ -1774,6 +1798,7 @@ impl HyperApp {
         let play = file.as_ref().map(|f| self.play_request(&job.url, f));
 
         let mut meta: Vec<String> = vec![];
+        let mut error = None;
         let (status, status_color) = match &job.state {
             JobState::Done => {
                 let bytes: u64 = job.files.iter().filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum();
@@ -1795,7 +1820,7 @@ impl HyperApp {
                 ("✓ Fertig".to_string(), theme.success)
             }
             JobState::Failed(e) => {
-                meta.push(e.clone());
+                error = Some(log::readable(e));
                 ("Fehler".to_string(), theme.danger)
             }
             _ => ("Abgebrochen".to_string(), muted),
@@ -1871,8 +1896,9 @@ impl HyperApp {
                             .gap_2()
                             .min_w_0()
                             .child(self.job_badges(job, cx))
-                            .child(div().min_w_0().truncate().text_xs().text_color(if job.state == JobState::Done { muted } else { status_color }).child(meta.join("  ·  "))),
-                    ),
+                            .child(div().min_w_0().truncate().text_xs().text_color(muted).child(meta.join("  ·  "))),
+                    )
+                    .children(error.map(|e| div().pt_0p5().text_xs().text_color(status_color).line_clamp(3).child(e))),
             )
             .child(div().text_xs().text_color(status_color).group_hover(group, |s| s.invisible()).child(status))
             .child(actions)
@@ -1907,7 +1933,8 @@ impl HyperApp {
                         Ok((_, items)) => app.subs.merge(&url, items, true),
                         Err(e) => {
                             let name = app.subs.subs.iter().find(|s| s.url == url).map_or(url.clone(), |s| s.name.clone());
-                            errors.push(format!("{name}: {e}"));
+                            log::push(log::Level::Error, "Abos", &format!("{name}: {e}"));
+                            errors.push(format!("{name}: {}", log::readable(&e)));
                         }
                     }
                 }
@@ -1977,7 +2004,10 @@ impl HyperApp {
                         app.subs.save();
                         app.load_thumbs(cx);
                     }
-                    Err(e) => app.subs_error = Some(format!("Abo nicht möglich: {e}")),
+                    Err(e) => {
+                        log::push(log::Level::Error, "Abos", &format!("{url}: {e}"));
+                        app.subs_error = Some(format!("Abo nicht möglich: {}", log::readable(&e)));
+                    }
                 }
                 cx.notify();
             });
@@ -2015,7 +2045,7 @@ impl HyperApp {
             }))
         };
         let filter = self.sub_filter.clone();
-        let unwatched = self.subs.items.iter().any(|i| !i.watched && filter.as_deref().is_none_or(|f| i.sub_url == f));
+        let unwatched = self.subs.shown(self.cfg.subs_hide_members).any(|i| !i.watched && filter.as_deref().is_none_or(|f| i.sub_url == f));
         let mark_filter = filter.clone();
         let mark_all = Button::new("mark-all")
             .icon(IconName::Eye)
@@ -2023,13 +2053,13 @@ impl HyperApp {
             .tooltip(if filter.is_some() { "Alle Videos dieses Kanals als gesehen markieren" } else { "Alle Videos aller Abos als gesehen markieren" })
             .disabled(!unwatched)
             .on_click(cx.listener(move |this, _, _, cx| {
-                let undo = this.subs.mark_all_watched(mark_filter.as_deref());
+                let undo = this.subs.mark_all_watched(mark_filter.as_deref(), this.cfg.subs_hide_members);
                 this.subs.save();
                 let text = match undo.len() {
                     1 => "1 Video als gesehen markiert".to_string(),
                     n => format!("{n} Videos als gesehen markiert"),
                 };
-                this.show_notice(Notice { text, file: None, url: String::new(), undo }, cx);
+                this.show_notice(Notice { text, undo, ..Default::default() }, cx);
                 cx.notify();
             }));
         let header = h_flex()
@@ -2121,7 +2151,7 @@ impl HyperApp {
         };
         let mut chips = h_flex().gap_2().flex_wrap().items_center().child(chip(
             ("chip-all", 0),
-            format!("Alle · {}", self.subs.items.len()),
+            format!("Alle · {}", self.subs.shown(self.cfg.subs_hide_members).count()),
             filter.is_none(),
             None,
             None,
@@ -2145,8 +2175,7 @@ impl HyperApp {
 
         let items: Vec<(usize, &subs::FeedItem)> = self
             .subs
-            .items
-            .iter()
+            .shown(self.cfg.subs_hide_members)
             .filter(|i| filter.as_deref().is_none_or(|f| i.sub_url == f))
             .filter(|i| !(self.cfg.subs_hide_watched && i.watched))
             .take(300)
@@ -2782,6 +2811,12 @@ impl HyperApp {
                 muted,
             ))
             .child(Self::row(
+                "Videos nur für Mitglieder",
+                Some("Erscheinen in den Abos erst, wenn sie für alle frei sind"),
+                self.cfg_check("hide-members", "In den Abos ausblenden", |c| c.subs_hide_members, |c, v| c.subs_hide_members = v, cx),
+                muted,
+            ))
+            .child(Self::row(
                 "Benachrichtigungen",
                 Some("„Fertig“ mit Abspielen/Ordner-Knopf, außerdem bei Fehlern"),
                 self.cfg_check("notify", "Bei fertigen Downloads melden", |c| c.notifications, |c, v| c.notifications = v, cx),
@@ -3010,7 +3045,7 @@ impl HyperApp {
                 muted,
             ));
 
-        let groups = [("Aussehen", IconName::Palette), ("Allgemein", IconName::Settings), ("Qualität", IconName::Film), ("SponsorBlock", IconName::Scissors), ("Werkzeuge", IconName::Wrench)];
+        let groups = [("Aussehen", IconName::Palette), ("Allgemein", IconName::Settings), ("Qualität", IconName::Film), ("SponsorBlock", IconName::Scissors), ("Werkzeuge", IconName::Wrench), ("Protokoll", IconName::ScrollText)];
         let tab = self.settings_tab;
         let selected_bg = cx.theme().secondary;
         let accent = cx.theme().primary;
@@ -3037,6 +3072,7 @@ impl HyperApp {
             1 => general,
             2 => quality,
             3 => sponsor,
+            LOG_TAB => self.render_log(cx),
             _ => v_flex()
                 .gap_8()
                 .child(ytdlp)
@@ -3058,9 +3094,55 @@ impl HyperApp {
                         .min_w_0()
                         .h_full()
                         .overflow_y_scrollbar()
-                        .child(group.max_w(px(780.)).pr_3().pb_6()),
+                        .child(group.when(tab != LOG_TAB, |g| g.max_w(px(780.))).pr_3().pb_6()),
                 ),
             )
+    }
+
+    /// Meldungen von yt-dlp, mpv und Hyperbolic seit dem Start (nur im Arbeitsspeicher)
+    fn render_log(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let (muted, danger, warning) = (theme.muted_foreground, theme.danger, theme.warning);
+        let entries = log::entries();
+        let empty = entries.is_empty();
+        let lines = entries.into_iter().take(LOG_SHOWN).map(|e| {
+            h_flex()
+                .items_start()
+                .gap_3()
+                .text_xs()
+                .child(div().w(px(56.)).flex_none().text_color(muted).child(e.time))
+                .child(div().w(px(76.)).flex_none().text_color(muted).child(e.source))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .when(e.level == log::Level::Error, |d| d.text_color(danger))
+                        .when(e.level == log::Level::Warn, |d| d.text_color(warning))
+                        .child(e.text),
+                )
+        });
+        v_flex()
+            .gap_4()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_lg().font_weight(FontWeight::BOLD).child("Protokoll"))
+                            .child(div().text_xs().text_color(muted).child("Nur im Arbeitsspeicher, nach dem Beenden weg. Neueste oben.")),
+                    )
+                    .child(Button::new("log-copy").small().icon(IconName::Copy).label("Kopieren").disabled(empty).on_click(cx.listener(|this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(log::as_text()));
+                        this.show_notice(Notice { text: "Protokoll kopiert".into(), ..Default::default() }, cx);
+                    })))
+                    .child(Button::new("log-clear").small().icon(IconName::Trash).label("Leeren").disabled(empty).on_click(cx.listener(|_, _, _, cx| {
+                        log::clear();
+                        cx.notify();
+                    }))),
+            )
+            .map(|d| if empty { d.child(div().text_sm().text_color(muted).child("Noch keine Meldungen")) } else { d.child(v_flex().gap_1p5().children(lines)) })
     }
 
     fn set_design(&mut self, d: Design, window: &mut Window, cx: &mut Context<Self>) {
@@ -3126,7 +3208,7 @@ impl Render for HyperApp {
                 .absolute()
                 .right(px(24.))
                 .bottom(px(24.))
-                .max_w(px(520.))
+                .max_w(px(600.))
                 .gap_3()
                 .py_2p5()
                 .px_3p5()
@@ -3136,8 +3218,19 @@ impl Render for HyperApp {
                 .bg(theme.popover)
                 .shadow_lg()
                 .text_sm()
-                .child(Icon::new(IconName::Info).text_color(theme.primary))
-                .child(div().min_w_0().truncate().child(notice.text.clone()))
+                .child(if notice.error {
+                    Icon::new(IconName::CircleAlert).text_color(theme.danger)
+                } else {
+                    Icon::new(IconName::Info).text_color(theme.primary)
+                })
+                .child(div().flex_1().min_w_0().line_clamp(5).child(notice.text.clone()))
+                .when(notice.error, |row| {
+                    row.child(Button::new("toast-log").small().label("Protokoll").on_click(cx.listener(|this, _, _, cx| {
+                        this.notice = None;
+                        this.settings_tab = LOG_TAB;
+                        this.navigate(Page::Settings, cx);
+                    })))
+                })
                 .when(!undo.is_empty(), |row| {
                     row.child(Button::new("toast-undo").small().label("Rückgängig").on_click(cx.listener(move |this, _, _, cx| {
                         this.subs.undo_watched(&undo);

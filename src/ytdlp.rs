@@ -555,6 +555,11 @@ pub fn parse_line(line: &str) -> Vec<Event> {
     vec![Event::Phase(phase.to_string())]
 }
 
+/// Laufende Zahlen (Fortschritt, Größe, aria2c-Zusammenfassung) – zu viel fürs Protokoll
+fn is_progress(line: &str, events: &[Event]) -> bool {
+    line.starts_with(PROGRESS_PREFIX) || line.starts_with(SIZE_PREFIX) || line.starts_with("[#") || events.iter().any(|e| matches!(e, Event::Progress { .. }))
+}
+
 // ---------------------------------------------------------------- Runner ----
 
 /// Startet yt-dlp und liefert die PID (= Prozessgruppe) zurück.
@@ -585,6 +590,7 @@ pub fn spawn(
             if let Some(msg) = line.strip_prefix("ERROR:") {
                 last_error = Some(msg.trim().to_string());
             }
+            crate::log::ytdlp_line(&line);
             for ev in parse_line(&line) {
                 let _ = tx_err.send((job_id, ev));
             }
@@ -594,7 +600,11 @@ pub fn spawn(
 
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            for ev in parse_line(&line) {
+            let events = parse_line(&line);
+            if !is_progress(&line, &events) {
+                crate::log::ytdlp_line(&line);
+            }
+            for ev in events {
                 let _ = tx.send((job_id, ev));
             }
         }

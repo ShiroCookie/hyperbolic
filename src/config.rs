@@ -247,6 +247,8 @@ pub struct Config {
     /// Abos: gesehene Videos ausblenden (hieß bis 0.6 "geladene ausblenden")
     #[serde(alias = "subs_hide_downloaded")]
     pub subs_hide_watched: bool,
+    /// Abos: Videos nur für Kanalmitglieder ausblenden
+    pub subs_hide_members: bool,
     /// Verbindungen pro Datei für aria2c (-x/-s, max. 16)
     pub aria2_connections: u32,
     pub filename_template: String,
@@ -302,6 +304,7 @@ impl Default for Config {
             sidebar_slim: false,
             start_page: StartPage::Home,
             subs_hide_watched: false,
+            subs_hide_members: true,
             aria2_connections: 8,
             filename_template: "%(title)s [%(id)s].%(ext)s".into(),
             cookies_browser: String::new(),

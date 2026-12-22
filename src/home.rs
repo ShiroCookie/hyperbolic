@@ -215,6 +215,9 @@ impl HyperApp {
             meta.push(item.channel.clone());
         }
         meta.push(subs::fmt_relative(item.time()));
+        if item.members_only {
+            meta.push("nur für Mitglieder".into());
+        }
         if let Some(p) = progress {
             meta.push(remaining(p));
         } else if item.watched {
@@ -237,7 +240,7 @@ impl HyperApp {
     }
 
     /// Titel zu einer Datei oder einem Link, soweit bekannt
-    fn known_title(&self, key: &str) -> Option<String> {
+    pub(crate) fn known_title(&self, key: &str) -> Option<String> {
         self.subs.item(key).map(|i| i.title.clone()).or_else(|| {
             let k = subs::video_key(key);
             self.jobs
@@ -312,9 +315,9 @@ impl HyperApp {
         });
 
         // Neue zuerst, dann ungesehene; Angefangenes steht schon oben
-        let mut fresh: Vec<&subs::FeedItem> = self.subs.items.iter().filter(|i| !i.watched && self.subs.progress(&i.url).is_none()).collect();
+        let mut fresh: Vec<&subs::FeedItem> = self.subs.shown(self.cfg.subs_hide_members).filter(|i| !i.watched && self.subs.progress(&i.url).is_none()).collect();
         fresh.sort_by_key(|i| !i.is_new);
-        let new = self.subs.new_count();
+        let new = self.subs.new_count(self.cfg.subs_hide_members);
         let rows: Vec<AnyElement> = fresh
             .into_iter()
             .take(5)
@@ -476,7 +479,9 @@ impl HyperApp {
             self.subs.set_title(&key, &now.title);
         }
         // Nur neu zeichnen, wenn sich die Anzeige ändert (ganze Sekunde)
+        let link = player::is_link(&now.file);
         let same = self.now.as_ref().is_some_and(|o| {
+            (!link || (o.speed, o.buffered as u64) == (now.speed, now.buffered as u64)) &&
             (o.pos as u64, o.dur as u64, o.paused) == (now.pos as u64, now.dur as u64, now.paused) && o.file == now.file && o.title == now.title && o.next == now.next
         });
         self.now = Some(now);
@@ -498,6 +503,15 @@ impl HyperApp {
         };
         let key = self.playing.get(&now.file).cloned().unwrap_or_else(|| now.file.to_string_lossy().into_owned());
         let mut info = format!("{} von {}", fmt_eta(now.pos as u64), fmt_eta(now.dur as u64));
+        if player::is_link(&now.file) {
+            // Ist der Puffer voll, lädt mpv nur noch nach – dann zählt der Vorrat
+            if now.speed >= 1000.0 {
+                info += &format!(" · {}", fmt_speed(now.speed));
+            }
+            if now.buffered >= 1.0 {
+                info += &format!(" · {} gepuffert", fmt_eta(now.buffered as u64));
+            }
+        }
         if let Some((file, title)) = &now.next {
             info += &format!(" · danach: {}", name(file, title.as_deref()));
         }

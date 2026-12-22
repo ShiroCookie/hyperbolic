@@ -62,6 +62,9 @@ pub struct Now {
     pub pos: f64,
     pub dur: f64,
     pub paused: bool,
+    /// Streams: Bytes pro Sekunde und Vorrat im Puffer in Sekunden
+    pub speed: f64,
+    pub buffered: f64,
     /// Nächster Eintrag der Playlist: (Datei oder Link, Titel falls bekannt)
     pub next: Option<(PathBuf, Option<String>)>,
 }
@@ -369,7 +372,7 @@ fn observe_loop(mut stream: UnixStream, tracker: &mut Tracker, tx: &Sender<Playb
     stream.write_all(b"{\"command\":[\"request_log_messages\",\"error\"],\"request_id\":99}\n")?;
     let (mut opening, mut error) = (None::<PathBuf>, String::new());
     // Den Pfad zweimal: hat er sich zwischendrin geändert, gehört die Stelle evtl. zum anderen Video
-    const PROPS: [&str; 7] = ["path", "time-pos", "duration", "media-title", "pause", "playlist", "path"];
+    const PROPS: [&str; 9] = ["path", "time-pos", "duration", "media-title", "pause", "playlist", "cache-speed", "demuxer-cache-duration", "path"];
     const LAST: usize = PROPS.len() - 1;
     loop {
         let mut query = String::new();
@@ -383,6 +386,9 @@ fn observe_loop(mut stream: UnixStream, tracker: &mut Tracker, tx: &Sender<Playb
         loop {
             let Some(line) = lines.next() else { return Ok(()) };
             let v: serde_json::Value = serde_json::from_str(&line?).unwrap_or_default();
+            if v["event"] == "log-message" {
+                crate::log::mpv_line(v["text"].as_str().unwrap_or_default());
+            }
             if v["event"] == "log-message"
                 && let Some(text) = v["text"].as_str().map(str::trim).filter(|t| !t.is_empty())
                 // Die erste ERROR-Zeile von yt-dlp ist die aussagekräftigste
@@ -421,6 +427,8 @@ fn observe_loop(mut stream: UnixStream, tracker: &mut Tracker, tx: &Sender<Playb
                 pos,
                 dur,
                 paused: data[4] == true,
+                speed: data[6].as_f64().unwrap_or(0.0),
+                buffered: data[7].as_f64().unwrap_or(0.0),
                 next: next_entry(&data[5]),
             }));
             for ev in tracker.position(Path::new(path), pos, dur) {
