@@ -1,6 +1,6 @@
 name: Sync-Server (Docker)
 
-# Baut ghcr.io/<Besitzer>/hyperbolic-sync für amd64 und arm64, sobald sich etwas in sync-server/ ändert
+# Baut ghcr.io/<Besitzer>/hyperbolic-sync (amd64), sobald sich etwas in sync-server/ ändert
 on:
   push:
     branches: [main]
@@ -15,13 +15,7 @@ concurrency:
 
 jobs:
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { arch: amd64, runner: ubuntu-24.04 }
-          - { arch: arm64, runner: ubuntu-24.04-arm }
-    runs-on: ${{ matrix.runner }}
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
@@ -34,8 +28,8 @@ jobs:
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/hyperbolic-sync"
           echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
-          docker build -t "$IMAGE:${{ matrix.arch }}" --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" sync-server
-          docker run -d --name synctest -p 8080:8080 -p 8081:8081 --read-only --cap-drop ALL --security-opt no-new-privileges -e SILENT=true -v sync-test:/data "$IMAGE:${{ matrix.arch }}"
+          docker build -t "$IMAGE:latest" --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" sync-server
+          docker run -d --name synctest -p 8080:8080 -p 8081:8081 --read-only --cap-drop ALL --security-opt no-new-privileges -e SILENT=true -v sync-test:/data "$IMAGE:latest"
           sleep 2
           curl -fsS http://localhost:8081/api/ping
           KEY=$(docker exec synctest /hyperbolic-sync --key)
@@ -59,26 +53,14 @@ jobs:
         run: |
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           # ghcr.io meldet manchmal "unknown blob", obwohl die Schichten gerade hochgeladen wurden. Ein neuer Versuch nutzt sie weiter
-          for i in 1 2 3 4; do
-            docker push "$IMAGE:${{ matrix.arch }}" && exit 0
-            sleep $((i * 10))
-          done
-          exit 1
-
-  publish:
-    needs: build
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v7
-        with: { persist-credentials: false }
-      - name: Beide Architekturen zusammenfassen
-        env:
-          TOKEN: ${{ github.token }}
-        run: |
-          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/hyperbolic-sync"
+          push() {
+            for i in 1 2 3 4; do
+              docker push "$1" && return 0
+              sleep $((i * 10))
+            done
+            return 1
+          }
           V=$(grep -m1 '^version' sync-server/Cargo.toml | cut -d'"' -f2)
-          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker buildx imagetools create -t "$IMAGE:latest" -t "$IMAGE:$V" "$IMAGE:amd64" "$IMAGE:arm64"
+          docker tag "$IMAGE:latest" "$IMAGE:$V"
+          push "$IMAGE:$V"
+          push "$IMAGE:latest"
