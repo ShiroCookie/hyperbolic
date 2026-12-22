@@ -1,7 +1,7 @@
 //! Verbindungen annehmen. Alles hat eine Grenze: Anzahl, Dauer und Größe. So kann niemand
 //! ohne Schlüssel den Server mit offenen oder tröpfelnden Verbindungen blockieren.
 
-use crate::app::{App, Head, Reply, Side};
+use crate::app::{App, HTML, Head, Reply, Side};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
 use hyper::{Request, Response, header, service::service_fn};
@@ -21,11 +21,9 @@ use tokio::sync::Semaphore;
 /// Gleichzeitige Verbindungen je Port
 const CONNECTIONS: usize = 128;
 /// Für die Kopfzeilen
-const HEADER_TIME: Duration = Duration::from_secs(10);
+const HEADER_TIME: Duration = Duration::from_secs(5);
 /// Für eine Verbindung insgesamt, auch über eine langsame Mobilfunkleitung
 const TOTAL_TIME: Duration = Duration::from_secs(60);
-/// Pause vor der Antwort auf einen falschen Schlüssel. Belegt keinen Thread.
-const WRONG_KEY: Duration = Duration::from_secs(1);
 
 /// Verbindung, die alles Ausgehende verschluckt, bis `open` gesetzt ist. So bleibt der Server im
 /// stillen Betrieb auch bei kaputten Anfragen stumm, die hyper selbst beantworten würde.
@@ -101,22 +99,21 @@ async fn answer(app: Arc<App>, side: Side, ip: IpAddr, open: Arc<AtomicBool>, re
         }
     };
     let reply = tokio::task::spawn_blocking(move || app.handle(side, &head, &body)).await.unwrap_or_else(|_| Reply::error(500, "Interner Fehler"));
-    if reply.status == 401 {
-        tokio::time::sleep(WRONG_KEY).await;
-    }
     Ok(respond(reply))
 }
 
 fn respond(r: Reply) -> Response<Full<Bytes>> {
     let mut b = Response::builder()
         .status(r.status)
-        .header(header::CONTENT_TYPE, if r.html { "text/html; charset=utf-8" } else { "application/json" })
+        .header(header::CONTENT_TYPE, r.kind)
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .header(header::REFERRER_POLICY, "no-referrer");
-    if r.html {
+        .header(header::REFERRER_POLICY, "no-referrer")
+        .header("Cross-Origin-Resource-Policy", "same-origin");
+    if r.kind == HTML {
         b = b
-            .header(header::CONTENT_SECURITY_POLICY, "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+            .header(header::CONTENT_SECURITY_POLICY, "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'")
+            .header("Cross-Origin-Opener-Policy", "same-origin")
             .header("X-Robots-Tag", "noindex");
     }
     b.body(Full::new(r.body.into())).expect("feste Kopfzeilen")

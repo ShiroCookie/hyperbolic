@@ -53,6 +53,18 @@ fn main() {
         libc::signal(libc::SIGTERM, stop as extern "C" fn(libc::c_int) as libc::sighandler_t);
         libc::signal(libc::SIGINT, stop as extern "C" fn(libc::c_int) as libc::sighandler_t);
     }
+    let silent = match std::env::var("SILENT").unwrap_or_default().trim().to_lowercase().as_str() {
+        "" | "0" | "false" | "no" | "nein" => false,
+        "1" | "true" | "yes" | "ja" => true,
+        v => fail("SILENT", &format!("{v} ist unbekannt, möglich sind true und false")),
+    };
+    let url = |name: &str| std::env::var(name).ok().map(|u| u.trim().trim_end_matches('/').to_string()).filter(|u| !u.is_empty());
+    let (sync_url, web_url) = (url("SYNC_URL"), url("WEB_URL"));
+    for (name, u) in [("SYNC_URL", &sync_url), ("WEB_URL", &web_url)] {
+        if u.as_ref().is_some_and(|u| !u.starts_with("http://") && !u.starts_with("https://")) {
+            fail(name, &"muss mit http:// oder https:// beginnen");
+        }
+    }
     let dir = PathBuf::from(std::env::var("DATA_DIR").unwrap_or_else(|_| "data".into()));
     if let Err(e) = std::fs::create_dir_all(&dir) {
         fail(&format!("Ordner {} nicht nutzbar", dir.display()), &e);
@@ -65,7 +77,9 @@ fn main() {
         Some(k) if k.len() < 12 => fail("SYNC_KEY", &"mindestens 12 Zeichen"),
         // Er reist in einem HTTP-Header; dort sind Umlaute und Leerzeichen nicht erlaubt
         Some(k) if !k.bytes().all(|b| b.is_ascii_graphic()) => fail("SYNC_KEY", &"nur Buchstaben ohne Umlaute, Ziffern und Satzzeichen, keine Leerzeichen"),
-        Some(k) if k.len() < 20 => eprintln!("Hinweis: Ein kurzer SYNC_KEY lässt sich leichter erraten. Von außen erreichbar besser ab 20 zufälligen Zeichen."),
+        // Gegen Erraten hilft nur Länge, ein Proxy lässt alle Angreifer wie eine Adresse aussehen
+        Some(k) if k.len() < 20 && (silent || sync_url.is_some()) => fail("SYNC_KEY", &"für den Zugriff von außen (SILENT oder SYNC_URL) mindestens 20 zufällige Zeichen, oder weglassen und erzeugen lassen"),
+        Some(k) if k.len() < 20 => eprintln!("Hinweis: SYNC_KEY hat weniger als 20 Zeichen. Nur im Heimnetz oder per VPN benutzen."),
         _ => {}
     }
     let fixed_password = secret("ADMIN_PASSWORD");
@@ -85,18 +99,6 @@ fn main() {
         println!("Es wird nur jetzt angezeigt. Ein neues gibt es mit --new-password.");
     }
     let key = fixed_key.clone().unwrap_or_else(|| or_fail(db.own("key")));
-    let url = |name: &str| std::env::var(name).ok().map(|u| u.trim().trim_end_matches('/').to_string()).filter(|u| !u.is_empty());
-    let (sync_url, web_url) = (url("SYNC_URL"), url("WEB_URL"));
-    for (name, u) in [("SYNC_URL", &sync_url), ("WEB_URL", &web_url)] {
-        if u.as_ref().is_some_and(|u| !u.starts_with("http://") && !u.starts_with("https://")) {
-            fail(name, &"muss mit http:// oder https:// beginnen");
-        }
-    }
-    let silent = match std::env::var("SILENT").unwrap_or_default().trim().to_lowercase().as_str() {
-        "" | "0" | "false" | "no" | "nein" => false,
-        "1" | "true" | "yes" | "ja" => true,
-        v => fail("SILENT", &format!("{v} ist unbekannt, möglich sind true und false")),
-    };
     let web = web_url.unwrap_or_else(|| format!(":{web_port}"));
     let app = Arc::new(App::new(db, key, fixed_key.is_some(), fixed_password, sync_url.unwrap_or_else(|| format!(":{sync_port}")), web));
 

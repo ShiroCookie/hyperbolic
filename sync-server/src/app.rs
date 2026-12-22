@@ -10,13 +10,22 @@ use std::net::IpAddr;
 use std::sync::{Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const MAX_SYNC: usize = 32 << 20;
+const MAX_SYNC: usize = 8 << 20;
+/// Ein einzelner Eintrag; üblich sind wenige hundert Byte
+const MAX_DATA: usize = 64 << 10;
 const MAX_LOGIN: usize = 4 << 10;
 /// So viele falsche Passwörter je Adresse, dann ist Pause
 const TRIES: u32 = 10;
 const PAUSE: Duration = Duration::from_secs(15 * 60);
 /// Eine Anmeldung gilt so lange nach dem letzten Aufruf
 const SESSION: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// Falsche Schlüssel höchstens so oft melden, sonst füllt ein Angriff das Protokoll
+const LOG_EVERY: Duration = Duration::from_secs(60);
+
+pub const HTML: &str = "text/html; charset=utf-8";
+const JSON: &str = "application/json";
+const SCRIPT: &str = "text/javascript; charset=utf-8";
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Side {
@@ -34,19 +43,19 @@ pub struct Head {
 
 pub struct Reply {
     pub status: u16,
-    pub html: bool,
+    pub kind: &'static str,
     pub body: String,
 }
 
 impl Reply {
     fn json(v: Value) -> Self {
-        Self { status: 200, html: false, body: v.to_string() }
+        Self { status: 200, kind: JSON, body: v.to_string() }
     }
-    fn html(page: &str) -> Self {
-        Self { status: 200, html: true, body: page.into() }
+    fn file(kind: &'static str, text: &str) -> Self {
+        Self { status: 200, kind, body: text.into() }
     }
     pub fn error(status: u16, text: &str) -> Self {
-        Self { status, html: false, body: json!({ "error": text }).to_string() }
+        Self { status, kind: JSON, body: json!({ "error": text }).to_string() }
     }
     fn db(r: rusqlite::Result<Value>) -> Self {
         r.map_or_else(
@@ -72,6 +81,8 @@ pub struct App {
     web_url: String,
     sessions: Mutex<HashMap<String, Instant>>,
     tries: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    /// Falsche Schlüssel seit der letzten Meldung und deren Zeit
+    wrong_keys: Mutex<(u32, Option<Instant>)>,
 }
 
 #[derive(Deserialize)]
@@ -115,7 +126,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl App {
     pub fn new(db: Db, key: String, key_fixed: bool, password: Option<String>, sync_url: String, web_url: String) -> Self {
-        Self { db: Mutex::new(db), key: RwLock::new(key), key_fixed, password, sync_url, web_url, sessions: Default::default(), tries: Default::default() }
+        Self { db: Mutex::new(db), key: RwLock::new(key), key_fixed, password, sync_url, web_url, sessions: Default::default(), tries: Default::default(), wrong_keys: Default::default() }
     }
 
     fn key(&self) -> String {
@@ -138,16 +149,18 @@ impl App {
         match side {
             Side::Sync => match (&h.method, h.path.as_str()) {
                 // Nur eine feste Hilfsseite zum Koppeln, ohne Daten
-                (&Method::GET, "/") => Reply::html(include_str!("pair.html")),
+                (&Method::GET, "/") => Reply::file(HTML, include_str!("pair.html")),
+                (&Method::GET, "/pair.js") => Reply::file(SCRIPT, include_str!("pair.js")),
                 (&Method::POST, "/api/sync") if same(&h.bearer, &self.key()) => self.sync(body),
                 (&Method::POST, "/api/sync") => {
-                    println!("Abgleich mit falschem Schlüssel von {}", h.ip);
+                    self.report_wrong_key(h.ip, Instant::now());
                     Reply::error(401, "Zugangsschlüssel falsch")
                 }
                 _ => Reply::error(404, "Nicht gefunden"),
             },
             Side::Web => match (&h.method, h.path.as_str()) {
-                (&Method::GET, "/") => Reply::html(include_str!("page.html")),
+                (&Method::GET, "/") => Reply::file(HTML, include_str!("page.html")),
+                (&Method::GET, "/page.js") => Reply::file(SCRIPT, include_str!("page.js")),
                 (&Method::POST, "/api/login") => self.login(h.ip, body, Instant::now()),
                 (_, p) if !p.starts_with("/api/") => Reply::error(404, "Nicht gefunden"),
                 _ if !self.session(&h.bearer, Instant::now()) => Reply::error(401, "Nicht angemeldet"),
@@ -172,6 +185,15 @@ impl App {
                 },
                 _ => Reply::error(404, "Nicht gefunden"),
             },
+        }
+    }
+
+    fn report_wrong_key(&self, ip: IpAddr, now: Instant) {
+        let mut w = lock(&self.wrong_keys);
+        w.0 = w.0.saturating_add(1);
+        if w.1.is_none_or(|last| now.duration_since(last) >= LOG_EVERY) {
+            println!("Abgleich mit falschem Schlüssel, zuletzt von {ip} (seit der letzten Meldung: {})", w.0);
+            *w = (0, Some(now));
         }
     }
 
@@ -222,6 +244,8 @@ impl App {
     }
 
     fn sync(&self, body: &[u8]) -> Reply {
+        // Schon das Zerlegen einzeln: ausgepackt braucht JSON ein Vielfaches an Speicher
+        let mut db = lock(&self.db);
         let r: SyncRequest = match serde_json::from_slice(body) {
             Ok(r) => r,
             Err(e) => return Reply::error(400, &format!("Anfrage nicht verstanden: {e}")),
@@ -229,7 +253,10 @@ impl App {
         if r.device.is_empty() || r.device.len() > 64 || r.name.len() > 256 || r.app.len() > 256 || r.changes.iter().any(|c| c.key.is_empty() || c.key.len() > 2048 || c.kind.len() > 32) {
             return Reply::error(400, "Gerät oder Schlüssel ungültig");
         }
-        Reply::db(lock(&self.db).sync(&r, now_ms()).map(|mut v| {
+        if r.changes.iter().any(|c| c.data.to_string().len() > MAX_DATA) {
+            return Reply::error(413, "Ein Eintrag ist größer als 64 KB");
+        }
+        Reply::db(db.sync(&r, now_ms()).map(|mut v| {
             v["web"] = json!(self.web_url);
             v
         }))
@@ -328,5 +355,12 @@ mod tests {
         assert_eq!(lock(&a.db).own("key").unwrap(), new, "gilt auch nach einem Neustart");
         a.key_fixed = true;
         assert_eq!(call(&a, Side::Web, Method::POST, "/api/key", &t, json!(null)).0, 409);
+    }
+
+    #[test]
+    fn oversized_records_are_refused() {
+        let a = app();
+        let sync = |n: usize| call(&a, Side::Sync, Method::POST, "/api/sync", KEY, json!({ "device": "a", "changes": [{ "kind": "later", "key": "k", "updated": 1, "data": "x".repeat(n) }] })).0;
+        assert_eq!((sync(1000), sync(MAX_DATA)), (200, 413));
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "hyperbolic-sync"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 description = "Kleiner Sync-Server für Hyperbolic"
 license = "MIT"
@@ -20,4 +20,3 @@ opt-level = "s"
 lto = true
 strip = true
 codegen-units = 1
-panic = "abort"

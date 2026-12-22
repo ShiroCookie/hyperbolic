@@ -92,9 +92,12 @@ Auflegen ein `502`. Passive Health-Checks (`fail_duration`) im Proxy nicht einsc
 nach falschen Schlüsseln als ausgefallen. Die Hilfsseite
 hinter dem QR-Code entfällt; den Link zeigt aber auch die Kamera-App an.
 
-Was sonst noch schützt: Falsche Schlüssel werden gebremst, Verbindungen sind in Zahl, Dauer und Größe
-begrenzt, ohne gültigen Schlüssel wird kein Inhalt gelesen. Nach 10 falschen Passwörtern ist die Anmeldung
-für diese Adresse 15 Minuten gesperrt. Der Container läuft ohne Rechte und kann nur in seinen Datenordner schreiben.
+Was sonst noch schützt: Verbindungen sind in Zahl, Dauer und Größe begrenzt, ohne gültigen Schlüssel wird
+kein Inhalt gelesen. Nach 10 falschen Passwörtern ist die Anmeldung
+für diese Adresse 15 Minuten gesperrt. Der Container läuft als normaler Benutzer ohne
+Sonderrechte, enthält nur das eine Programm (keine Shell) und kann nur in seinen Datenordner schreiben.
+
+Wer den Zugangsschlüssel hat, kann alle Einträge lesen, ändern und löschen. Deshalb ab und zu eine Sicherung ziehen.
 
 Docker öffnet veröffentlichte Ports an `ufw` vorbei. Auf einem Rechner, der direkt im Internet steht, den
 Web-Port deshalb an eine interne Adresse binden: `"192.168.1.10:8081:8081"`.
@@ -103,7 +106,7 @@ Web-Port deshalb an eine interne Adresse binden: `"192.168.1.10:8081:8081"`.
 
 | Variable | Standard | |
 |---|---|---|
-| `SYNC_KEY` | wird erzeugt (256 Bit) | Zugangsschlüssel, mindestens 12 Zeichen ohne Umlaute und Leerzeichen, von außen besser ab 20 |
+| `SYNC_KEY` | wird erzeugt (256 Bit) | Zugangsschlüssel, mindestens 12 Zeichen ohne Umlaute und Leerzeichen, mit `SILENT` oder `SYNC_URL` mindestens 20 |
 | `ADMIN_PASSWORD` | wird erzeugt | Passwort der Webseite, mindestens 10 Zeichen |
 | `SILENT` | `false` | nur auf den richtigen Schlüssel antworten |
 | `SYNC_URL` | Rechner der Webseite, `PORT` | Adresse im Kopplungs-Link |

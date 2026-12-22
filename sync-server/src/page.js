@@ -1,0 +1,71 @@
+"use strict";
+const $=id=>document.getElementById(id);
+const NAMES={sponsor:"Sponsor",selfpromo:"Eigenwerbung",interaction:"Abo-Aufrufe",intro:"Intro",outro:"Abspann",preview:"Vorschau",hook:"Aufhänger",filler:"Füller",music_offtopic:"Nicht-Musik"};
+let key=localStorage.getItem("session")||"",timer;localStorage.removeItem("key");
+// Nur textContent: Titel stammen aus dem Netz
+const el=(tag,text,cls)=>{const e=document.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e};
+const dur=s=>{s=Math.round(s);const h=Math.floor(s/3600),m=Math.floor(s/60)%60;return h?`${h} h ${m} min`:m?`${m} min ${s%60} s`:`${s} s`};
+const clock=s=>{s=Math.floor(s);const h=Math.floor(s/3600),p=n=>String(n).padStart(2,"0");return(h?h+":"+p(Math.floor(s/60)%60):Math.floor(s/60))+":"+p(s%60)};
+const size=b=>{const u=["KB","MB","GB","TB"];let i=0;b/=1e3;while(b>=1e3&&i<3){b/=1e3;i++}return b.toLocaleString("de",{maximumFractionDigits:b<100?1:0})+" "+u[i]};
+const date=t=>new Date(t*1e3).toLocaleString("de",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"});
+const ago=t=>{const m=Math.round((Date.now()/1e3-t)/60);return m<1?"gerade eben":m<60?`vor ${m} Min.`:m<1440?`vor ${Math.round(m/60)} Std.`:`vor ${Math.round(m/1440)} Tag(en)`};
+const link=(title,url)=>{if(!/^https?:\/\//.test(url||""))return el("span",title||"Ohne Titel");const a=el("a",title||url);a.href=url;a.target="_blank";a.rel="noreferrer noopener";return a};
+const list=(id,items,make,empty)=>$(id).replaceChildren(...(items.length?items.map(make):[el("li",empty,"muted")]));
+const api=(path,method="GET")=>fetch(path,{method,headers:{Authorization:"Bearer "+key}});
+function show(on){$("app").hidden=!on;$("login").hidden=on;if(!on)$("key").focus()}
+function draw(o){
+  const tile=(k,v,h,c)=>{const d=el("div",null,"card "+(c||""));d.append(el("div",k,"k"),el("div",v,"v"),el("small",h));return d};
+  $("tiles").replaceChildren(
+    tile("Gesparte Zeit",dur(o.saved),`${dur(o.removed)} geschnitten, ${dur(o.skipped)} übersprungen, ${dur(o.marked)} markiert`,"hero"),
+    tile("Geladen",o.downloads.toLocaleString("de"),size(o.bytes)),
+    tile("Gestreamt",o.streams.toLocaleString("de"),`${dur(o.watched)} geschaut, ~${size(o.stream_bytes)}`),
+    tile("Abos",o.subs.toLocaleString("de"),`${o.seen.toLocaleString("de")} Videos gesehen, ${o.later} gemerkt`));
+  const max=Math.max(1,...o.days),day=i=>new Date((o.today-(29-i)*86400)*1e3).toLocaleDateString("de",{timeZone:"UTC",day:"2-digit",month:"2-digit"});
+  $("from").textContent=day(0);
+  $("days").replaceChildren(...o.days.map((n,i)=>{const d=el("div"),b=el("i"),t=`${day(i)}: ${n} ${n===1?"Video":"Videos"}`;b.style.height=n/max*100+"%";d.append(b);d.title=t;d.setAttribute("role","img");d.setAttribute("aria-label",t);d.onpointerenter=()=>$("tip").textContent=t;d.onpointerleave=()=>$("tip").textContent="";return d}));
+  const top=Math.max(1,...o.categories.map(c=>c[1]));
+  $("cats").replaceChildren(...(o.categories.length?o.categories.map(([c,s])=>{const r=el("div",null,"cat"),w=el("div"),b=el("i");b.style.width=s/top*100+"%";w.append(b);r.append(el("span",NAMES[c]||c),w,el("span",dur(s),"muted"));return r}):[el("p","Noch nichts übersprungen oder geschnitten.","muted")]));
+  list("devices",o.devices,d=>{const l=el("li"),a=el("div",d.name||"Gerät");a.append(el("div",`${d.app} · ${d.videos} Videos`,"muted"));l.append(a,el("span",ago(d.seen),"muted"));return l},"Noch hat sich kein Gerät gemeldet.");
+  list("started",o.started,v=>{const l=el("li"),a=el("div"),p=el("div",null,"prog"),b=el("i");b.style.width=Math.min(100,v.pos/(v.dur||1)*100)+"%";p.append(b);a.append(link(v.title,v.url),p);l.append(a,el("span",`${clock(v.pos)} von ${clock(v.dur)}`,"muted"));return l},"Nichts angefangen.");
+  list("recent",o.recent,v=>{const l=el("li"),a=el("div");a.append(link(v.title,v.url),el("div",[v.what,v.device,v.saved?dur(v.saved)+" gespart":""].filter(Boolean).join(" · "),"muted"));l.append(a,el("span",date(v.at),"muted"));return l},"Noch keine Videos.");
+  $("state").textContent=`Server ${o.version} · Datenbank ${size(o.db_bytes)}`;
+}
+function signedOut(){key="";localStorage.removeItem("session");clearTimeout(timer);$("pairbox").hidden=true;$("link").value="";show(false)}
+async function load(){
+  clearTimeout(timer);
+  if(!key)return show(false);
+  try{
+    const r=await api("/api/overview?tz="+-new Date().getTimezoneOffset());
+    if(r.status===401)return signedOut();
+    if(!r.ok)throw 0;
+    draw(await r.json());show(true);
+  }catch{show(true);$("state").textContent="Server nicht erreichbar, neuer Versuch folgt"}
+  timer=setTimeout(load,60000);
+}
+$("login").onsubmit=async e=>{
+  e.preventDefault();$("err").textContent="";
+  const body=JSON.stringify({password:$("key").value});$("key").value="";
+  try{
+    const r=await fetch("/api/login",{method:"POST",body}),o=await r.json();
+    if(!r.ok){$("err").textContent=o.error;return}
+    key=o.token;localStorage.setItem("session",key);load();
+  }catch{$("err").textContent="Server nicht erreichbar"}
+};
+$("logout").onclick=()=>{api("/api/logout","POST").catch(()=>{});signedOut()};
+// ":8080" = gleicher Rechner, Sync-Port; sonst die öffentliche Adresse
+function drawKey(o){$("link").value=(o.url[0]===":"?"http://"+location.hostname+o.url:o.url)+"/#key="+encodeURIComponent(o.key);$("renewbox").hidden=o.fixed;$("pairbox").hidden=false}
+$("pair").onclick=async()=>{
+  $("renewed").textContent="";
+  if(!$("pairbox").hidden){$("pairbox").hidden=true;$("link").value="";return}
+  const r=await api("/api/key");if(r.status===401)return signedOut();if(r.ok)drawKey(await r.json());
+};
+$("renew").onclick=async()=>{
+  if(!confirm("Alle Geräte müssen danach neu gekoppelt werden. Neuen Schlüssel erzeugen?"))return;
+  const r=await api("/api/key","POST");if(r.status===401)return signedOut();
+  if(r.ok)drawKey(await r.json());$("renewed").textContent=r.ok?"Neuer Schlüssel gilt ab sofort.":"Hat nicht geklappt.";
+};
+// Ohne HTTPS gibt es navigator.clipboard nicht
+$("copy").onclick=()=>{$("link").select();$("copy").textContent=document.execCommand("copy")?"Kopiert":"Bitte von Hand kopieren";setTimeout(()=>$("copy").textContent="Kopieren",2e3)};
+$("export").onclick=async()=>{const r=await api("/api/export");if(!r.ok)return;const a=el("a");a.href=URL.createObjectURL(await r.blob());a.download="hyperbolic-sync.json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1e4)};
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&key)load()});
+load();

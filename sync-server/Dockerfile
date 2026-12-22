@@ -3,11 +3,13 @@ RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-RUN cargo build --release --locked && mkdir -p /out/data && cp target/release/hyperbolic-sync /out/
+RUN cargo build --release --locked && mkdir /data && chmod 555 target/release/hyperbolic-sync
 
 # Nur das eine Programm, sonst nichts
 FROM scratch
-COPY --from=build --chown=1000:1000 /out/ /
+# Das Programm gehört root und ist nicht änderbar, nur der Datenordner gehört dem Benutzer
+COPY --from=build /src/target/release/hyperbolic-sync /
+COPY --from=build --chown=1000:1000 /data /data
 USER 1000:1000
 ENV DATA_DIR=/data
 VOLUME /data

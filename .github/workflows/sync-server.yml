@@ -9,7 +9,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: sync-server
@@ -22,8 +21,12 @@ jobs:
           - { arch: amd64, runner: ubuntu-24.04 }
           - { arch: arm64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v7
+        with: { persist-credentials: false }
       - name: Tests
         run: cargo test --locked --manifest-path sync-server/Cargo.toml
       - name: Image bauen und kurz starten
@@ -40,6 +43,13 @@ jobs:
           curl -sS http://localhost:8080/ && exit 1 || test $? = 52
           docker exec synctest /hyperbolic-sync --health
           docker logs synctest | grep -q Port
+          # Rechte: keine Capabilities, nicht root, Programm gehört root und ist nicht änderbar
+          STATUS=/proc/$(docker inspect synctest --format '{{.State.Pid}}')/status
+          grep -E "^(Uid|CapEff|NoNewPrivs)" "$STATUS"
+          grep -qP "^CapEff:\t0+$" "$STATUS"
+          grep -qP "^Uid:\t1000\t" "$STATUS"
+          docker export synctest > image.tar
+          tar tvf image.tar | grep -E "^-r-xr-xr-x 0/0 .* hyperbolic-sync$"
           docker stop -t 5 synctest
           docker images "$IMAGE"
       - name: Hochladen
@@ -52,8 +62,12 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v7
+        with: { persist-credentials: false }
       - name: Beide Architekturen zusammenfassen
         env:
           TOKEN: ${{ github.token }}

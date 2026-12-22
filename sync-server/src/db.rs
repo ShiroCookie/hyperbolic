@@ -18,7 +18,13 @@ fn record(r: &Row) -> Result<(i64, Value)> {
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::init(Connection::open(path)?)
+        let db = Self::init(Connection::open(path)?)?;
+        // Dateien aus Version 0.1 waren noch für alle lesbar
+        use std::os::unix::fs::PermissionsExt;
+        for end in ["", "-wal", "-shm"] {
+            let _ = std::fs::set_permissions(format!("{}{end}", path.display()), std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(db)
     }
 
     fn init(c: Connection) -> Result<Self> {
