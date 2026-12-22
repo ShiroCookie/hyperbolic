@@ -102,6 +102,29 @@ impl Container {
     }
 }
 
+/// Grunddesign der Oberfläche
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Design {
+    /// Hell/Dunkel wie der Desktop
+    System,
+    Light,
+    Grey,
+    #[default]
+    Dark,
+}
+
+impl Design {
+    pub const ALL: [Design; 4] = [Design::System, Design::Light, Design::Grey, Design::Dark];
+    pub fn label(self) -> &'static str {
+        match self {
+            Design::System => "System",
+            Design::Light => "Hell",
+            Design::Grey => "Grau",
+            Design::Dark => "Dunkel",
+        }
+    }
+}
+
 /// Was mit einer SponsorBlock-Kategorie passieren soll.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SbAction {
@@ -207,7 +230,11 @@ pub struct Config {
     pub cookies_browser: String,
     /// Eigener Pfad zu yt-dlp (leer = automatisch)
     pub ytdlp_path: String,
-    pub dark_mode: bool,
+    pub design: Design,
+    /// Fenster schließen = in den Tray statt beenden
+    pub close_to_tray: bool,
+    /// Hinweis "läuft im Tray weiter" wurde schon gezeigt
+    pub tray_hint_shown: bool,
 }
 
 impl Default for Config {
@@ -254,7 +281,9 @@ impl Default for Config {
             filename_template: "%(title)s [%(id)s].%(ext)s".into(),
             cookies_browser: String::new(),
             ytdlp_path: String::new(),
-            dark_mode: true,
+            design: Design::Dark,
+            close_to_tray: true,
+            tray_hint_shown: false,
         }
     }
 }
@@ -289,6 +318,15 @@ impl Config {
                 .into_iter()
                 .map(|c| (c, mode.action()))
                 .collect();
+        }
+        // Bis 0.9 gab es nur dunkel an/aus
+        #[derive(Deserialize)]
+        struct LegacyDark {
+            design: Option<toml::Value>,
+            dark_mode: Option<bool>,
+        }
+        if let Ok(LegacyDark { design: None, dark_mode: Some(false) }) = toml::from_str(text) {
+            cfg.design = Design::Light;
         }
         Some(cfg)
     }
@@ -329,6 +367,14 @@ mod tests {
     #[test]
     fn old_hide_downloaded_becomes_hide_watched() {
         assert!(Config::parse("subs_hide_downloaded = true\n").unwrap().subs_hide_watched);
+    }
+
+    #[test]
+    fn old_dark_mode_becomes_design() {
+        assert_eq!(Config::parse("dark_mode = false\n").unwrap().design, Design::Light);
+        assert_eq!(Config::parse("dark_mode = true\n").unwrap().design, Design::Dark);
+        assert_eq!(Config::parse("dark_mode = false\ndesign = \"Grey\"\n").unwrap().design, Design::Grey);
+        assert!(Config::parse("").unwrap().close_to_tray);
     }
 
     #[test]

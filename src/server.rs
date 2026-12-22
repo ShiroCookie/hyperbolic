@@ -2,6 +2,7 @@
 //!
 //! POST /download  {"url": "...", "quality": "default|best|2160|1440|1080|720|480|audio|mp3"}
 //! GET  /ping
+//! POST /show      Fenster nach vorn holen (zweiter Programmstart)
 //!
 //! Schutz gegen Missbrauch durch Webseiten:
 //! - Host muss 127.0.0.1/localhost:PORT sein (verhindert DNS-Rebinding)
@@ -21,6 +22,7 @@ const MAX_BODY: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Request {
+    /// Leer = nur das Fenster zeigen
     pub url: String,
     /// None = Standardqualität aus den Einstellungen
     pub quality: Option<Quality>,
@@ -134,6 +136,7 @@ pub fn respond(raw: &str) -> (u16, String, Option<Request>) {
 
     match (method, path) {
         ("GET", "/ping") => (200, json(true, "pong"), None),
+        ("POST", "/show") => (200, json(true, "ok"), Some(Request { url: String::new(), quality: None })),
         ("POST", "/download") => {
             #[derive(serde::Deserialize)]
             struct Body {
@@ -181,6 +184,8 @@ mod tests {
         assert_eq!(request, Some(Request { url: "https://www.youtube.com/watch?v=x".into(), quality: Some(Quality::AudioMp3) }));
         let (status, _, request) = respond(&req("POST", "/download", &["X-Hyperbolic: 1"], r#"{"url":"https://y/x"}"#));
         assert_eq!((status, request.unwrap().quality), (200, None));
+        let (status, _, request) = respond(&req("POST", "/show", &["X-Hyperbolic: 1"], ""));
+        assert_eq!((status, request.unwrap().url.as_str()), (200, ""));
     }
 
     #[test]
@@ -193,6 +198,7 @@ mod tests {
         // DNS-Rebinding: falscher Host
         let rebinding = format!("POST /download HTTP/1.1\r\nHost: evil.example:{PORT}\r\nX-Hyperbolic: 1\r\n\r\n{body}");
         assert_eq!(respond(&rebinding).0, 403);
+        assert_eq!(respond(&req("POST", "/show", &["X-Hyperbolic: 1", "Origin: https://evil.example"], "")).0, 403);
         // CORS-Preflight nie erlauben
         assert_eq!(respond(&req("OPTIONS", "/download", &["X-Hyperbolic: 1"], "")).0, 403);
     }

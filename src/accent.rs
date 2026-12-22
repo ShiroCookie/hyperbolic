@@ -1,7 +1,8 @@
-//! Akzentfarbe: färbt Knöpfe, Fortschritt, Markierungen und Zähler der ganzen App.
+//! Design (Hell/Grau/Dunkel) und Akzentfarbe: färbt Knöpfe, Fortschritt, Markierungen und Zähler der ganzen App.
 
-use gpui_kit::component::theme::{Theme, ThemeTokens};
-use gpui_kit::{App, Hsla, Rgba};
+use crate::config::Design;
+use gpui_kit::component::theme::{Theme, ThemeMode, ThemeTokens};
+use gpui_kit::{App, Hsla, Rgba, WindowAppearance};
 
 pub const DEFAULT: &str = "#7c5cff";
 
@@ -28,15 +29,66 @@ pub fn parse(hex: &str) -> Option<Hsla> {
     Rgba::try_from(format!("#{hex}").as_str()).ok().map(Hsla::from)
 }
 
+/// Wahrgenommene Helligkeit 0–1 (WCAG); Lila wirkt dunkler als Limette bei gleichem L-Wert
+fn luminance(c: Hsla) -> f32 {
+    let c = Rgba::from(c);
+    let f = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+}
+
 fn shift(c: Hsla, dl: f32) -> Hsla {
     Hsla { l: (c.l + dl).clamp(0.0, 1.0), ..c }
+}
+
+/// Grunddesign setzen, danach die Akzentfarbe
+pub fn apply_design(design: Design, hex: &str, cx: &mut App) {
+    let light = match design {
+        Design::Light => true,
+        Design::System => matches!(cx.window_appearance(), WindowAppearance::Light | WindowAppearance::VibrantLight),
+        Design::Grey | Design::Dark => false,
+    };
+    Theme::change(if light { ThemeMode::Light } else { ThemeMode::Dark }, None, cx);
+    if design == Design::Grey {
+        grey(Theme::global_mut(cx));
+    }
+    apply(hex, cx);
+}
+
+/// Dunkles Theme mit Grau- statt Schwarztönen
+fn grey(t: &mut Theme) {
+    let c = |hex: &str| parse(hex).expect("feste Farbe ist gültig");
+    let (base, side, card, hover, border) = (c("#25262b"), c("#1e1f23"), c("#303238"), c("#3a3c43"), c("#41434b"));
+    t.background = base;
+    t.group_box = base;
+    t.accordion = base;
+    t.colors.list = base;
+    t.table = base;
+    t.tab_active = base;
+    t.title_bar = side;
+    t.sidebar = side;
+    t.sidebar_accent = card;
+    t.sidebar_border = border;
+    t.popover = c("#2b2d32");
+    t.secondary = card;
+    t.secondary_hover = hover;
+    t.secondary_active = c("#34363c");
+    t.button_secondary = card;
+    t.button_secondary_hover = hover;
+    t.button_secondary_active = c("#34363c");
+    t.accent = hover;
+    t.muted = c("#35373d");
+    t.skeleton = card;
+    t.border = border;
+    t.input = c("#4b4d56");
+    t.switch = c("#55575f");
+    t.muted_foreground = c("#aeb1ba");
 }
 
 /// Setzt die Akzentfarbe ins Theme. Nach jedem Theme-Wechsel (hell/dunkel) erneut aufrufen.
 pub fn apply(hex: &str, cx: &mut App) {
     let c = parse(hex).or_else(|| parse(DEFAULT)).expect("Standardfarbe ist gültig");
     // Sehr helle Akzente brauchen dunkle Schrift auf Knöpfen
-    let on = if c.l > 0.68 { Hsla::black() } else { Hsla::white() };
+    let on = if luminance(c) > 0.3 { Hsla::black() } else { Hsla::white() };
     let t = Theme::global_mut(cx);
     t.primary = c;
     t.primary_hover = shift(c, 0.06);
@@ -59,6 +111,13 @@ pub fn apply(hex: &str, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn button_text_contrast() {
+        let l = |hex| luminance(parse(hex).unwrap());
+        assert!(l(DEFAULT) < 0.3 && l("#3b82f6") < 0.3, "weiße Schrift");
+        assert!(l("#84cc16") > 0.3 && l("#f59e0b") > 0.3, "schwarze Schrift");
+    }
 
     #[test]
     fn parses_hex() {

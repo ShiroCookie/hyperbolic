@@ -65,19 +65,25 @@ pub fn urls_from_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
 /// Gibt Links an eine bereits laufende Hyperbolic-Instanz weiter.
 /// `true`, wenn eine Instanz läuft und alle Links angenommen hat.
 pub fn forward_to_running(urls: &[String]) -> bool {
-    urls.iter().all(|url| {
-        let Ok(mut s) = TcpStream::connect_timeout(&([127, 0, 0, 1], PORT).into(), Duration::from_secs(1)) else {
-            return false;
-        };
-        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
-        let body = serde_json::json!({ "url": url }).to_string();
-        let req = format!(
-            "POST /download HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nX-Hyperbolic: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let mut resp = String::new();
-        s.write_all(req.as_bytes()).is_ok() && s.read_to_string(&mut resp).is_ok() && resp.starts_with("HTTP/1.1 200")
-    })
+    urls.iter().all(|url| post("/download", &serde_json::json!({ "url": url }).to_string()))
+}
+
+/// Holt das Fenster einer laufenden Instanz nach vorn (auch aus dem Tray).
+pub fn show_running() -> bool {
+    post("/show", "")
+}
+
+fn post(path: &str, body: &str) -> bool {
+    let Ok(mut s) = TcpStream::connect_timeout(&([127, 0, 0, 1], PORT).into(), Duration::from_secs(1)) else {
+        return false;
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nX-Hyperbolic: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut resp = String::new();
+    s.write_all(req.as_bytes()).is_ok() && s.read_to_string(&mut resp).is_ok() && resp.starts_with("HTTP/1.1 200")
 }
 
 // -------------------------------------------------- Desktop-Integration ----

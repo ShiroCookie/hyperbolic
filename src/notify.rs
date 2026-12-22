@@ -20,6 +20,14 @@ fn base(summary: &str, body: &str) -> Notification {
     n
 }
 
+/// Einmaliger Hinweis beim ersten Schließen
+pub fn in_tray() {
+    let n = base("Hyperbolic läuft im Tray weiter", "Klick auf das Symbol öffnet das Fenster, Rechtsklick → Beenden. Abschaltbar in den Einstellungen.");
+    std::thread::spawn(move || {
+        let _ = n.show();
+    });
+}
+
 /// Reicht der Platz voraussichtlich nicht?
 pub fn low_space(title: &str, warning: &str) {
     let n = base("Speicherplatz wird knapp", &format!("{title}\n{warning}"));

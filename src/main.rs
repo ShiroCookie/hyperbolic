@@ -7,9 +7,10 @@ mod queue;
 mod server;
 mod stats;
 mod subs;
+mod tray;
 mod ytdlp;
 
-use config::{COOKIE_BROWSERS, Config, Container, Quality, SB_CATEGORIES, SbAction};
+use config::{COOKIE_BROWSERS, Config, Container, Design, Quality, SB_CATEGORIES, SbAction};
 use std::collections::BTreeMap;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::*;
@@ -19,7 +20,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
-use gpui_kit::component::theme::{ActiveTheme, Theme, ThemeMode};
+use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::*;
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder;
@@ -106,7 +107,139 @@ struct Job {
     space_warning: Option<String>,
 }
 
+/// Eingabefelder und Auswahllisten. Sie gehören zu einem Fenster und werden neu
+/// angelegt, wenn es aus dem Tray wieder aufgeht.
+struct Ui {
+    url_input: Entity<InputState>,
+    quality_override: Choice,
+    dir_input: Entity<InputState>,
+    template_input: Entity<InputState>,
+    subs_input: Entity<InputState>,
+    ytdlp_input: Entity<InputState>,
+    quality_select: Choice,
+    container_select: Choice,
+    parallel_select: Choice,
+    fragments_select: Choice,
+    aria2_select: Choice,
+    cookies_select: Choice,
+    sub_input: Entity<InputState>,
+    accent_input: Entity<InputState>,
+    _subs: Vec<Subscription>,
+}
+
+impl Ui {
+    fn new(cfg: &Config, window: &mut Window, cx: &mut Context<HyperApp>) -> Self {
+        let url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Link einfügen – oder einfach Strg+V im Fenster")
+        });
+        let sub_input = cx.new(|cx| InputState::new(window, cx).placeholder("Kanal abonnieren – z. B. youtube.com/@kanalname"));
+        let accent_input = cx.new(|cx| InputState::new(window, cx).placeholder("#7c5cff").default_value(cfg.accent.clone()));
+        let text = |v: String, ph: &'static str, window: &mut Window, cx: &mut Context<HyperApp>| {
+            cx.new(|cx| InputState::new(window, cx).placeholder(ph).default_value(v))
+        };
+        let dir_input = text(cfg.output_dir.to_string_lossy().into(), "Zielordner", window, cx);
+        let template_input = text(cfg.filename_template.clone(), "%(title)s [%(id)s].%(ext)s", window, cx);
+        let subs_input = text(cfg.sub_langs.clone(), "de,en", window, cx);
+        let ytdlp_input = text(cfg.ytdlp_path.clone(), "leer = automatisch", window, cx);
+
+        let q_labels: Vec<&str> = Quality::ALL.iter().map(|q| q.label()).collect();
+        let mut o_labels = vec!["Standard"];
+        o_labels.extend(&q_labels);
+        let quality_override = choice(&o_labels, 0, window, cx);
+        let quality_select = choice(&q_labels, index_of(&Quality::ALL, &cfg.quality), window, cx);
+        let c_labels: Vec<&str> = Container::ALL.iter().map(|c| c.label()).collect();
+        let container_select = choice(&c_labels, index_of(&Container::ALL, &cfg.container), window, cx);
+        let parallel_select = choice(&["1", "2", "3", "4", "6"], index_of(&[1, 2, 3, 4, 6], &cfg.max_parallel), window, cx);
+        let fragments_select = choice(&["1 (aus)", "2", "4", "8", "16"], index_of(&[1, 2, 4, 8, 16], &cfg.concurrent_fragments), window, cx);
+        let aria2_select = choice(&["4", "8", "16"], index_of(&[4, 8, 16], &cfg.aria2_connections), window, cx);
+        let b_labels: Vec<&str> = COOKIE_BROWSERS.iter().map(|b| if b.is_empty() { "Keine" } else { b }).collect();
+        let cookies_select = choice(&b_labels, index_of(&COOKIE_BROWSERS, &cfg.cookies_browser.as_str()), window, cx);
+
+        let mut subs = vec![
+            cx.subscribe_in(&url_input, window, |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.add_from_input(window, cx);
+                }
+            }),
+        ];
+        subs.push(cx.subscribe_in(&sub_input, window, |this, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.add_sub(window, cx);
+            }
+        }));
+        subs.push(cx.subscribe_in(&accent_input, window, |this, input, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let v = input.read(cx).value().to_string();
+                if accent::parse(&v).is_some() {
+                    this.set_accent(&v, window, cx);
+                }
+            }
+        }));
+        // Texteingaben in den Einstellungen
+        let text_fields: [(&Entity<InputState>, fn(&mut Config, String)); 4] = [
+            (&dir_input, |c, v| c.output_dir = PathBuf::from(v)),
+            (&template_input, |c, v| c.filename_template = v),
+            (&subs_input, |c, v| c.sub_langs = v),
+            (&ytdlp_input, |c, v| c.ytdlp_path = v),
+        ];
+        for (input, set) in text_fields {
+            subs.push(cx.subscribe_in(input, window, move |this, input, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let v = input.read(cx).value().to_string();
+                    set(&mut this.cfg, v);
+                    this.cfg.save();
+                }
+            }));
+        }
+        // Auswahlfelder
+        let selects: [(&Choice, fn(&mut Config, usize)); 6] = [
+            (&quality_select, |c, i| c.quality = Quality::ALL[i]),
+            (&container_select, |c, i| c.container = Container::ALL[i]),
+            (&parallel_select, |c, i| c.max_parallel = [1, 2, 3, 4, 6][i]),
+            (&fragments_select, |c, i| c.concurrent_fragments = [1, 2, 4, 8, 16][i]),
+            (&aria2_select, |c, i| c.aria2_connections = [4, 8, 16][i]),
+            (&cookies_select, |c, i| c.cookies_browser = COOKIE_BROWSERS[i].to_string()),
+        ];
+        for (sel, set) in selects {
+            subs.push(cx.subscribe_in(sel, window, move |this, sel, ev: &SelectEvent<SearchableVec<SharedString>>, _, cx| {
+                let SelectEvent::Confirm(Some(_)) = ev else { return };
+                if let Some(ix) = sel.read(cx).selected_index(cx) {
+                    set(&mut this.cfg, ix.row);
+                    this.cfg.save();
+                    cx.notify();
+                }
+            }));
+        }
+
+        Self {
+            url_input,
+            quality_override,
+            dir_input,
+            template_input,
+            subs_input,
+            ytdlp_input,
+            quality_select,
+            container_select,
+            parallel_select,
+            fragments_select,
+            aria2_select,
+            cookies_select,
+            sub_input,
+            accent_input,
+            _subs: subs,
+        }
+    }
+}
+
 struct HyperApp {
+    ui: Ui,
+    /// Offenes Fenster; `None` = nur im Tray
+    window: Option<AnyWindowHandle>,
+    /// Größe beim letzten Schließen
+    last_size: Option<gpui_kit::Size<Pixels>>,
+    tray: Option<tray::Tray>,
+    tray_tx: Sender<tray::Action>,
+    tray_rx: Receiver<tray::Action>,
     cfg: Config,
     page: Page,
     jobs: Vec<Job>,
@@ -141,7 +274,6 @@ struct HyperApp {
     ytdlp_outdated: Option<(String, String)>,
     /// Abos und ihre Videos
     subs: subs::Subs,
-    sub_input: Entity<InputState>,
     /// Abfrage läuft (Aktualisieren oder neues Abo)
     subs_busy: bool,
     subs_error: Option<String>,
@@ -157,24 +289,10 @@ struct HyperApp {
     sub_filter: Option<String>,
     /// Einblendung verschwindet nach ein paar Sekunden; Zähler erkennt neuere
     notice_epoch: u32,
-    accent_input: Entity<InputState>,
     /// Fokus des Fensters selbst (für Strg+V außerhalb von Eingabefeldern)
     focus: FocusHandle,
 
-    url_input: Entity<InputState>,
-    quality_override: Choice,
-    dir_input: Entity<InputState>,
-    template_input: Entity<InputState>,
-    subs_input: Entity<InputState>,
-    ytdlp_input: Entity<InputState>,
-    quality_select: Choice,
-    container_select: Choice,
-    parallel_select: Choice,
-    fragments_select: Choice,
-    aria2_select: Choice,
-    cookies_select: Choice,
 
-    _subs: Vec<Subscription>,
     _poll: Task<()>,
 }
 
@@ -256,88 +374,8 @@ impl HyperApp {
             _ => e.to_string(),
         });
 
-        let url_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Link einfügen – oder einfach Strg+V im Fenster")
-        });
-        let sub_input = cx.new(|cx| InputState::new(window, cx).placeholder("Kanal abonnieren – z. B. youtube.com/@kanalname"));
-        let accent_input = cx.new(|cx| InputState::new(window, cx).placeholder("#7c5cff").default_value(cfg.accent.clone()));
         let cfg_dir = cfg.output_dir.clone();
-        let text = |v: String, ph: &'static str, window: &mut Window, cx: &mut Context<Self>| {
-            cx.new(|cx| InputState::new(window, cx).placeholder(ph).default_value(v))
-        };
-        let dir_input = text(cfg.output_dir.to_string_lossy().into(), "Zielordner", window, cx);
-        let template_input = text(cfg.filename_template.clone(), "%(title)s [%(id)s].%(ext)s", window, cx);
-        let subs_input = text(cfg.sub_langs.clone(), "de,en", window, cx);
-        let ytdlp_input = text(cfg.ytdlp_path.clone(), "leer = automatisch", window, cx);
-
-        let q_labels: Vec<&str> = Quality::ALL.iter().map(|q| q.label()).collect();
-        let mut o_labels = vec!["Standard"];
-        o_labels.extend(&q_labels);
-        let quality_override = choice(&o_labels, 0, window, cx);
-        let quality_select = choice(&q_labels, index_of(&Quality::ALL, &cfg.quality), window, cx);
-        let c_labels: Vec<&str> = Container::ALL.iter().map(|c| c.label()).collect();
-        let container_select = choice(&c_labels, index_of(&Container::ALL, &cfg.container), window, cx);
-        let parallel_select = choice(&["1", "2", "3", "4", "6"], index_of(&[1, 2, 3, 4, 6], &cfg.max_parallel), window, cx);
-        let fragments_select = choice(&["1 (aus)", "2", "4", "8", "16"], index_of(&[1, 2, 4, 8, 16], &cfg.concurrent_fragments), window, cx);
-        let aria2_select = choice(&["4", "8", "16"], index_of(&[4, 8, 16], &cfg.aria2_connections), window, cx);
-        let b_labels: Vec<&str> = COOKIE_BROWSERS.iter().map(|b| if b.is_empty() { "Keine" } else { b }).collect();
-        let cookies_select = choice(&b_labels, index_of(&COOKIE_BROWSERS, &cfg.cookies_browser.as_str()), window, cx);
-
-        let mut subs = vec![
-            cx.subscribe_in(&url_input, window, |this, _, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = ev {
-                    this.add_from_input(window, cx);
-                }
-            }),
-        ];
-        subs.push(cx.subscribe_in(&sub_input, window, |this, _, ev: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { .. } = ev {
-                this.add_sub(window, cx);
-            }
-        }));
-        subs.push(cx.subscribe_in(&accent_input, window, |this, input, ev: &InputEvent, window, cx| {
-            if matches!(ev, InputEvent::Change) {
-                let v = input.read(cx).value().to_string();
-                if accent::parse(&v).is_some() {
-                    this.set_accent(&v, window, cx);
-                }
-            }
-        }));
-        // Texteingaben in den Einstellungen
-        let text_fields: [(&Entity<InputState>, fn(&mut Config, String)); 4] = [
-            (&dir_input, |c, v| c.output_dir = PathBuf::from(v)),
-            (&template_input, |c, v| c.filename_template = v),
-            (&subs_input, |c, v| c.sub_langs = v),
-            (&ytdlp_input, |c, v| c.ytdlp_path = v),
-        ];
-        for (input, set) in text_fields {
-            subs.push(cx.subscribe_in(input, window, move |this, input, ev: &InputEvent, _, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    let v = input.read(cx).value().to_string();
-                    set(&mut this.cfg, v);
-                    this.cfg.save();
-                }
-            }));
-        }
-        // Auswahlfelder
-        let selects: [(&Choice, fn(&mut Config, usize)); 6] = [
-            (&quality_select, |c, i| c.quality = Quality::ALL[i]),
-            (&container_select, |c, i| c.container = Container::ALL[i]),
-            (&parallel_select, |c, i| c.max_parallel = [1, 2, 3, 4, 6][i]),
-            (&fragments_select, |c, i| c.concurrent_fragments = [1, 2, 4, 8, 16][i]),
-            (&aria2_select, |c, i| c.aria2_connections = [4, 8, 16][i]),
-            (&cookies_select, |c, i| c.cookies_browser = COOKIE_BROWSERS[i].to_string()),
-        ];
-        for (sel, set) in selects {
-            subs.push(cx.subscribe_in(sel, window, move |this, sel, ev: &SelectEvent<SearchableVec<SharedString>>, _, cx| {
-                let SelectEvent::Confirm(Some(_)) = ev else { return };
-                if let Some(ix) = sel.read(cx).selected_index(cx) {
-                    set(&mut this.cfg, ix.row);
-                    this.cfg.save();
-                    cx.notify();
-                }
-            }));
-        }
+        let ui = Ui::new(&cfg, window, cx);
 
         let poll = cx.spawn(async move |this, cx| {
             loop {
@@ -359,7 +397,14 @@ impl HyperApp {
             }
         });
 
+        let (tray_tx, tray_rx) = channel();
         let mut app = Self {
+            ui,
+            window: None,
+            last_size: None,
+            tray: None,
+            tray_tx,
+            tray_rx,
             cfg,
             page: Page::Downloads,
             jobs: Vec::new(),
@@ -384,7 +429,6 @@ impl HyperApp {
             notice: None,
             ytdlp_outdated: None,
             subs: subs::Subs::load(),
-            sub_input,
             subs_busy: false,
             subs_error: None,
             thumbs_epoch: 0,
@@ -394,25 +438,12 @@ impl HyperApp {
             done_collapsed: false,
             sub_filter: None,
             notice_epoch: 0,
-            accent_input,
             focus: cx.focus_handle(),
-            url_input,
-            quality_override,
-            dir_input,
-            template_input,
-            subs_input,
-            ytdlp_input,
-            quality_select,
-            container_select,
-            parallel_select,
-            fragments_select,
-            aria2_select,
-            cookies_select,
-            _subs: subs,
             _poll: poll,
         };
         app.refresh_tools(cx);
-        window.focus(&app.focus, cx);
+        app.attach_window(window, cx);
+        app.ensure_tray();
         app.startup_update(cx);
 
         // Download-Liste vom letzten Mal (unterbrochene Downloads laufen weiter)
@@ -448,19 +479,6 @@ impl HyperApp {
             player::watch(app.played_tx.clone(), false);
         }
 
-        // Fenster schließen, während Downloads laufen -> nachfragen statt abbrechen
-        let weak = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |window, cx| {
-            let Some(this) = weak.upgrade() else { return true };
-            if this.read(cx).active_count() == 0 {
-                return true;
-            }
-            if !window.has_active_dialog(cx) {
-                Self::confirm_quit(this.downgrade(), window, cx);
-            }
-            false
-        });
-
         // Per hyperbolic://-Link oder mit Links als Argument gestartet
         let quality = app.cfg.quality;
         for url in initial_urls {
@@ -475,6 +493,124 @@ impl HyperApp {
         })
         .detach();
         app
+    }
+
+    /// Alles, was am Fenster selbst hängt – beim Start und nach dem Wiederöffnen
+    fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.window = Some(window.window_handle());
+        window.focus(&self.focus, cx);
+        self.ui._subs.push(cx.observe_window_appearance(window, |this, window, cx| {
+            if this.cfg.design == Design::System {
+                accent::apply_design(this.cfg.design, &this.cfg.accent, cx);
+                window.refresh();
+            }
+        }));
+        let weak = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let Some(this) = weak.upgrade() else { return true };
+            if this.update(cx, |app, _| app.cfg.close_to_tray && app.ensure_tray()) {
+                this.update(cx, |app, _| {
+                    app.window = None;
+                    app.last_size = Some(window.bounds().size);
+                    if app.progress_dirty {
+                        app.save_progress();
+                    }
+                    if !app.cfg.tray_hint_shown {
+                        app.cfg.tray_hint_shown = true;
+                        app.cfg.save();
+                        notify::in_tray();
+                    }
+                });
+                cx.set_quit_mode(QuitMode::Explicit);
+                return true;
+            }
+            // Ohne Tray: während Downloads laufen nachfragen statt abbrechen
+            if this.read(cx).active_count() == 0 {
+                this.update(cx, |app, _| app.stop_for_quit());
+                cx.set_quit_mode(QuitMode::LastWindowClosed);
+                return true;
+            }
+            if !window.has_active_dialog(cx) {
+                Self::confirm_quit(this.downgrade(), window, cx);
+            }
+            false
+        });
+    }
+
+    /// Tray-Symbol passend zur Einstellung anlegen/entfernen. `true`, wenn es zu sehen ist.
+    fn ensure_tray(&mut self) -> bool {
+        if !self.cfg.close_to_tray {
+            self.tray = None;
+        } else if self.tray.is_none() {
+            self.tray = tray::Tray::start(self.tray_tx.clone());
+        }
+        self.tray.as_ref().is_some_and(tray::Tray::visible)
+    }
+
+    /// Fenster nach vorn holen bzw. aus dem Tray neu öffnen
+    fn show_window(app: Entity<Self>, cx: &mut App) {
+        let (open, last_size) = { let a = app.read(cx); (a.window, a.last_size) };
+        if let Some(w) = open
+            && w.update(cx, |_, window, _| window.activate_window()).is_ok()
+        {
+            return;
+        }
+        let opened = gpui_kit::open_window(window_options(last_size, cx), cx, |window, cx| {
+            app.update(cx, |this, cx| {
+                this.ui = Ui::new(&this.cfg, window, cx);
+                this.attach_window(window, cx);
+                cx.notify();
+            });
+            app.clone()
+        });
+        match opened {
+            Ok(_) => cx.activate(true),
+            Err(e) => eprintln!("Fenster konnte nicht geöffnet werden: {e}"),
+        }
+    }
+
+    fn on_tray(&mut self, action: tray::Action, cx: &mut Context<Self>) {
+        let app = cx.entity();
+        match action {
+            tray::Action::Show => {}
+            tray::Action::ShowSubs => self.navigate(Page::Subs, cx),
+            tray::Action::Quit if self.active_count() == 0 => {
+                self.stop_for_quit();
+                cx.quit();
+                return;
+            }
+            tray::Action::Quit => {}
+        }
+        // Erst nach dem laufenden Update: das neue Fenster zeichnet diese Entity sofort
+        cx.defer(move |cx| {
+            Self::show_window(app.clone(), cx);
+            if action == tray::Action::Quit
+                && let Some(w) = app.read(cx).window
+            {
+                let _ = w.update(cx, |_, window, cx| {
+                    if !window.has_active_dialog(cx) {
+                        Self::confirm_quit(app.downgrade(), window, cx);
+                    }
+                });
+            }
+        });
+    }
+
+    fn tray_tooltip(&self) -> String {
+        let running: Vec<&Job> = self.jobs.iter().filter(|j| j.state == JobState::Running).collect();
+        let text = match (running.as_slice(), self.active_count()) {
+            (_, 0) => "Keine laufenden Downloads".to_string(),
+            ([one], 1) => {
+                let pct = one.fraction.map(|f| format!(" · {:.0} %", f * 100.0)).unwrap_or_default();
+                format!("{}{pct}", one.title.as_deref().unwrap_or("1 Download läuft"))
+            }
+            (_, n) => format!("{n} Downloads aktiv"),
+        };
+        match self.subs.new_count() {
+            0 => text,
+            1 => text + " · 1 neues Video",
+            n => text + &format!(" · {n} neue Videos"),
+        }
     }
 
     fn refresh_tools(&mut self, cx: &mut Context<Self>) {
@@ -553,7 +689,7 @@ impl HyperApp {
     }
 
     fn selected_quality(&self, cx: &App) -> Quality {
-        match self.quality_override.read(cx).selected_index(cx).map(|i| i.row) {
+        match self.ui.quality_override.read(cx).selected_index(cx).map(|i| i.row) {
             Some(i) if i > 0 => Quality::ALL[i - 1],
             _ => self.cfg.quality,
         }
@@ -608,11 +744,11 @@ impl HyperApp {
     }
 
     fn add_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.url_input.read(cx).value().to_string();
+        let text = self.ui.url_input.read(cx).value().to_string();
         let added = self.add_urls(&text, self.selected_quality(cx), cx);
         // Auch leeren, wenn der Link schon in der Liste war (Hinweis wird oben angezeigt)
         if added > 0 || self.notice.is_some() {
-            self.url_input.update(cx, |s, cx| s.set_value("", window, cx));
+            self.ui.url_input.update(cx, |s, cx| s.set_value("", window, cx));
         }
     }
 
@@ -664,6 +800,10 @@ impl HyperApp {
                 self.free_space = fs;
                 cx.notify();
             }
+            let tip = self.tray_tooltip();
+            if let Some(t) = &mut self.tray {
+                t.set_tooltip(tip);
+            }
         }
         while let Ok(ev) = self.played_rx.try_recv() {
             self.on_playback(ev, cx);
@@ -671,7 +811,14 @@ impl HyperApp {
         if self.progress_dirty && self.progress_saved.elapsed() > Duration::from_secs(10) {
             self.save_progress();
         }
+        while let Ok(action) = self.tray_rx.try_recv() {
+            self.on_tray(action, cx);
+        }
         while let Ok(req) = self.browser_rx.try_recv() {
+            if req.url.is_empty() {
+                self.on_tray(tray::Action::Show, cx);
+                continue;
+            }
             let quality = req.quality.unwrap_or(self.cfg.quality);
             self.add_urls(&req.url, quality, cx);
             self.page = Page::Downloads;
@@ -772,6 +919,7 @@ impl HyperApp {
         }
         self.save_queue();
         if self.quit_when_done && self.active_count() == 0 {
+            self.stop_for_quit();
             cx.quit();
         }
     }
@@ -822,9 +970,9 @@ impl HyperApp {
     }
 
     fn stream_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.url_input.read(cx).value().to_string();
+        let text = self.ui.url_input.read(cx).value().to_string();
         if self.stream(&text, self.selected_quality(cx), cx) {
-            self.url_input.update(cx, |s, cx| s.set_value("", window, cx));
+            self.ui.url_input.update(cx, |s, cx| s.set_value("", window, cx));
         }
     }
 
@@ -1073,7 +1221,7 @@ impl HyperApp {
                 let _ = this.update_in(cx, |app, window, cx| {
                     app.cfg.output_dir = p.clone();
                     app.cfg.save();
-                    app.dir_input.update(cx, |s, cx| s.set_value(p.to_string_lossy().to_string(), window, cx));
+                    app.ui.dir_input.update(cx, |s, cx| s.set_value(p.to_string_lossy().to_string(), window, cx));
                     cx.notify();
                 });
             }
@@ -1087,7 +1235,7 @@ impl HyperApp {
 
     /// Steht der Cursor gerade in einem Eingabefeld? Dann gehört Strg+V dem Feld.
     fn input_focused(&self, window: &Window, cx: &App) -> bool {
-        [&self.url_input, &self.sub_input, &self.accent_input, &self.dir_input, &self.template_input, &self.subs_input, &self.ytdlp_input]
+        [&self.ui.url_input, &self.ui.sub_input, &self.ui.accent_input, &self.ui.dir_input, &self.ui.template_input, &self.ui.subs_input, &self.ui.ytdlp_input]
             .iter()
             .any(|i| i.read(cx).focus_handle(cx).contains_focused(window, cx))
     }
@@ -1286,8 +1434,8 @@ impl HyperApp {
 
         let input_row = h_flex()
             .gap_2()
-            .child(div().flex_1().child(Input::new(&self.url_input).large().cleanable(true).prefix(Icon::new(IconName::Link).text_color(muted))))
-            .child(div().w(px(230.)).child(Select::new(&self.quality_override).large().title_prefix("Qualität: ")))
+            .child(div().flex_1().child(Input::new(&self.ui.url_input).large().cleanable(true).prefix(Icon::new(IconName::Link).text_color(muted))))
+            .child(div().w(px(230.)).child(Select::new(&self.ui.quality_override).large().title_prefix("Qualität: ")))
             .child(
                 Button::new("paste")
                     .large()
@@ -1728,7 +1876,7 @@ impl HyperApp {
     }
 
     fn add_sub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw = self.sub_input.read(cx).value().trim().to_string();
+        let raw = self.ui.sub_input.read(cx).value().trim().to_string();
         if !(raw.starts_with("http://") || raw.starts_with("https://")) || self.subs_busy {
             return;
         }
@@ -1745,7 +1893,7 @@ impl HyperApp {
         };
         self.subs_busy = true;
         self.subs_error = None;
-        self.sub_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.ui.sub_input.update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
         let cookies = self.cfg.cookies_browser.clone();
         cx.spawn(async move |this, cx| {
@@ -1828,7 +1976,7 @@ impl HyperApp {
 
         let add_row = h_flex()
             .gap_2()
-            .child(div().flex_1().child(Input::new(&self.sub_input)))
+            .child(div().flex_1().child(Input::new(&self.ui.sub_input)))
             .child(
                 Button::new("sub-add")
                     .primary()
@@ -2452,7 +2600,7 @@ impl HyperApp {
                 Some("Alle Downloads landen hier"),
                 h_flex()
                     .gap_2()
-                    .child(div().flex_1().child(Input::new(&self.dir_input)))
+                    .child(div().flex_1().child(Input::new(&self.ui.dir_input)))
                     .child(
                         Button::new("browse")
                             .icon(IconName::FolderOpen)
@@ -2464,19 +2612,19 @@ impl HyperApp {
             .child(Self::row(
                 "Dateiname",
                 Some("yt-dlp-Vorlage"),
-                Input::new(&self.template_input),
+                Input::new(&self.ui.template_input),
                 muted,
             ))
             .child(Self::row(
                 "Parallele Downloads",
                 Some("Mehrere Videos gleichzeitig – bringt bei schneller Leitung am meisten"),
-                div().w(px(120.)).child(Select::new(&self.parallel_select)),
+                div().w(px(120.)).child(Select::new(&self.ui.parallel_select)),
                 muted,
             ))
             .child(Self::row(
                 "Gleichzeitige Fragmente",
                 Some("Pro Download (yt-dlp -N). Beschleunigt Livestreams, Twitch, Vimeo u. a.; normale YouTube-Videos laden ohnehin am Stück"),
-                div().w(px(120.)).child(Select::new(&self.fragments_select)),
+                div().w(px(120.)).child(Select::new(&self.ui.fragments_select)),
                 muted,
             ))
             .child(Self::row(
@@ -2488,7 +2636,7 @@ impl HyperApp {
                         h_flex()
                             .gap_3()
                             .child(self.cfg_check("aria2", "aria2c verwenden", |c| c.use_aria2, |c, v| c.use_aria2 = v, cx))
-                            .child(div().w(px(110.)).child(Select::new(&self.aria2_select).title_prefix("× "))),
+                            .child(div().w(px(110.)).child(Select::new(&self.ui.aria2_select).title_prefix("× "))),
                     )
                     .when(self.cfg.use_aria2 && self.tools.as_ref().is_some_and(|t| t.aria2.is_none()), |this| {
                         this.child(
@@ -2535,14 +2683,33 @@ impl HyperApp {
                 muted,
             ))
             .child(Self::row(
-                "Dunkles Design",
-                None,
-                Checkbox::new("dark").label("Aktiv").checked(self.cfg.dark_mode).on_click(cx.listener(|this, v: &bool, window, cx| {
-                    this.cfg.dark_mode = *v;
+                "Beim Schließen",
+                Some(if self.cfg.close_to_tray && self.tray.is_none() {
+                    "Kein Tray gefunden – Schließen beendet Hyperbolic"
+                } else {
+                    "Downloads und Abos laufen im Hintergrund weiter. Beenden: Rechtsklick auf das Symbol"
+                }),
+                Checkbox::new("tray").label("In den Tray statt beenden").checked(self.cfg.close_to_tray).on_click(cx.listener(|this, v: &bool, _, cx| {
+                    this.cfg.close_to_tray = *v;
                     this.cfg.save();
-                    Theme::change(if *v { ThemeMode::Dark } else { ThemeMode::Light }, Some(window), cx);
-                    accent::apply(&this.cfg.accent, cx);
+                    this.ensure_tray();
                     cx.notify();
+                })),
+                muted,
+            ))
+            .child(Self::row(
+                "Design",
+                None,
+                h_flex().gap_1().children(Design::ALL.into_iter().enumerate().map(|(i, d)| {
+                    let b = Button::new(("design", i)).small().label(d.label());
+                    let b = if d == self.cfg.design { b.primary() } else { b.ghost() };
+                    b.on_click(cx.listener(move |this, _, window, cx| {
+                        this.cfg.design = d;
+                        this.cfg.save();
+                        accent::apply_design(d, &this.cfg.accent, cx);
+                        window.refresh();
+                        cx.notify();
+                    }))
                 })),
                 muted,
             ))
@@ -2571,14 +2738,14 @@ impl HyperApp {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.set_accent(&hex, window, cx);
                                 let h = hex.clone();
-                                this.accent_input.update(cx, |s, cx| s.set_value(h, window, cx));
+                                this.ui.accent_input.update(cx, |s, cx| s.set_value(h, window, cx));
                             }))
                     }));
                     v_flex().gap_2().child(swatches).child(
                         h_flex()
                             .gap_2()
                             .child(div().text_xs().text_color(muted).child("Eigene Farbe (Hex):"))
-                            .child(div().w(px(120.)).child(Input::new(&self.accent_input).small())),
+                            .child(div().w(px(120.)).child(Input::new(&self.ui.accent_input).small())),
                     )
                 },
                 muted,
@@ -2589,13 +2756,13 @@ impl HyperApp {
             .child(Self::row(
                 "Standardqualität",
                 Some("Gilt für jeden Download, außer du wählst oben etwas anderes"),
-                div().w(px(240.)).child(Select::new(&self.quality_select)),
+                div().w(px(240.)).child(Select::new(&self.ui.quality_select)),
                 muted,
             ))
             .child(Self::row(
                 "Container",
                 Some("Wird nur umgepackt, nie neu kodiert"),
-                div().w(px(240.)).child(Select::new(&self.container_select)),
+                div().w(px(240.)).child(Select::new(&self.ui.container_select)),
                 muted,
             ))
             .child(Self::row(
@@ -2610,7 +2777,7 @@ impl HyperApp {
                         h_flex()
                             .gap_2()
                             .child(self.cfg_check("subs", "Untertitel:", |c| c.embed_subs, |c, v| c.embed_subs = v, cx))
-                            .child(div().w(px(140.)).child(Input::new(&self.subs_input).small())),
+                            .child(div().w(px(140.)).child(Input::new(&self.ui.subs_input).small())),
                     ),
                 muted,
             ));
@@ -2758,13 +2925,13 @@ impl HyperApp {
             .child(Self::row(
                 "Cookies aus Browser",
                 Some("Für altersbeschränkte oder Mitglieder-Videos"),
-                div().w(px(240.)).child(Select::new(&self.cookies_select)),
+                div().w(px(240.)).child(Select::new(&self.ui.cookies_select)),
                 muted,
             ))
             .child(Self::row(
                 "Eigener yt-dlp-Pfad",
                 Some("Leer: verwaltete Kopie > System > AppImage"),
-                Input::new(&self.ytdlp_input),
+                Input::new(&self.ui.ytdlp_input),
                 muted,
             ));
 
@@ -2865,29 +3032,38 @@ fn main() {
     // Mit Links gestartet (z. B. vom Firefox-Add-on über hyperbolic://)?
     // Läuft Hyperbolic schon, dorthin weiterreichen statt ein zweites Fenster zu öffnen.
     let initial_urls = launch::urls_from_args(std::env::args().skip(1));
-    if !initial_urls.is_empty() && launch::forward_to_running(&initial_urls) {
+    // Ohne Links: das (evtl. im Tray versteckte) Fenster der laufenden Instanz zeigen.
+    let running = if initial_urls.is_empty() { launch::show_running() } else { launch::forward_to_running(&initial_urls) };
+    if running {
         return;
     }
 
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
         gpui_kit::init(cx);
         let cfg = Config::load();
-        Theme::change(if cfg.dark_mode { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
-        accent::apply(&cfg.accent, cx);
-
-        let bounds = Bounds::centered(None, size(px(1200.), px(780.)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions { title: Some("Hyperbolic".into()), ..Default::default() }),
-            app_id: Some(launch::APP_ID.into()),
-            // Fenster-Icon für X11/XWayland; unter Wayland kommt es über die .desktop-Datei (App-ID)
-            icon: image::load_from_memory(launch::ICON_PNG).ok().map(|i| std::sync::Arc::new(i.to_rgba8())),
-            window_min_size: Some(size(px(900.), px(560.))),
-            ..Default::default()
-        };
-        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| HyperApp::new(initial_urls, window, cx))).expect("Fenster konnte nicht geöffnet werden");
+        accent::apply_design(cfg.design, &cfg.accent, cx);
+        let options = window_options(None, cx);
+        let (_, app) = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| HyperApp::new(initial_urls, window, cx))).expect("Fenster konnte nicht geöffnet werden");
+        // Lebt weiter, wenn das Fenster in den Tray geschlossen wird
+        cx.set_global(KeepAlive(app));
         cx.activate(true);
     });
+}
+
+struct KeepAlive(#[allow(dead_code)] Entity<HyperApp>);
+impl Global for KeepAlive {}
+
+fn window_options(last_size: Option<gpui_kit::Size<Pixels>>, cx: &App) -> WindowOptions {
+    let bounds = Bounds::centered(None, last_size.unwrap_or_else(|| size(px(1200.), px(780.))), cx);
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions { title: Some("Hyperbolic".into()), ..Default::default() }),
+        app_id: Some(launch::APP_ID.into()),
+        // Fenster-Icon für X11/XWayland; unter Wayland kommt es über die .desktop-Datei (App-ID)
+        icon: image::load_from_memory(launch::ICON_PNG).ok().map(|i| std::sync::Arc::new(i.to_rgba8())),
+        window_min_size: Some(size(px(900.), px(560.))),
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]
