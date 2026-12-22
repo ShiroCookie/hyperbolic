@@ -46,19 +46,39 @@ pub enum Playback {
     Finished { file: PathBuf },
     /// Nächstes Video oder mpv geschlossen
     Left { file: PathBuf, finished: bool },
+    /// mpv konnte das Video nicht öffnen (z. B. Stream nicht verfügbar)
+    Failed { file: PathBuf, error: String },
     /// mpv ist beendet
     Closed,
 }
 
+/// Einstellungen, mit denen mpv einen Link über yt-dlp streamt
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stream {
+    pub format: String,
+    /// yt-dlp-Optionen ohne "--"
+    pub raw: Vec<(String, String)>,
+}
+
+/// Überspringt SponsorBlock-Segmente beim Streamen
+const SPONSORBLOCK_LUA: &str = include_str!("sponsorblock.lua");
+
 /// Alles, was ein Abspielen-Knopf braucht
 #[derive(Clone)]
 pub struct Request {
+    /// Datei – oder beim Streamen der Link
     pub file: PathBuf,
     /// Unter welchem Schlüssel (Video-Link) Stelle und "gesehen" gespeichert werden
     pub key: String,
     /// Ab dieser Sekunde weiterspielen
     pub start: Option<f64>,
     pub use_mpv: bool,
+    /// Gesetzt: `file` ist ein Link und wird gestreamt
+    pub stream: Option<Stream>,
+    /// Für den Hinweis "Eingereiht: …"; sonst der Dateiname
+    pub title: Option<String>,
+    /// Welches yt-dlp mpv zum Streamen benutzen soll
+    pub ytdlp: Option<PathBuf>,
     pub tx: Sender<Playback>,
 }
 
@@ -116,44 +136,75 @@ fn wait_for_reply(stream: UnixStream) -> std::io::Result<bool> {
     Err(std::io::Error::other("mpv hat nicht geantwortet"))
 }
 
-fn enqueue(sock: &Path, file: &Path, start: Option<f64>) -> Sent {
-    let path = file.to_string_lossy();
+/// Legt das SponsorBlock-Skript für mpv ab
+fn install_script() -> Option<PathBuf> {
+    let path = dirs::data_dir()?.join("hyperbolic").join("mpv-sponsorblock.lua");
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(SPONSORBLOCK_LUA) {
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        std::fs::write(&path, SPONSORBLOCK_LUA).ok()?;
+    }
+    Some(path)
+}
+
+fn enqueue(sock: &Path, req: &Request) -> Sent {
+    let path = req.file.to_string_lossy();
     // "append" statt "append-play": unser mpv beendet sich am Ende der Playlist (kein --idle),
     // läuft es also, spielt es etwas. append-play würde während des Ladens des ersten Videos
     // sofort zum neuen springen.
     let plain = serde_json::json!(["loadfile", path, "append"]);
-    let sent = match start {
+    let mut options = serde_json::Map::new();
+    if let Some(s) = req.start {
+        options.insert("start".into(), format!("{s:.1}").into());
+    }
+    if let Some(st) = &req.stream {
+        options.insert("ytdl".into(), "yes".into());
+        options.insert("ytdl-format".into(), st.format.clone().into());
+        // loadfile nimmt nur Text; %Länge% schützt die Kommas in den Werten
+        let raw: Vec<String> = st.raw.iter().map(|(k, v)| format!("{k}=%{}%{v}", v.len())).collect();
+        options.insert("ytdl-raw-options".into(), raw.join(",").into());
+    }
+    let sent = if options.is_empty() {
+        send(sock, plain)
+    } else {
         // Benannte Argumente: die Reihenfolge hat sich mit mpv 0.38 geändert
-        Some(s) => {
-            let cmd = serde_json::json!({
-                "name": "loadfile", "url": path, "flags": "append", "options": { "start": format!("{s:.1}") }
-            });
-            match send(sock, cmd) {
-                Sent::Rejected => send(sock, plain), // dann eben von vorn
-                sent => sent,
-            }
+        match send(sock, serde_json::json!({ "name": "loadfile", "url": path, "flags": "append", "options": options })) {
+            Sent::Rejected => send(sock, plain), // dann eben ohne Extras
+            sent => sent,
         }
-        None => send(sock, plain),
     };
     if sent == Sent::NotRunning {
         return Sent::NotRunning;
     }
-    let name = file.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = req.title.clone().unwrap_or_else(|| req.file.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
     // Kurzer Hinweis im mpv-Fenster; schlägt das fehl, ist es egal
     send(sock, serde_json::json!(["show-text", format!("Eingereiht: {name}"), 3000]));
     Sent::Delivered
 }
 
 /// Startet mpv; das Flag ist `true`, solange der Prozess läuft.
-fn start_mpv(sock: &Path, file: &Path, start: Option<f64>) -> std::io::Result<Arc<AtomicBool>> {
+fn start_mpv(sock: &Path, req: &Request) -> std::io::Result<Arc<AtomicBool>> {
     let _ = std::fs::remove_file(sock); // Reste eines beendeten mpv
     let mut cmd = Command::new("mpv");
     cmd.arg(format!("--input-ipc-server={}", sock.display())).args(["--force-window=immediate", "--keep-open=no"]);
-    match start {
-        // --{ … --}: gilt nur für diese Datei, nicht für später eingereihte
-        Some(s) => cmd.arg("--{").arg(format!("--start={s:.1}")).arg(file).arg("--}"),
-        None => cmd.arg("--").arg(file),
-    };
+    // Immer mitgeben: nach einer Datei kann noch ein Stream eingereiht werden
+    if let Some(script) = install_script() {
+        cmd.arg(format!("--script={}", script.display()));
+    }
+    if let Some(bin) = &req.ytdlp {
+        cmd.arg(format!("--script-opts-append=ytdl_hook-ytdl_path={}", bin.display()));
+    }
+    // --{ … --}: gilt nur für dieses Video, nicht für später eingereihte
+    cmd.arg("--{");
+    if let Some(s) = req.start {
+        cmd.arg(format!("--start={s:.1}"));
+    }
+    if let Some(st) = &req.stream {
+        cmd.arg("--ytdl=yes").arg(format!("--ytdl-format={}", st.format));
+        for (k, v) in &st.raw {
+            cmd.arg(format!("--ytdl-raw-options-append={k}={v}"));
+        }
+    }
+    cmd.arg(&req.file).arg("--}");
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -203,19 +254,18 @@ impl Request {
     }
 
     fn play_mpv(&self) -> bool {
-        let (file, start) = (self.file.as_path(), self.start);
         let mut started = STARTED.lock().unwrap_or_else(|e| e.into_inner());
         let sock = socket_path();
-        let mut queued = enqueue(&sock, file, start) != Sent::NotRunning;
+        let mut queued = enqueue(&sock, self) != Sent::NotRunning;
         // Unser mpv läuft noch, ist aber noch nicht bereit (erster Start) -> abwarten, dann einreihen
         if !queued && let Some(running) = started.as_ref().filter(|r| r.load(Ordering::SeqCst)) {
-            queued = wait_for_socket(&sock, running) && enqueue(&sock, file, start) != Sent::NotRunning;
+            queued = wait_for_socket(&sock, running) && enqueue(&sock, self) != Sent::NotRunning;
         }
         if queued {
             watch(self.tx.clone(), false);
             return true;
         }
-        match start_mpv(&sock, file, start) {
+        match start_mpv(&sock, self) {
             Ok(running) => {
                 // Socket abwarten, solange wir die Sperre halten: ein direkt folgender Klick reiht ein
                 wait_for_socket(&sock, &running);
@@ -275,6 +325,9 @@ fn observe(stream: UnixStream, tracker: &mut Tracker, tx: &Sender<Playback>) -> 
 
 fn observe_loop(mut stream: UnixStream, tracker: &mut Tracker, tx: &Sender<Playback>, answered: &mut bool) -> std::io::Result<()> {
     let mut lines = BufReader::new(stream.try_clone()?).lines();
+    // Fehlertexte von mpv/yt-dlp mitlesen, sonst schließt sich das Fenster kommentarlos
+    stream.write_all(b"{\"command\":[\"request_log_messages\",\"error\"],\"request_id\":99}\n")?;
+    let (mut opening, mut error) = (None::<PathBuf>, String::new());
     // Den Pfad zweimal: hat er sich zwischendrin geändert, gehört die Stelle evtl. zum anderen Video
     const PROPS: [&str; 4] = ["path", "time-pos", "duration", "path"];
     loop {
@@ -282,12 +335,30 @@ fn observe_loop(mut stream: UnixStream, tracker: &mut Tracker, tx: &Sender<Playb
         for (id, prop) in PROPS.iter().enumerate() {
             query += &format!("{}\n", serde_json::json!({ "command": ["get_property", prop], "request_id": id + 1 }));
         }
-        stream.write_all(query.as_bytes())?;
+        // Fehler hier nicht weiterreichen: Ist mpv schon zu, liegen seine letzten Meldungen
+        // (Ende, Fehlertext) noch im Puffer. Danach endet das Lesen von selbst.
+        let _ = stream.write_all(query.as_bytes());
         let mut data: [serde_json::Value; 4] = Default::default();
         loop {
             let Some(line) = lines.next() else { return Ok(()) };
             let v: serde_json::Value = serde_json::from_str(&line?).unwrap_or_default();
+            if v["event"] == "log-message"
+                && let Some(text) = v["text"].as_str().map(str::trim).filter(|t| !t.is_empty())
+                // Die erste ERROR-Zeile von yt-dlp ist die aussagekräftigste
+                && !error.starts_with("ERROR")
+            {
+                error = text.to_string();
+            }
+            if v["event"] == "start-file" {
+                error.clear();
+            }
             if v["event"] == "end-file" {
+                if v["reason"] == "error"
+                    && let Some(file) = opening.take()
+                {
+                    let error = std::mem::take(&mut error);
+                    let _ = tx.send(Playback::Failed { file, error });
+                }
                 for ev in tracker.left(v["reason"] == "eof") {
                     let _ = tx.send(ev);
                 }
@@ -299,6 +370,7 @@ fn observe_loop(mut stream: UnixStream, tracker: &mut Tracker, tx: &Sender<Playb
                 break;
             }
         }
+        opening = data[3].as_str().map(PathBuf::from);
         if let (Some(path), Some(pos), Some(dur)) = (data[0].as_str(), data[1].as_f64(), data[2].as_f64())
             && data[0] == data[3]
         {
@@ -310,10 +382,16 @@ fn observe_loop(mut stream: UnixStream, tracker: &mut Tracker, tx: &Sender<Playb
     }
 }
 
+pub fn is_link(file: &Path) -> bool {
+    file.to_str().is_some_and(|f| f.starts_with("http://") || f.starts_with("https://"))
+}
+
 /// Merkt sich das laufende Video und ob es schon als gesehen gemeldet wurde.
 #[derive(Default)]
 struct Tracker {
     current: Option<(PathBuf, bool)>,
+    /// Letzter bekannter Anteil (0–1)
+    fraction: f64,
 }
 
 impl Tracker {
@@ -323,6 +401,7 @@ impl Tracker {
             out = self.left(false);
         }
         let (file, finished) = self.current.get_or_insert_with(|| (path.to_path_buf(), false));
+        self.fraction = if dur > 0.0 { pos / dur } else { 0.0 };
         // Einmal gesehen bleibt gesehen, auch nach Zurückspulen
         if !*finished && dur > 0.0 {
             if pos / dur >= WATCHED_AT {
@@ -338,6 +417,9 @@ impl Tracker {
     fn left(&mut self, eof: bool) -> Vec<Playback> {
         let Some((file, finished)) = self.current.take() else { return vec![] };
         let mut out = vec![];
+        // Reißt ein Stream ab, meldet mpv manchmal auch "Ende". Die Hälfte muss gelaufen sein;
+        // 90 % wären zu streng, weil ein langer Abspann übersprungen werden kann.
+        let eof = eof && (!is_link(&file) || self.fraction >= 0.5);
         if eof && !finished {
             out.push(Playback::Finished { file: file.clone() });
         }
@@ -368,10 +450,16 @@ mod tests {
         t.position(&b, 1.0, 3.0);
         assert_eq!(t.left(true), [Playback::Finished { file: b.clone() }, Playback::Left { file: b, finished: true }]);
         assert_eq!(t.left(true), []);
+        // Abgerissener Stream zählt nicht als gesehen, übersprungener Abspann schon
+        let link = PathBuf::from("https://www.youtube.com/watch?v=x");
+        t.position(&link, 20.0, 100.0);
+        assert_eq!(t.left(true), [Playback::Left { file: link.clone(), finished: false }]);
+        t.position(&link, 70.0, 100.0);
+        assert_eq!(t.left(true).len(), 2);
     }
 
     fn play(file: &Path, start: Option<f64>, tx: &Sender<Playback>) {
-        Request { file: file.into(), key: "k".into(), start, use_mpv: true, tx: tx.clone() }.play();
+        Request { file: file.into(), key: "k".into(), start, use_mpv: true, stream: None, title: None, ytdlp: None, tx: tx.clone() }.play();
     }
 
     fn get(sock: &Path, prop: &str) -> serde_json::Value {

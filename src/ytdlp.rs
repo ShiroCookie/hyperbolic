@@ -289,6 +289,39 @@ pub fn is_youtube(url: &str) -> bool {
             .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
+/// Formatwahl für yt-dlp (`-f`)
+fn format_selector(quality: Quality) -> String {
+    match quality.max_height() {
+        _ if quality.is_audio() => "ba/b".to_string(),
+        Some(h) => format!("bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b"),
+        None => "bv*+ba/b".to_string(),
+    }
+}
+
+/// mpv-Optionen, um einen Link zu streamen: mpv ruft damit selbst yt-dlp auf.
+/// "Schneiden" heißt beim Streamen überspringen (siehe sponsorblock.lua).
+pub fn stream_options(cfg: &Config, quality: Quality) -> crate::player::Stream {
+    let mut raw: Vec<(String, String)> = vec![];
+    let mut push = |k: &str, v: &str| raw.push((k.to_string(), v.to_string()));
+    for (key, action) in [("sponsorblock-mark", SbAction::Mark), ("sponsorblock-remove", SbAction::Remove)] {
+        let cats = cfg.sb_categories(action).join(",");
+        if !cats.is_empty() {
+            push(key, &cats);
+        }
+    }
+    if cfg.embed_subs && !cfg.sub_langs.trim().is_empty() {
+        push("sub-langs", cfg.sub_langs.trim());
+    }
+    if !cfg.cookies_browser.is_empty() {
+        push("cookies-from-browser", &cfg.cookies_browser);
+    }
+    if let Some(rt) = js_runtime().filter(|rt| *rt != "deno") {
+        push("js-runtimes", rt);
+    }
+    push("remote-components", "ejs:github");
+    crate::player::Stream { format: format_selector(quality), raw }
+}
+
 pub fn build_args(cfg: &Config, quality: Quality, url: &str, print_file: &Path) -> Vec<String> {
     // Bei YouTube ist yt-dlp allein deutlich schneller (gemessen: 43 MB/s gegenüber
     // höchstens ~27 MB/s mit aria2c) – YouTube bremst parallele Teil-Anfragen aus.
@@ -325,16 +358,13 @@ fn build_args_with(cfg: &Config, quality: Quality, url: &str, print_file: &Path,
     push(&["-P", &cfg.output_dir.to_string_lossy(), "-o", template]);
 
     // ---- Format ----
+    let fmt = format_selector(quality);
     match quality {
-        Quality::AudioBest => push(&["-f", "ba/b", "-x", "--audio-format", "best"]),
+        Quality::AudioBest => push(&["-f", &fmt, "-x", "--audio-format", "best"]),
         Quality::AudioMp3 => {
-            push(&["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "0"])
+            push(&["-f", &fmt, "-x", "--audio-format", "mp3", "--audio-quality", "0"])
         }
-        q => {
-            let fmt = match q.max_height() {
-                Some(h) => format!("bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b"),
-                None => "bv*+ba/b".to_string(),
-            };
+        _ => {
             push(&["-f", &fmt]);
             // Merge/Remux = nur Container wechseln, nie neu kodieren
             if let Some(ext) = cfg.container.ext() {

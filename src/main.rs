@@ -746,7 +746,10 @@ impl HyperApp {
                                             start: self.subs.resume_at(&key),
                                             key,
                                             use_mpv: self.cfg.use_mpv,
-                                            tx: self.played_tx.clone(),
+                                            stream: None,
+            title: None,
+            ytdlp: ytdlp::resolve(&self.cfg).map(|(p, _)| p),
+            tx: self.played_tx.clone(),
                                         }
                                     });
                                     notify::finished(&title, &job.files, &self.cfg.output_dir, play);
@@ -782,7 +785,46 @@ impl HyperApp {
             start: self.subs.resume_at(&key),
             key,
             use_mpv: self.cfg.use_mpv,
+            stream: None,
+            title: None,
+            ytdlp: ytdlp::resolve(&self.cfg).map(|(p, _)| p),
             tx: self.played_tx.clone(),
+        }
+    }
+
+    /// Links direkt in mpv abspielen, ohne sie herunterzuladen. Weitere werden eingereiht.
+    fn stream(&mut self, text: &str, quality: Quality, cx: &mut Context<Self>) -> bool {
+        let links: Vec<String> = text.split_whitespace().filter(|u| player::is_link(Path::new(u))).map(str::to_string).collect();
+        let Some((bin, _)) = ytdlp::resolve(&self.cfg) else {
+            self.show_notice(Notice { text: "yt-dlp nicht gefunden – siehe Einstellungen".into(), file: None, url: String::new(), undo: vec![] }, cx);
+            return false;
+        };
+        let requests: Vec<player::Request> = links
+            .iter()
+            .map(|url| player::Request {
+                file: PathBuf::from(url),
+                key: url.clone(),
+                start: self.subs.resume_at(url),
+                use_mpv: true,
+                stream: Some(ytdlp::stream_options(&self.cfg, quality)),
+                title: self.subs.items.iter().find(|i| &i.url == url).map(|i| i.title.clone()),
+                ytdlp: Some(bin.clone()),
+                tx: self.played_tx.clone(),
+            })
+            .collect();
+        if requests.is_empty() {
+            return false;
+        }
+        // Nacheinander, damit die Reihenfolge in der Playlist stimmt
+        std::thread::spawn(move || requests.iter().for_each(player::Request::play));
+        self.show_notice(Notice { text: "Stream wird in mpv geöffnet…".into(), file: None, url: String::new(), undo: vec![] }, cx);
+        true
+    }
+
+    fn stream_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.url_input.read(cx).value().to_string();
+        if self.stream(&text, self.selected_quality(cx), cx) {
+            self.url_input.update(cx, |s, cx| s.set_value("", window, cx));
         }
     }
 
@@ -792,7 +834,11 @@ impl HyperApp {
         if let Some(key) = self.playing.get(file) {
             return Some(key.clone());
         }
-        let key = self.jobs.iter().find(|j| j.files.iter().any(|f| f == file)).map(|j| media_key(&j.url, &j.files, file))?;
+        let key = if player::is_link(file) {
+            file.to_string_lossy().into_owned()
+        } else {
+            self.jobs.iter().find(|j| j.files.iter().any(|f| f == file)).map(|j| media_key(&j.url, &j.files, file))?
+        };
         self.playing.insert(file.to_path_buf(), key.clone());
         Some(key)
     }
@@ -826,6 +872,14 @@ impl HyperApp {
                 if finished && self.cfg.delete_watched {
                     self.delete_files(&[file], cx);
                 }
+            }
+            Playback::Failed { file, error } => {
+                if self.playing.remove(&file).is_none() {
+                    return;
+                }
+                let error = error.trim_start_matches("ERROR:").trim();
+                let text = if error.is_empty() { "mpv konnte das Video nicht öffnen".to_string() } else { format!("Abspielen fehlgeschlagen: {error}") };
+                self.show_notice(Notice { text, file: None, url: String::new(), undo: vec![] }, cx);
             }
             Playback::Closed => self.playing.clear(),
         }
@@ -1241,6 +1295,16 @@ impl HyperApp {
                     .tooltip("Aus Zwischenablage einfügen & laden (Strg+V)")
                     .on_click(cx.listener(|this, _, _, cx| this.paste_and_add(cx))),
             )
+            .when(player::mpv_available(), |row| {
+                row.child(
+                    Button::new("stream")
+                        .large()
+                        .icon(IconName::Play)
+                        .label("Streamen")
+                        .tooltip("Direkt in mpv ansehen, ohne Download. SponsorBlock-Teile werden übersprungen")
+                        .on_click(cx.listener(|this, _, window, cx| this.stream_from_input(window, cx))),
+                )
+            })
             .child(
                 Button::new("go")
                     .primary()
@@ -1867,6 +1931,25 @@ impl HyperApp {
             .enumerate()
             .collect();
 
+        // Ohne Download direkt in mpv ansehen
+        let can_stream = player::mpv_available();
+        let stream_btn = |i: usize, item: &subs::FeedItem, cx: &mut Context<Self>| {
+            let url = item.url.clone();
+            can_stream.then(|| {
+                Button::new(("sub-stream", i))
+                    .ghost()
+                    .small()
+                    .icon(IconName::Play)
+                    .tooltip(match self.subs.progress(&item.url) {
+                        Some(p) => format!("Streamen ab {} (ohne Download)", fmt_eta(p.pos as u64)),
+                        None => "Streamen (ohne Download)".to_string(),
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let q = this.cfg.quality;
+                        this.stream(&url, q, cx);
+                    }))
+            })
+        };
         // Aktion je Video: Laden / Lädt… / Geladen (+ Abspielen bzw. Erneut laden)
         let action = |i: usize, item: &subs::FeedItem, cx: &mut Context<Self>| -> AnyElement {
             let job = self.jobs.iter().rev().find(|j| j.url == item.url);
@@ -1894,7 +1977,7 @@ impl HyperApp {
                                     })
                                     .on_click(move |_, _, _| play.play_in_background()),
                             ),
-                            None => this.child(
+                            None => this.children(stream_btn(i, item, cx)).child(
                                 Button::new(("sub-redl", i))
                                     .ghost()
                                     .xsmall()
@@ -1908,14 +1991,19 @@ impl HyperApp {
                         })
                         .into_any_element()
                 }
-                _ => Button::new(("sub-dl", i))
-                    .small()
-                    .icon(IconName::Download)
-                    .label("Laden")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let q = this.cfg.quality;
-                        this.add_urls(&url, q, cx);
-                    }))
+                _ => h_flex()
+                    .gap_1()
+                    .children(stream_btn(i, item, cx))
+                    .child(
+                        Button::new(("sub-dl", i))
+                            .small()
+                            .icon(IconName::Download)
+                            .label("Laden")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let q = this.cfg.quality;
+                                this.add_urls(&url, q, cx);
+                            })),
+                    )
                     .into_any_element(),
             }
         };
