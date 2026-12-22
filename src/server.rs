@@ -1,6 +1,7 @@
 //! Lokale Schnittstelle für das Browser-Add-on (nur 127.0.0.1).
 //!
 //! POST /download  {"url": "...", "quality": "default|best|2160|1440|1080|720|480|audio|mp3"}
+//! POST /subscribe {"url": "..."}  Kanal abonnieren
 //! GET  /ping
 //! POST /show      Fenster nach vorn holen (zweiter Programmstart)
 //!
@@ -26,6 +27,8 @@ pub struct Request {
     pub url: String,
     /// None = Standardqualität aus den Einstellungen
     pub quality: Option<Quality>,
+    /// Kanal abonnieren statt laden
+    pub subscribe: bool,
     /// Wayland-Token des zweiten Programmstarts (nur /show)
     pub token: Option<String>,
 }
@@ -140,9 +143,9 @@ pub fn respond(raw: &str) -> (u16, String, Option<Request>) {
         ("GET", "/ping") => (200, json(true, "pong"), None),
         ("POST", "/show") => {
             let token = serde_json::from_str::<serde_json::Value>(body).ok().and_then(|v| Some(v.get("token")?.as_str()?.to_string()));
-            (200, json(true, "ok"), Some(Request { url: String::new(), quality: None, token }))
+            (200, json(true, "ok"), Some(Request { url: String::new(), quality: None, subscribe: false, token }))
         }
-        ("POST", "/download") => {
+        ("POST", "/download" | "/subscribe") => {
             #[derive(serde::Deserialize)]
             struct Body {
                 url: String,
@@ -156,8 +159,9 @@ pub fn respond(raw: &str) -> (u16, String, Option<Request>) {
             if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains(char::is_whitespace) {
                 return (400, json(false, "ungültiger Link"), None);
             }
-            let req = Request { url, quality: quality_from_key(&b.quality), token: None };
-            (200, json(true, "Download gestartet"), Some(req))
+            let subscribe = path == "/subscribe";
+            let req = Request { url, quality: quality_from_key(&b.quality), subscribe, token: None };
+            (200, json(true, if subscribe { "Kanal wird abonniert" } else { "Download gestartet" }), Some(req))
         }
         _ => (404, json(false, "not found"), None),
     }
@@ -186,9 +190,11 @@ mod tests {
         );
         let (status, _, request) = respond(&r);
         assert_eq!(status, 200);
-        assert_eq!(request, Some(Request { url: "https://www.youtube.com/watch?v=x".into(), quality: Some(Quality::AudioMp3), token: None }));
+        assert_eq!(request, Some(Request { url: "https://www.youtube.com/watch?v=x".into(), quality: Some(Quality::AudioMp3), subscribe: false, token: None }));
         let (status, _, request) = respond(&req("POST", "/download", &["X-Hyperbolic: 1"], r#"{"url":"https://y/x"}"#));
         assert_eq!((status, request.unwrap().quality), (200, None));
+        let (status, _, request) = respond(&req("POST", "/subscribe", &["X-Hyperbolic: 1"], r#"{"url":"https://www.youtube.com/@x"}"#));
+        assert_eq!((status, request.unwrap().subscribe), (200, true));
         let (status, _, request) = respond(&req("POST", "/show", &["X-Hyperbolic: 1"], ""));
         assert_eq!((status, request.unwrap().url.as_str()), (200, ""));
         let (_, _, request) = respond(&req("POST", "/show", &["X-Hyperbolic: 1"], r#"{"token":"kwin-1"}"#));

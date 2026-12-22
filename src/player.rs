@@ -44,6 +44,8 @@ pub enum Playback {
     Position { file: PathBuf, pos: f64, dur: f64 },
     /// Was mpv gerade zeigt (für die Leiste unten), bei jeder Abfrage
     Now(Now),
+    /// Stream: SponsorBlock-Segment übersprungen bzw. als Kapitel markiert
+    Segment { file: PathBuf, segment: crate::stats::Segment },
     /// Bis WATCHED_AT oder bis zum Ende gelaufen
     Finished { file: PathBuf },
     /// Nächstes Video oder mpv geschlossen
@@ -396,6 +398,11 @@ fn observe_loop(mut stream: UnixStream, tracker: &mut Tracker, tx: &Sender<Playb
             {
                 error = text.to_string();
             }
+            if v["event"] == "client-message"
+                && let Some(ev) = segment_event(&v["args"])
+            {
+                let _ = tx.send(ev);
+            }
             if v["event"] == "start-file" {
                 error.clear();
             }
@@ -437,6 +444,16 @@ fn observe_loop(mut stream: UnixStream, tracker: &mut Tracker, tx: &Sender<Playb
         }
         std::thread::sleep(WATCH_INTERVAL);
     }
+}
+
+/// Meldung aus sponsorblock.lua: ["hyperbolic-segment", Link, "skip"/"mark", Kategorie, von, bis]
+fn segment_event(args: &serde_json::Value) -> Option<Playback> {
+    use crate::config::SbAction;
+    let a: Vec<&str> = args.as_array()?.iter().filter_map(|x| x.as_str()).collect();
+    let ["hyperbolic-segment", file, action, category, start, end] = a[..] else { return None };
+    let (start, end) = (start.parse().ok()?, end.parse().ok()?);
+    let action = Some(if action == "skip" { SbAction::Remove } else { SbAction::Mark });
+    (end > start).then(|| Playback::Segment { file: file.into(), segment: crate::stats::Segment { category: category.into(), start, end, action } })
 }
 
 pub fn is_link(file: &Path) -> bool {
@@ -513,6 +530,14 @@ mod tests {
         assert_eq!(t.left(true), [Playback::Left { file: link.clone(), finished: false }]);
         t.position(&link, 70.0, 100.0);
         assert_eq!(t.left(true).len(), 2);
+    }
+
+    #[test]
+    fn segment_messages() {
+        let ev = segment_event(&serde_json::json!(["hyperbolic-segment", "https://x/1", "skip", "sponsor", "10.5", "20"]));
+        assert!(matches!(ev, Some(Playback::Segment { segment, .. }) if segment.end - segment.start == 9.5));
+        assert_eq!(segment_event(&serde_json::json!(["fremd", "x"])), None);
+        assert_eq!(segment_event(&serde_json::json!(["hyperbolic-segment", "x", "skip", "sponsor", "20", "10"])), None);
     }
 
     #[test]

@@ -119,6 +119,35 @@ pub struct Stats {
     /// Jeder abgeschlossene Download (alle Seiten), für Gesamtlänge und Datenmenge
     #[serde(default)]
     pub downloads: Vec<Download>,
+    /// Gestreamte Videos, je Video ein Eintrag (auch wenn man später weiterschaut)
+    #[serde(default)]
+    pub streams: Vec<Stream>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Stream {
+    /// Segmente: `Remove` = wirklich übersprungen, `Mark` = als Kapitel markiert
+    #[serde(flatten)]
+    pub entry: Entry,
+    /// War SponsorBlock dafür an (YouTube und mindestens eine Kategorie)?
+    pub sponsorblock: bool,
+    /// Tatsächlich geschaute Sekunden
+    pub watched: f64,
+    /// Geladene Bytes, aus der Geschwindigkeit hochgerechnet
+    pub bytes: f64,
+}
+
+impl Stream {
+    /// Jedes Segment zählt einmal, auch wenn man zurückspult und es erneut übersprungen wird
+    pub fn add_segment(&mut self, seg: Segment) {
+        match self.entry.segments.iter_mut().find(|s| s.category == seg.category && (s.end - seg.end).abs() < 0.5) {
+            Some(old) => {
+                old.start = if old.action == seg.action { old.start.min(seg.start) } else { seg.start };
+                old.action = seg.action;
+            }
+            None => self.entry.segments.push(seg),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -167,6 +196,8 @@ pub struct Summary {
     pub segments: usize,
     /// Tatsächlich herausgeschnitten
     pub removed: f64,
+    /// Beim Streamen übersprungen
+    pub skipped: f64,
     /// Als Kapitel markiert (überspringbar)
     pub marked: f64,
     /// Originallänge aller Videos
@@ -179,7 +210,7 @@ pub struct Summary {
 
 impl Summary {
     pub fn sponsor_total(&self) -> f64 {
-        self.removed + self.marked
+        self.removed + self.skipped + self.marked
     }
     pub fn share(&self) -> f64 {
         if self.total_duration > 0.0 { self.sponsor_total() / self.total_duration } else { 0.0 }
@@ -223,6 +254,25 @@ impl Stats {
         self.entries.push(entry);
     }
 
+    /// Statistik-Eintrag eines gestreamten Videos, bei Bedarf neu
+    pub fn stream(&mut self, url: &str, sponsorblock: bool) -> &mut Stream {
+        let id = crate::subs::video_key(url);
+        let i = self.streams.iter().position(|s| s.entry.id == id).unwrap_or_else(|| {
+            let entry = Entry { timestamp: now(), id, title: String::new(), url: url.to_string(), mode: None, duration: 0.0, segments: vec![] };
+            self.streams.push(Stream { entry, sponsorblock: false, watched: 0.0, bytes: 0.0 });
+            self.streams.len() - 1
+        });
+        let s = &mut self.streams[i];
+        s.sponsorblock |= sponsorblock;
+        s.entry.timestamp = now();
+        s
+    }
+
+    /// Alle SponsorBlock-Einträge; `true` = gestreamt
+    pub fn sponsor_entries(&self) -> impl Iterator<Item = (&Entry, bool)> {
+        self.entries.iter().map(|e| (e, false)).chain(self.streams.iter().filter(|s| s.sponsorblock).map(|s| (&s.entry, true)))
+    }
+
     pub fn download_summary(&self) -> DownloadSummary {
         let mut d = DownloadSummary { count: self.downloads.len(), ..Default::default() };
         let month_ago = now().saturating_sub(30 * 24 * 3600);
@@ -247,17 +297,18 @@ impl Stats {
     }
 
     pub fn summary(&self) -> Summary {
-        let mut s = Summary { videos: self.entries.len(), ..Default::default() };
+        let mut s = Summary::default();
         let mut cats: BTreeMap<String, f64> = BTreeMap::new();
         let month_ago = now().saturating_sub(30 * 24 * 3600);
-        for e in &self.entries {
+        for (e, streamed) in self.sponsor_entries() {
+            s.videos += 1;
             let (removed, marked) = (e.seconds(SbAction::Remove), e.seconds(SbAction::Mark));
             if !e.segments.is_empty() {
                 s.videos_with_segments += 1;
             }
             s.segments += e.segments.len();
             s.total_duration += e.duration;
-            s.removed += removed;
+            *if streamed { &mut s.skipped } else { &mut s.removed } += removed;
             s.marked += marked;
             if e.timestamp >= month_ago {
                 s.last_30_days += removed + marked;
@@ -271,10 +322,10 @@ impl Stats {
         s
     }
 
-    /// Die letzten Videos mit Segmenten, neueste zuerst.
-    pub fn recent(&self, n: usize) -> Vec<&Entry> {
-        let mut v: Vec<&Entry> = self.entries.iter().filter(|e| !e.segments.is_empty()).collect();
-        v.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    /// Die letzten Videos mit Segmenten, neueste zuerst; `true` = gestreamt
+    pub fn recent(&self, n: usize) -> Vec<(&Entry, bool)> {
+        let mut v: Vec<(&Entry, bool)> = self.sponsor_entries().filter(|(e, _)| !e.segments.is_empty()).collect();
+        v.sort_by(|a, b| b.0.timestamp.cmp(&a.0.timestamp));
         v.truncate(n);
         v
     }
@@ -352,6 +403,24 @@ mod tests {
             "intro" | "poi_highlight" => SbAction::Mark,
             _ => SbAction::Ignore,
         }
+    }
+
+    #[test]
+    fn streams_count_skipped_segments_once() {
+        let mut st = Stats::default();
+        let seg = |start, action| Segment { category: "sponsor".into(), start, end: 40.0, action: Some(action) };
+        let s = st.stream("https://youtu.be/dQw4w9WgXcQ", true);
+        s.entry.duration = 100.0;
+        s.add_segment(seg(20.0, SbAction::Remove));
+        // Weiterschauen über den anderen Link, Segment noch einmal (später) erwischt
+        st.stream("https://www.youtube.com/watch?v=dQw4w9WgXcQ", true).add_segment(seg(30.0, SbAction::Remove));
+        st.stream("https://vimeo.com/1", false);
+        let sum = st.summary();
+        assert_eq!((st.streams.len(), sum.videos, sum.segments), (2, 1, 1));
+        assert_eq!((sum.skipped, sum.removed, sum.sponsor_total()), (20.0, 0.0, 20.0));
+        assert!(st.recent(5)[0].1);
+        let back: Stats = serde_json::from_str(&serde_json::to_string(&st).unwrap()).unwrap();
+        assert_eq!(back.streams, st.streams);
     }
 
     #[test]

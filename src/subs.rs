@@ -13,6 +13,65 @@ pub struct Subscription {
     /// Abgefragter Link (bei YouTube-Kanälen mit /videos)
     pub url: String,
     pub name: String,
+    /// YouTube-Kanal-ID (UC…): erkennt denselben Kanal trotz anderer Schreibweise
+    #[serde(default)]
+    pub channel_id: Option<String>,
+    /// Videos mit diesen Wörtern im Titel ausblenden (mit Komma getrennt)
+    #[serde(default)]
+    pub hide_words: String,
+}
+
+/// Eintrag der Merkliste "Später ansehen"
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Later {
+    pub url: String,
+    pub title: Option<String>,
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
+    pub duration: Option<f64>,
+}
+
+/// Was in den Abos nicht auftaucht
+#[derive(Debug, Clone, Default)]
+pub struct Hide {
+    members: bool,
+    words: Vec<String>,
+    per_sub: std::collections::HashMap<String, Vec<String>>,
+}
+
+impl Hide {
+    pub fn new(members: bool, words: &str, subs: &[Subscription]) -> Self {
+        let per_sub = subs.iter().filter(|s| !s.hide_words.is_empty()).map(|s| (s.url.clone(), split_words(&s.hide_words))).collect();
+        Self { members, words: split_words(words), per_sub }
+    }
+
+    pub fn hides(&self, i: &FeedItem) -> bool {
+        (self.members && i.members_only) || self.word_hit(i)
+    }
+
+    /// Wegen eines Stichworts ausgeblendet?
+    pub fn word_hit(&self, i: &FeedItem) -> bool {
+        let own = self.per_sub.get(&i.sub_url);
+        if self.words.is_empty() && own.is_none() {
+            return false;
+        }
+        let title = i.title.to_lowercase();
+        self.words.iter().chain(own.into_iter().flatten()).any(|w| title.contains(w))
+    }
+}
+
+fn split_words(s: &str) -> Vec<String> {
+    s.split(',').map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect()
+}
+
+/// Suche: alle Wörter müssen in Titel oder Kanal vorkommen
+pub fn matches_search(i: &FeedItem, search: &str) -> bool {
+    if search.trim().is_empty() {
+        return true;
+    }
+    let text = format!("{} {}", i.title, i.channel).to_lowercase();
+    search.to_lowercase().split_whitespace().all(|w| text.contains(w))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -73,6 +132,9 @@ pub struct Subs {
     /// Titel angefangener Videos, die in keinem Abo stehen (z. B. per Link gestreamt)
     #[serde(default)]
     pub titles: std::collections::BTreeMap<String, String>,
+    /// Merkliste "Später ansehen", zuletzt gemerkte unten
+    #[serde(default)]
+    pub later: Vec<Later>,
 }
 
 /// Bis wohin ein angefangenes Video lief (Sekunden)
@@ -106,7 +168,12 @@ impl Subs {
     }
 
     pub fn load() -> Self {
-        std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        let mut s: Self = std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        // Gesehenes bleibt bis zum nächsten Start gemerkt, damit "Rückgängig" funktioniert
+        let watched = std::mem::take(&mut s.watched);
+        s.later.retain(|l| !watched.contains(&video_key(&l.url)));
+        s.watched = watched;
+        s
     }
 
     pub fn save(&self) {
@@ -164,13 +231,13 @@ impl Subs {
         self.items.sort_by(|a, b| b.time().cmp(&a.time()).then(a.sub_url.cmp(&b.sub_url)).then(a.rank.cmp(&b.rank)));
     }
 
-    /// Videos der Abo-Liste, auf Wunsch ohne die nur für Kanalmitglieder
-    pub fn shown(&self, hide_members: bool) -> impl Iterator<Item = &FeedItem> {
-        self.items.iter().filter(move |i| !(hide_members && i.members_only))
+    /// Videos der Abo-Liste ohne Ausgeblendetes (Mitglieder-Videos, Stichwörter)
+    pub fn shown<'a>(&'a self, hide: &'a Hide) -> impl Iterator<Item = &'a FeedItem> {
+        self.items.iter().filter(|i| !hide.hides(i))
     }
 
-    pub fn new_count(&self, hide_members: bool) -> usize {
-        self.shown(hide_members).filter(|i| i.is_new).count()
+    pub fn new_count(&self, hide: &Hide) -> usize {
+        self.shown(hide).filter(|i| i.is_new).count()
     }
 
     /// Nach dem Besuch des Abos-Tabs: alles gesehen
@@ -248,14 +315,8 @@ impl Subs {
         self.progress(url).map(|p| (p.pos - REWIND).max(0.0))
     }
 
-    /// Alle Videos (oder nur die eines Abos) als gesehen markieren.
-    /// Liefert, was sich geändert hat, für `undo_watched`.
-    pub fn mark_all_watched(&mut self, sub_url: Option<&str>, hide_members: bool) -> Vec<(String, Option<Progress>)> {
-        let urls: Vec<String> = self
-            .shown(hide_members)
-            .filter(|i| !i.watched && sub_url.is_none_or(|s| i.sub_url == s))
-            .map(|i| i.url.clone())
-            .collect();
+    /// Diese Videos als gesehen markieren. Liefert, was sich geändert hat, für `undo_watched`.
+    pub fn mark_all_watched(&mut self, urls: Vec<String>) -> Vec<(String, Option<Progress>)> {
         let mut undo = vec![];
         for url in urls {
             let progress = self.progress(&url);
@@ -276,6 +337,47 @@ impl Subs {
         }
     }
 
+    /// Merkliste ohne schon Gesehenes
+    pub fn later(&self) -> impl Iterator<Item = &Later> {
+        self.later.iter().filter(|l| !self.is_watched(&l.url))
+    }
+
+    pub fn is_later(&self, url: &str) -> bool {
+        let key = video_key(url);
+        self.later().any(|l| video_key(&l.url) == key)
+    }
+
+    /// Auf die Merkliste setzen; ein gesehenes Video gilt damit wieder als ungesehen
+    pub fn add_later(&mut self, entry: Later) {
+        self.remove_later(&entry.url);
+        if self.is_watched(&entry.url) {
+            self.set_watched(&entry.url, false);
+        }
+        self.later.push(entry);
+    }
+
+    pub fn remove_later(&mut self, url: &str) {
+        let key = video_key(url);
+        self.later.retain(|l| video_key(&l.url) != key);
+    }
+
+    /// Gibt es das Abo schon (auch unter anderem Link)?
+    pub fn has_sub(&self, url: &str, channel_id: Option<&str>) -> bool {
+        let id = channel_id.or_else(|| channel_id_in(url));
+        self.subs.iter().any(|s| s.url == url || (id.is_some() && (s.channel_id.as_deref() == id || channel_id_in(&s.url) == id)))
+    }
+
+    /// Neue Abos aus einer Liste übernehmen; liefert die Anzahl
+    pub fn import(&mut self, list: Vec<Subscription>) -> usize {
+        let before = self.subs.len();
+        for s in list {
+            if !self.has_sub(&s.url, s.channel_id.as_deref()) {
+                self.subs.push(s);
+            }
+        }
+        self.subs.len() - before
+    }
+
     pub fn mark_downloaded(&mut self, url: &str) -> bool {
         let key = video_key(url);
         let mut changed = self.downloaded.insert(key.clone());
@@ -290,6 +392,73 @@ impl Subs {
 /// Dasselbe Video trotz anderer Schreibweise (youtu.be, &t=…, Shorts) erkennen
 pub fn video_key(url: &str) -> String {
     youtube_id(url).map_or_else(|| url.to_string(), |id| format!("https://www.youtube.com/watch?v={id}"))
+}
+
+/// Kanal-ID aus einem Link wie youtube.com/channel/UC…
+fn channel_id_in(url: &str) -> Option<&str> {
+    let id = url.split_once("youtube.com/channel/")?.1.split(['/', '?', '#']).next()?;
+    is_channel_id(id).then_some(id)
+}
+
+fn is_channel_id(s: &str) -> bool {
+    s.len() == 24 && s.starts_with("UC") && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Abos als CSV, gleich aufgebaut wie bei Google Takeout – so lesen es auch andere Programme
+pub fn to_csv(subs: &[Subscription]) -> String {
+    let field = |s: &str| if s.contains(['"', ',', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() };
+    let mut out = String::from("Channel Id,Channel Url,Channel Title\n");
+    for s in subs {
+        let id = s.channel_id.as_deref().or_else(|| channel_id_in(&s.url)).unwrap_or_default();
+        out += &format!("{},{},{}\n", field(id), field(&s.url), field(&s.name));
+    }
+    out
+}
+
+/// Liest den eigenen Export und die Abo-Liste aus Google Takeout (Spaltennamen je nach Sprache
+/// verschieden, deshalb zählt nur der Inhalt: Link, Kanal-ID, Name).
+pub fn parse_csv(text: &str) -> Vec<Subscription> {
+    csv_rows(text.trim_start_matches('\u{feff}'))
+        .into_iter()
+        .filter_map(|row| {
+            let id = row.iter().map(|f| f.trim()).find(|f| is_channel_id(f)).map(str::to_string);
+            let link = row.iter().map(|f| f.trim()).find(|f| f.starts_with("https://") || f.starts_with("http://"));
+            let url = match (link, &id) {
+                (Some(l), _) if l.contains(char::is_whitespace) => return None,
+                (Some(l), _) if crate::ytdlp::is_youtube(l) => normalize_url(&l.replacen("http://", "https://", 1)),
+                (Some(l), _) => normalize_url(l),
+                (None, Some(id)) => format!("https://www.youtube.com/channel/{id}/videos"),
+                (None, None) => return None,
+            };
+            let name = row.iter().map(|f| f.trim()).rfind(|f| !f.is_empty() && Some(*f) != link && Some(*f) != id.as_deref());
+            Some(Subscription { name: name.unwrap_or(&url).to_string(), channel_id: id.or_else(|| channel_id_in(&url).map(str::to_string)), url, hide_words: String::new() })
+        })
+        .collect()
+}
+
+fn csv_rows(text: &str) -> Vec<Vec<String>> {
+    let (mut rows, mut row, mut field, mut quoted) = (vec![], vec![], String::new(), false);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                field.push('"');
+                chars.next();
+            }
+            '"' if quoted => quoted = false,
+            '"' if field.is_empty() => quoted = true,
+            ',' if !quoted => row.push(std::mem::take(&mut field)),
+            '\n' if !quoted => {
+                row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut row));
+            }
+            '\r' if !quoted => {}
+            c => field.push(c),
+        }
+    }
+    row.push(field);
+    rows.push(row);
+    rows
 }
 
 /// YouTube-Kanal ohne Tab -> /videos (sonst kämen Shorts/Livestreams/Startseiten-Regale dazu)
@@ -347,6 +516,8 @@ struct FlatPlaylist {
     #[serde(default)]
     uploader: Option<String>,
     #[serde(default)]
+    channel_id: Option<String>,
+    #[serde(default)]
     entries: Vec<Option<FlatEntry>>,
 }
 
@@ -399,8 +570,45 @@ pub fn parse_flat(json: &str, sub_url: &str) -> Result<(String, Vec<FeedItem>), 
     Ok((name, items))
 }
 
+/// Antwort auf eine Abo-Abfrage
+pub struct Feed {
+    pub name: String,
+    pub channel_id: Option<String>,
+    pub items: Vec<FeedItem>,
+}
+
+/// Mehrere Abos gleichzeitig abfragen (höchstens 4), Reihenfolge bleibt
+pub fn fetch_many(ytdlp: &Path, urls: Vec<String>, cookies_browser: &str) -> Vec<(String, Result<Feed, String>)> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let out = std::sync::Mutex::new(vec![]);
+    std::thread::scope(|s| {
+        for _ in 0..urls.len().min(4) {
+            s.spawn(|| {
+                while let Some(url) = urls.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let res = fetch(ytdlp, url, cookies_browser);
+                    out.lock().unwrap().push((url.clone(), res));
+                }
+            });
+        }
+    });
+    out.into_inner().unwrap()
+}
+
+/// Titel, Kanal und Länge eines einzelnen Videos (für die Merkliste)
+pub fn fetch_info(ytdlp: &Path, url: &str, cookies_browser: &str) -> Option<(String, String, Option<f64>)> {
+    let mut cmd = Command::new(ytdlp);
+    cmd.args(["--no-warnings", "--no-playlist", "--playlist-items", "1", "--skip-download", "--print", "%(.{title,channel,uploader,duration})j"]);
+    if !cookies_browser.is_empty() {
+        cmd.args(["--cookies-from-browser", cookies_browser]);
+    }
+    let out = cmd.arg("--").arg(url).stdin(Stdio::null()).output().ok()?;
+    let v: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&out.stdout).lines().next()?).ok()?;
+    let channel = v["channel"].as_str().or(v["uploader"].as_str()).unwrap_or_default();
+    Some((v["title"].as_str()?.to_string(), channel.to_string(), v["duration"].as_f64()))
+}
+
 /// Fragt ein Abo per yt-dlp ab (blockierend, im Hintergrund aufrufen).
-pub fn fetch(ytdlp: &Path, sub_url: &str, cookies_browser: &str) -> Result<(String, Vec<FeedItem>), String> {
+pub fn fetch(ytdlp: &Path, sub_url: &str, cookies_browser: &str) -> Result<Feed, String> {
     let mut cmd = Command::new(ytdlp);
     cmd.args(["--flat-playlist", "-J", "--no-warnings", "--playlist-end", &PER_SUB.to_string()])
         .args(["--extractor-args", "youtubetab:approximate_date"]);
@@ -413,7 +621,10 @@ pub fn fetch(ytdlp: &Path, sub_url: &str, cookies_browser: &str) -> Result<(Stri
         let line = err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("yt-dlp-Fehler");
         return Err(line.trim_start_matches("ERROR:").trim().to_string());
     }
-    parse_flat(&String::from_utf8_lossy(&out.stdout), sub_url)
+    let json = String::from_utf8_lossy(&out.stdout);
+    let (name, items) = parse_flat(&json, sub_url)?;
+    let channel_id = serde_json::from_str::<FlatPlaylist>(&json).ok().and_then(|p| p.channel_id).filter(|_| sub_url.contains("/videos"));
+    Ok(Feed { name, channel_id, items })
 }
 
 // ------------------------------------------------------- Vorschaubilder ----
@@ -608,14 +819,14 @@ mod tests {
         let json = |a: &str| {
             format!(r#"{{"title":"K","entries":[{{"id":"vid00000009","url":"https://www.youtube.com/watch?v=vid00000009","title":"M","availability":{a}}}]}}"#)
         };
+        let hide = Hide::new(true, "", &[]);
         let mut s = Subs::default();
         s.merge("A", parse_flat(&json(r#""subscriber_only""#), "A").unwrap().1, true);
-        assert_eq!((s.shown(true).count(), s.shown(false).count()), (0, 1));
-        assert_eq!((s.new_count(true), s.new_count(false)), (0, 1));
-        assert!(s.mark_all_watched(None, true).is_empty(), "Ausgeblendetes bleibt ungesehen");
+        assert_eq!((s.shown(&hide).count(), s.shown(&Hide::default()).count()), (0, 1));
+        assert_eq!((s.new_count(&hide), s.new_count(&Hide::default())), (0, 1));
         s.clear_new();
         s.merge("A", parse_flat(&json("null"), "A").unwrap().1, true);
-        assert_eq!((s.items.len(), s.new_count(true)), (1, 1), "frei geworden = neu");
+        assert_eq!((s.items.len(), s.new_count(&hide)), (1, 1), "frei geworden = neu");
     }
 
     #[test]
@@ -680,6 +891,67 @@ mod tests {
         assert_eq!(s.progress(url), None);
     }
 
+    fn unwatched(s: &Subs, sub: &str) -> Vec<String> {
+        s.items.iter().filter(|i| !i.watched && i.sub_url == sub).map(|i| i.url.clone()).collect()
+    }
+
+    fn sub(url: &str, name: &str, id: Option<&str>) -> Subscription {
+        Subscription { url: url.into(), name: name.into(), channel_id: id.map(str::to_string), hide_words: String::new() }
+    }
+
+    const UC: &str = "UCabcdefghijklmnopqrstuv";
+
+    #[test]
+    fn csv_takeout_and_own_export() {
+        // Takeout, deutsch, mit Komma und Anführungszeichen im Namen
+        let takeout = format!("\u{feff}Kanal-ID,Kanal-URL,Kanaltitel\r\n{UC},http://www.youtube.com/channel/{UC},\"Meier, \"\"Max\"\"\"\r\n\r\n");
+        let list = parse_csv(&takeout);
+        assert_eq!(list, [sub(&format!("https://www.youtube.com/channel/{UC}/videos"), "Meier, \"Max\"", Some(UC))]);
+        // Eigener Export und zurück
+        let own = vec![sub("https://www.youtube.com/@test/videos", "Test, der", Some(UC)), sub("https://x.de/feed.xml", "Feed", None)];
+        assert_eq!(parse_csv(&to_csv(&own)), own);
+        assert!(parse_csv("PK\u{3}\u{4}irgendwas\nNur Text,ohne Link").is_empty());
+    }
+
+    #[test]
+    fn import_skips_known_channels() {
+        let mut s = Subs { subs: vec![sub("https://www.youtube.com/@test/videos", "Test", Some(UC))], ..Default::default() };
+        // Derselbe Kanal, einmal als /channel/UC…, dazu ein neuer doppelt
+        let n = s.import(vec![sub(&format!("https://www.youtube.com/channel/{UC}/videos"), "Test", None), sub("https://x/1", "Neu", None), sub("https://x/1", "Neu", None)]);
+        assert_eq!((n, s.subs.len()), (1, 2));
+        assert!(s.has_sub(&format!("https://www.youtube.com/channel/{UC}/videos"), None));
+    }
+
+    #[test]
+    fn words_hide_globally_or_per_channel() {
+        let mut s = Subs::default();
+        s.merge("A", parse_flat(YT, "A").unwrap().1, true);
+        s.merge("B", parse_flat(YT, "B").unwrap().1, true);
+        let count = |h: &Hide| s.shown(h).count();
+        assert_eq!(count(&Hide::new(false, " , ", &[])), 4);
+        assert_eq!(count(&Hide::new(false, "NEUES, xyz", &[])), 2);
+        let mut a = sub("A", "A", None);
+        a.hide_words = "älter".into();
+        assert_eq!(count(&Hide::new(false, "", &[a])), 3);
+        assert!(matches_search(&s.items[0], "neuestes TESTKANAL") && matches_search(&s.items[0], " "));
+        assert!(!matches_search(&s.items[0], "neuestes fehlt"));
+    }
+
+    #[test]
+    fn watch_later() {
+        let mut s = Subs::default();
+        let l = |u: &str| Later { url: u.into(), title: None, channel: String::new(), duration: None };
+        s.add_later(l("https://youtu.be/dQw4w9WgXcQ"));
+        s.add_later(l("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+        assert_eq!(s.later().count(), 1, "nicht doppelt");
+        s.set_watched("https://www.youtube.com/watch?v=dQw4w9WgXcQ", true);
+        assert!(!s.is_later("https://youtu.be/dQw4w9WgXcQ"), "gesehen = erledigt");
+        s.set_watched("https://www.youtube.com/watch?v=dQw4w9WgXcQ", false);
+        assert!(s.is_later("https://youtu.be/dQw4w9WgXcQ"), "Rückgängig");
+        s.remove_later("https://youtu.be/dQw4w9WgXcQ");
+        assert!(s.later.is_empty());
+    }
+
     #[test]
     fn mark_all_and_undo() {
         let mut s = Subs::default();
@@ -692,7 +964,7 @@ mod tests {
         if let Some(u) = &already {
             s.set_watched(u, true);
         }
-        let undo = s.mark_all_watched(Some("A"), true);
+        let undo = s.mark_all_watched(unwatched(&s, "A"));
         assert!(s.items.iter().filter(|i| i.sub_url == "A").all(|i| i.watched));
         assert!(!s.is_watched("http://x"), "anderes Abo bleibt");
         s.undo_watched(&undo);
@@ -701,7 +973,7 @@ mod tests {
         if let Some(u) = &already {
             assert!(s.is_watched(u), "vorher Gesehenes bleibt gesehen");
         }
-        s.mark_all_watched(None, true);
+        s.mark_all_watched(s.items.iter().map(|i| i.url.clone()).collect());
         assert!(s.items.iter().all(|i| i.watched));
     }
 
@@ -710,13 +982,13 @@ mod tests {
         let mut s = Subs::default();
         let (_, a) = parse_flat(YT, "A").unwrap();
         s.merge("A", a, false);
-        assert_eq!(s.new_count(true), 0, "erstes Abonnieren markiert nichts");
+        assert_eq!(s.new_count(&Hide::default()), 0, "erstes Abonnieren markiert nichts");
         let b = vec![FeedItem { id: "x".into(), url: "http://x".into(), title: "X".into(), channel: "A".into(), sub_url: "A".into(),
             timestamp: None, first_seen: 0, rank: 0, duration: None, thumb_url: None, downloaded: false, is_new: false, watched: false, members_only: false }];
         s.merge("A", b, true);
-        assert_eq!(s.new_count(true), 1);
+        assert_eq!(s.new_count(&Hide::default()), 1);
         assert!(s.clear_new());
-        assert_eq!(s.new_count(true), 0);
+        assert_eq!(s.new_count(&Hide::default()), 0);
     }
 
     #[test]

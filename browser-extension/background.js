@@ -12,6 +12,7 @@ const YOUTUBE_PAGES = [
 const MENU_ID = "hyp-send";
 
 // Ein einziger Eintrag – Qualität & Co. entscheidet Hyperbolic anhand seiner Einstellungen.
+// Auf einem Video lädt er, auf einem Kanal abonniert er.
 function createMenus() {
   browser.contextMenus.removeAll().then(() => {
     browser.contextMenus.create({
@@ -54,6 +55,31 @@ function videoUrl(raw) {
   return null;
 }
 
+/** Liefert den Link zum Kanal oder null. */
+function channelUrl(raw) {
+  if (!raw) return null;
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (u.hostname.replace(/^www\.|^m\./, "") !== "youtube.com") return null;
+  const m = u.pathname.match(/^\/(@[^/]+|(?:channel|c|user)\/[^/]+)/);
+  return m ? `https://www.youtube.com/${m[1]}` : null;
+}
+
+/** Was ist hier gemeint? Der angeklickte Link hat Vorrang vor der Seite. */
+function targetOf(...candidates) {
+  for (const raw of candidates) {
+    const video = videoUrl(raw);
+    if (video) return { url: video, action: "download" };
+    const channel = channelUrl(raw);
+    if (channel) return { url: channel, action: "subscribe" };
+  }
+  return null;
+}
+
 function notify(message) {
   browser.notifications.create({
     type: "basic",
@@ -67,8 +93,8 @@ function notify(message) {
  * Hyperbolic läuft nicht: per hyperbolic://-Link starten. Firefox fragt beim ersten Mal,
  * ob der Link mit Hyperbolic geöffnet werden darf ("Immer erlauben" anhaken).
  */
-async function launchApp(url, tab) {
-  const target = `hyperbolic://download?url=${encodeURIComponent(url)}`;
+async function launchApp({ url, action }, tab) {
+  const target = `hyperbolic://${action}?url=${encodeURIComponent(url)}`;
   try {
     // Im aktuellen Tab auslösen: die Seite bleibt stehen, Firefox zeigt nur die Rückfrage
     await browser.tabs.executeScript(tab.id, {
@@ -81,23 +107,24 @@ async function launchApp(url, tab) {
   notify("Hyperbolic wird gestartet … Falls Firefox fragt: Hyperbolic wählen und „Immer erlauben“ anhaken.");
 }
 
-async function send(url, tab) {
+async function send(target, tab) {
+  const { url, action } = target;
   try {
-    const res = await fetch(`${API}/download`, {
+    const res = await fetch(`${API}/${action}`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Hyperbolic": "1" },
       body: JSON.stringify({ url }),
     });
     const data = await res.json().catch(() => ({}));
     if (res.ok && data.ok) {
-      notify("Download gestartet");
+      notify(action === "subscribe" ? "Kanal wird in Hyperbolic abonniert" : "Download gestartet");
     } else {
       notify(`Hyperbolic hat abgelehnt: ${data.message || res.status}`);
     }
   } catch {
     // Keine Verbindung = Hyperbolic läuft nicht
     if (tab) {
-      await launchApp(url, tab);
+      await launchApp(target, tab);
     } else {
       notify("Hyperbolic läuft nicht. Bitte die App starten und erneut versuchen.");
     }
@@ -106,21 +133,20 @@ async function send(url, tab) {
 
 browser.contextMenus.onClicked.addListener((info, tab) => {
   if (info.menuItemId !== MENU_ID) return;
-  // Rechtsklick auf ein Vorschaubild/Link hat Vorrang vor der aktuellen Seite
-  const url = videoUrl(info.linkUrl) || videoUrl(info.pageUrl) || videoUrl(tab && tab.url);
-  if (!url) {
-    notify("Hier wurde kein YouTube-Video gefunden. Rechtsklick auf ein Video-Vorschaubild oder auf einer Videoseite.");
+  const target = targetOf(info.linkUrl, info.pageUrl, tab && tab.url);
+  if (!target) {
+    notify("Hier wurde weder ein YouTube-Video noch ein Kanal gefunden. Rechtsklick auf ein Vorschaubild, einen Kanalnamen oder die Seite selbst.");
     return;
   }
-  send(url, tab);
+  send(target, tab);
 });
 
 // Symbolleisten-Knopf: aktuelle Seite senden (funktioniert auch außerhalb von YouTube)
 browser.browserAction.onClicked.addListener((tab) => {
-  const url = videoUrl(tab.url) || tab.url;
-  if (!url || !/^https?:\/\//.test(url)) {
+  const target = targetOf(tab.url) || { url: tab.url, action: "download" };
+  if (!target.url || !/^https?:\/\//.test(target.url)) {
     notify("Diese Seite kann nicht heruntergeladen werden.");
     return;
   }
-  send(url, tab);
+  send(target, tab);
 });

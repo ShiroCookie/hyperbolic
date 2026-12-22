@@ -155,7 +155,7 @@ impl HyperApp {
     fn play_act(&self, url: &str, cx: &mut Context<Self>) -> Option<Act> {
         let file = match url.strip_prefix("file://") {
             Some(p) => Some(PathBuf::from(p)),
-            None => self.jobs.iter().rev().filter(|j| subs::video_key(&j.url) == subs::video_key(url)).find_map(|j| j.files.iter().find(|f| f.exists()).cloned()),
+            None => self.local_file(url),
         };
         let at = self.subs.progress(url).map(|p| fmt_eta(p.pos as u64));
         if let Some(f) = file {
@@ -188,6 +188,19 @@ impl HyperApp {
             });
         });
         Some(Act { icon: IconName::Download, tip: "Laden".into(), primary: false, run })
+    }
+
+    /// Merkliste "Später ansehen"
+    pub(crate) fn later_act(&self, url: &str, cx: &mut Context<Self>) -> Act {
+        let (this, link, on) = (cx.entity().downgrade(), url.to_string(), self.subs.is_later(url));
+        Act {
+            icon: if on { IconName::BookmarkCheck } else { IconName::Bookmark },
+            tip: if on { "Von der Merkliste nehmen" } else { "Später ansehen" }.into(),
+            primary: false,
+            run: Rc::new(move |_, cx| {
+                let _ = this.update(cx, |app, cx| app.toggle_later(&link, cx));
+            }),
+        }
     }
 
     fn eye_act(&self, url: &str, watched: bool, cx: &mut Context<Self>) -> Act {
@@ -225,6 +238,7 @@ impl HyperApp {
         }
         let mut acts: Vec<Act> = self.play_act(&item.url, cx).into_iter().collect();
         acts.extend(self.load_act(&item.url, cx));
+        acts.push(self.later_act(&item.url, cx));
         acts.push(self.eye_act(&item.url, item.watched, cx));
         Tile {
             title: item.title.clone(),
@@ -249,6 +263,7 @@ impl HyperApp {
                 .filter(|j| j.files.len() <= 1)
                 .and_then(|j| j.title.clone())
                 .or_else(|| self.subs.titles.get(&k).cloned())
+                .or_else(|| self.subs.later.iter().find(|l| subs::video_key(&l.url) == k).and_then(|l| l.title.clone()))
         })
     }
 
@@ -286,7 +301,33 @@ impl HyperApp {
         out
     }
 
-    fn act_button(id: (&'static str, usize), a: Act) -> Button {
+    /// Merkliste ohne Angefangenes, das steht schon unter "Weiterschauen"
+    fn later_open(&self) -> impl Iterator<Item = &subs::Later> {
+        self.subs.later().filter(|l| self.subs.progress(&l.url).is_none())
+    }
+
+    fn later_tiles(&self, cx: &mut Context<Self>) -> Vec<Tile> {
+        let entries: Vec<subs::Later> = self.later_open().cloned().collect();
+        entries
+            .into_iter()
+            .map(|l| {
+                let mut acts: Vec<Act> = self.play_act(&l.url, cx).into_iter().collect();
+                acts.extend(self.load_act(&l.url, cx));
+                acts.push(self.later_act(&l.url, cx));
+                Tile {
+                    title: l.title.unwrap_or_else(|| l.url.clone()),
+                    meta: l.channel,
+                    thumb: self.job_thumb(&l.url),
+                    duration: l.duration,
+                    status: self.loading_text(&l.url).or_else(|| self.local_file(&l.url).map(|_| "Geladen".into())),
+                    acts,
+                    ..Default::default()
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn act_button(id: (&'static str, usize), a: Act) -> Button {
         let run = a.run;
         Button::new(id).ghost().icon(a.icon).tooltip(a.tip).on_click(move |_, window, cx| run(window, cx))
     }
@@ -314,10 +355,43 @@ impl HyperApp {
             )
         });
 
+        let later = self.later_tiles(cx);
+        let later = (!later.is_empty()).then(|| {
+            let n = later.len();
+            v_flex()
+                .gap_4()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .child(div().text_lg().font_weight(FontWeight::BOLD).child("Später ansehen"))
+                        .when(n > 1 && player::mpv_available(), |d| {
+                            d.child(
+                                Button::new("later-all")
+                                    .small()
+                                    .icon(IconName::Play)
+                                    .label(format!("Alle {n} abspielen"))
+                                    .tooltip("Nacheinander in mpv; schon Geladenes von der Platte, der Rest als Stream")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let urls: Vec<String> = this.later_open().map(|l| l.url.clone()).collect();
+                                        this.stream(&urls.join(" "), this.cfg.quality, cx);
+                                    })),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .grid()
+                        .grid_cols(cols)
+                        .gap(px(TILE_GAP))
+                        .children(later.into_iter().enumerate().map(|(i, t)| self.render_tile(("later", i), t, cx))),
+                )
+        });
+
         // Neue zuerst, dann ungesehene; Angefangenes steht schon oben
-        let mut fresh: Vec<&subs::FeedItem> = self.subs.shown(self.cfg.subs_hide_members).filter(|i| !i.watched && self.subs.progress(&i.url).is_none()).collect();
+        let hide = self.hide();
+        let mut fresh: Vec<&subs::FeedItem> = self.subs.shown(&hide).filter(|i| !i.watched && self.subs.progress(&i.url).is_none()).collect();
         fresh.sort_by_key(|i| !i.is_new);
-        let new = self.subs.new_count(self.cfg.subs_hide_members);
+        let new = self.subs.new_count(&hide);
         let rows: Vec<AnyElement> = fresh
             .into_iter()
             .take(5)
@@ -340,6 +414,7 @@ impl HyperApp {
                     )
                     .children(self.play_act(&item.url, cx).map(|a| Self::act_button(("home-play", i), a)))
                     .children(self.load_act(&item.url, cx).map(|a| Self::act_button(("home-load", i), a)))
+                    .child(Self::act_button(("home-later", i), self.later_act(&item.url, cx)))
                     .into_any_element()
             })
             .collect();
@@ -361,7 +436,9 @@ impl HyperApp {
                 let id = job.id;
                 let mut left: Vec<String> = job.fraction.map(|f| format!("{:.0} %", f * 100.0)).into_iter().collect();
                 left.extend(job.speed.map(fmt_speed));
-                if job.state == JobState::Queued {
+                if job.paused.is_some() {
+                    left = vec!["Wartet auf freien Platz".into()];
+                } else if job.state == JobState::Queued {
                     left = vec!["Wartet…".into()];
                 } else if left.is_empty() || job.phase != "Lade herunter…" {
                     left.insert(0, job.phase.clone());
@@ -374,7 +451,7 @@ impl HyperApp {
                             .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::SEMIBOLD).child(job.title.clone().unwrap_or_else(|| job.url.clone())))
                             .child(Button::new(("home-cancel", id)).ghost().xsmall().icon(IconName::X).tooltip("Abbrechen").on_click(cx.listener(move |this, _, _, cx| this.cancel(id, cx)))),
                     )
-                    .child(Progress::new(("home-p", id)).value(job.fraction.unwrap_or(0.0) * 100.0).loading(job.fraction.is_none() && job.state == JobState::Running))
+                    .child(Progress::new(("home-p", id)).value(job.fraction.unwrap_or(0.0) * 100.0).loading(job.fraction.is_none() && job.state == JobState::Running && job.paused.is_none()))
                     .child(
                         h_flex()
                             .justify_between()
@@ -384,6 +461,7 @@ impl HyperApp {
                             .child(div().min_w_0().truncate().child(left.join(" · ")))
                             .children(job.eta.map(|e| div().flex_none().child(format!("noch {}", fmt_eta(e))))),
                     )
+                    .when(job.paused.is_some(), |d| d.child(h_flex().flex_wrap().gap_1().children(self.space_buttons(id, cx))))
                     .into_any_element()
             })
             .collect();
@@ -432,7 +510,7 @@ impl HyperApp {
                 .child(v_flex().gap_4().p_4().rounded_xl().bg(card).children(lines))
         });
 
-        let empty = watching.is_none() && feed.is_none() && downloads.is_none();
+        let empty = watching.is_none() && later.is_none() && feed.is_none() && downloads.is_none();
         let content = if empty {
             v_flex()
                 .flex_1()
@@ -456,6 +534,7 @@ impl HyperApp {
                         .pr_2()
                         .pb_6()
                         .children(watching)
+                        .children(later)
                         .map(|d| {
                             if stacked {
                                 d.children(downloads).children(feed)
@@ -471,6 +550,32 @@ impl HyperApp {
 
     // --------------------------------------------------------- mpv-Leiste ----
 
+    /// SponsorBlock für diesen Stream aktiv?
+    pub(crate) fn stream_sponsorblock(&self, url: &str) -> bool {
+        ytdlp::is_youtube(url) && [SbAction::Mark, SbAction::Remove].iter().any(|a| !self.cfg.sb_categories(*a).is_empty())
+    }
+
+    /// Gestreamtes in die Statistik: geschaute Zeit und Datenmenge seit der letzten Meldung
+    fn count_stream(&mut self, now: &player::Now) {
+        if !player::is_link(&now.file) {
+            return;
+        }
+        let url = self.playing_key(&now.file).unwrap_or_else(|| now.file.to_string_lossy().into_owned());
+        let sb = self.stream_sponsorblock(&url);
+        // Sprünge (Spulen, übersprungene Werbung) sind keine geschaute Zeit
+        let step = self.now.as_ref().filter(|o| o.file == now.file).map_or(0.0, |o| now.pos - o.pos);
+        let secs = self.now_at.replace(Instant::now()).map_or(0.0, |t| t.elapsed().as_secs_f64().min(2.0));
+        let title = real_title(&now.title, &now.file).then(|| now.title.clone()).or_else(|| self.known_title(&url));
+        let s = self.stats.stream(&url, sb);
+        if (0.0..3.0).contains(&step) {
+            s.watched += step;
+        }
+        s.bytes += now.speed * secs;
+        s.entry.duration = now.dur;
+        s.entry.title = title.unwrap_or_else(|| std::mem::take(&mut s.entry.title));
+        self.progress_dirty = true;
+    }
+
     pub(crate) fn on_now(&mut self, now: player::Now, cx: &mut Context<Self>) {
         if real_title(&now.title, &now.file)
             && let Some(key) = self.playing_key(&now.file)
@@ -478,6 +583,7 @@ impl HyperApp {
         {
             self.subs.set_title(&key, &now.title);
         }
+        self.count_stream(&now);
         // Nur neu zeichnen, wenn sich die Anzeige ändert (ganze Sekunde)
         let link = player::is_link(&now.file);
         let same = self.now.as_ref().is_some_and(|o| {

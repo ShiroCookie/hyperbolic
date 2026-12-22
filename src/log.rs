@@ -93,6 +93,12 @@ fn clock() -> String {
     format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
 }
 
+/// Hilft eine Anmeldung bei YouTube (Cookies aus dem Browser)?
+pub fn needs_login(error: &str) -> bool {
+    let e = error.to_lowercase();
+    e.contains("not a bot") || e.contains("confirm your age")
+}
+
 /// Häufige yt-dlp-Fehler kurz auf Deutsch; alles andere ohne "ERROR: [seite] id:" davor
 pub fn readable(error: &str) -> String {
     let e = error.to_lowercase();

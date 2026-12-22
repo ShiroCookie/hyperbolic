@@ -649,6 +649,17 @@ pub fn kill(pid: u32) {
         return;
     }
     let _ = Command::new("kill").args(["-s", "TERM", "--", &format!("-{pid}")]).status();
+    // Angehaltene Prozesse sehen das Ende erst, wenn sie weiterlaufen
+    pause(pid, false);
+}
+
+/// Hält einen Download an bzw. lässt ihn weiterlaufen (ganze Prozessgruppe).
+pub fn pause(pid: u32, stop: bool) {
+    if pid <= 1 {
+        return;
+    }
+    // SAFETY: nur ein Signal an die eigene Download-Gruppe
+    unsafe { libc::killpg(pid as libc::pid_t, if stop { libc::SIGSTOP } else { libc::SIGCONT }) };
 }
 
 #[cfg(test)]

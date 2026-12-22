@@ -1,5 +1,6 @@
 mod accent;
 mod activation;
+mod backup;
 mod config;
 mod home;
 mod launch;
@@ -27,6 +28,7 @@ use gpui_kit::component::theme::ActiveTheme;
 use gpui_kit::component::*;
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -66,7 +68,16 @@ impl JobState {
 }
 
 /// Gruppe "Protokoll" in den Einstellungen
-const LOG_TAB: usize = 5;
+/// Das System möchte, dass wir uns beenden (SIGTERM & Co.)
+static TERMINATE: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_terminate(_: libc::c_int) {
+    TERMINATE.store(true, Ordering::Relaxed);
+}
+
+const LOG_TAB: usize = 6;
+/// Videos je "Seite" in den Abos: alle auf einmal zu zeichnen wird bei vielen Kanälen zäh
+const SUBS_PAGE: usize = 60;
 /// So viele Zeilen zeigt die Ansicht; "Kopieren" nimmt alle
 const LOG_SHOWN: usize = 300;
 
@@ -79,6 +90,8 @@ struct Notice {
     file: Option<PathBuf>,
     /// Video-Link, um es beim Abspielen als gesehen zu merken
     url: String,
+    /// YouTube will eine Anmeldung: diesen Stream mit Firefox-Cookies neu starten
+    login_retry: Option<String>,
     /// Gerade als gesehen markierte Videos (für "Rückgängig")
     undo: Vec<(String, Option<subs::Progress>)>,
 }
@@ -91,12 +104,19 @@ fn media_key(url: &str, files: &[PathBuf], file: &Path) -> String {
 
 /// Reicht der Platz? Beim Zusammenführen (und beim Schneiden) liegt das Video kurz
 /// doppelt auf der Platte, deshalb zählt die Größe zweimal.
+fn space_need(size: u64, others: u64) -> u64 {
+    size.saturating_mul(2).saturating_add(others)
+}
+
 fn space_shortage(size: u64, others: u64, free: u64) -> Option<String> {
-    let need = size.saturating_mul(2).saturating_add(others);
+    let need = space_need(size, others);
     (need > free).then(|| {
         format!("Platz reicht evtl. nicht: braucht zeitweise ~{}, frei sind {}", stats::fmt_bytes(need), stats::fmt_bytes(free))
     })
 }
+
+/// So lange bleiben die Video-Links von YouTube sicher gültig; danach neu anfragen
+const MAX_PAUSE: Duration = Duration::from_secs(2 * 60 * 60);
 
 struct Job {
     id: usize,
@@ -117,6 +137,18 @@ struct Job {
     /// Erwartete Größe laut yt-dlp
     size: Option<u64>,
     space_warning: Option<String>,
+    /// Angehalten, bis genug Platz frei ist
+    paused: Option<Instant>,
+    /// "Trotzdem laden" gewählt
+    ignore_space: bool,
+}
+
+impl Job {
+    /// Was der laufende Download voraussichtlich noch an Platz braucht
+    fn space_left_to_use(&self) -> u64 {
+        let active = self.state == JobState::Running && self.paused.is_none();
+        self.size.filter(|_| active).map_or(0, |s| (s as f64 * (2.0 - self.fraction.unwrap_or(0.0) as f64)) as u64)
+    }
 }
 
 /// Eingabefelder und Auswahllisten. Sie gehören zu einem Fenster und werden neu
@@ -135,6 +167,11 @@ struct Ui {
     aria2_select: Choice,
     cookies_select: Choice,
     sub_input: Entity<InputState>,
+    /// Suche in den Abos
+    sub_search: Entity<InputState>,
+    /// Stichwörter für den gewählten Kanal / für alle
+    sub_words: Entity<InputState>,
+    hide_words: Entity<InputState>,
     accent_input: Entity<InputState>,
     _subs: Vec<Subscription>,
 }
@@ -145,12 +182,15 @@ impl Ui {
             InputState::new(window, cx).placeholder("Link einfügen – oder einfach Strg+V im Fenster")
         });
         let sub_input = cx.new(|cx| InputState::new(window, cx).placeholder("Kanal abonnieren – z. B. youtube.com/@kanalname"));
+        let sub_search = cx.new(|cx| InputState::new(window, cx).placeholder("Titel oder Kanal suchen"));
+        let sub_words = cx.new(|cx| InputState::new(window, cx).placeholder("Stichwörter mit Komma, z. B. Podcast, Livestream"));
         let accent_input = cx.new(|cx| InputState::new(window, cx).placeholder("#7c5cff").default_value(cfg.accent.clone()));
         let text = |v: String, ph: &'static str, window: &mut Window, cx: &mut Context<HyperApp>| {
             cx.new(|cx| InputState::new(window, cx).placeholder(ph).default_value(v))
         };
         let dir_input = text(cfg.output_dir.to_string_lossy().into(), "Zielordner", window, cx);
         let template_input = text(cfg.filename_template.clone(), "%(title)s [%(id)s].%(ext)s", window, cx);
+        let hide_words = text(cfg.subs_hide_words.clone(), "z. B. Podcast, Livestream", window, cx);
         let subs_input = text(cfg.sub_langs.clone(), "de,en", window, cx);
         let ytdlp_input = text(cfg.ytdlp_path.clone(), "leer = automatisch", window, cx);
 
@@ -179,6 +219,23 @@ impl Ui {
                 this.add_sub(window, cx);
             }
         }));
+        subs.push(cx.subscribe_in(&sub_search, window, |_, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        }));
+        subs.push(cx.subscribe_in(&sub_words, window, |this, input, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let v = input.read(cx).value().to_string();
+                if let Some(s) = this.subs.subs.iter_mut().find(|s| Some(&s.url) == this.sub_filter.as_ref())
+                    && s.hide_words != v
+                {
+                    s.hide_words = v;
+                    this.subs.save();
+                    cx.notify();
+                }
+            }
+        }));
         subs.push(cx.subscribe_in(&accent_input, window, |this, input, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::Change) {
                 let v = input.read(cx).value().to_string();
@@ -188,7 +245,8 @@ impl Ui {
             }
         }));
         // Texteingaben in den Einstellungen
-        let text_fields: [(&Entity<InputState>, fn(&mut Config, String)); 4] = [
+        let text_fields: [(&Entity<InputState>, fn(&mut Config, String)); 5] = [
+            (&hide_words, |c, v| c.subs_hide_words = v),
             (&dir_input, |c, v| c.output_dir = PathBuf::from(v)),
             (&template_input, |c, v| c.filename_template = v),
             (&subs_input, |c, v| c.sub_langs = v),
@@ -237,6 +295,9 @@ impl Ui {
             aria2_select,
             cookies_select,
             sub_input,
+            sub_search,
+            sub_words,
+            hide_words,
             accent_input,
             _subs: subs,
         }
@@ -275,6 +336,8 @@ struct HyperApp {
     playing: BTreeMap<PathBuf, String>,
     /// Gemerkte Stelle noch nicht auf der Platte / wann zuletzt gespeichert
     progress_dirty: bool,
+    /// Wann mpv sich zuletzt gemeldet hat
+    now_at: Option<Instant>,
     progress_saved: Instant,
     /// Fehlermeldung, falls die lokale Schnittstelle nicht starten konnte
     server_error: Option<String>,
@@ -297,6 +360,17 @@ struct HyperApp {
     /// Abfrage läuft (Aktualisieren oder neues Abo)
     subs_busy: bool,
     subs_error: Option<String>,
+    /// Die Abfrage scheiterte an der Anmeldung (Bot-Prüfung)
+    subs_login: bool,
+    /// Abfrage: (fertig, gesamt)
+    subs_progress: Option<(usize, usize)>,
+    /// Nach der laufenden Abfrage noch einmal (z. B. nach einem Import)
+    subs_again: bool,
+    /// Kanäle, die gerade abonniert werden
+    subscribing: Vec<String>,
+    /// AppImage auf der Platte, um Updates zu bemerken
+    app_file: Option<launch::AppFile>,
+    update_ready: bool,
     /// Vorschaubilder neu laden lassen (GPUI merkt sich Bilder pro Pfad)
     thumbs_epoch: u32,
     _subs_timer: Task<()>,
@@ -307,6 +381,8 @@ struct HyperApp {
     done_collapsed: bool,
     /// Abos: nur dieser Kanal (Abo-URL)
     sub_filter: Option<String>,
+    /// So viele Videos zeigt die Abo-Seite; mehr auf Knopfdruck
+    subs_limit: usize,
     /// Einblendung verschwindet nach ein paar Sekunden; Zähler erkennt neuere
     notice_epoch: u32,
     /// Fokus des Fensters selbst (für Strg+V außerhalb von Eingabefeldern)
@@ -384,7 +460,7 @@ fn fmt_eta(s: u64) -> String {
 }
 
 impl HyperApp {
-    fn new(initial_urls: Vec<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(initial_links: Vec<launch::Link>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let cfg = Config::load();
         let (tx, rx) = channel();
         let (browser_tx, browser_rx) = channel();
@@ -445,6 +521,7 @@ impl HyperApp {
             played_rx,
             playing: BTreeMap::new(),
             progress_dirty: false,
+            now_at: None,
             progress_saved: Instant::now(),
             server_error,
             integration: None,
@@ -460,12 +537,19 @@ impl HyperApp {
             subs: subs::Subs::load(),
             subs_busy: false,
             subs_error: None,
+            subs_login: false,
+            subs_progress: None,
+            subs_again: false,
+            subscribing: vec![],
+            app_file: launch::AppFile::current(),
+            update_ready: false,
             thumbs_epoch: 0,
             _subs_timer: subs_timer,
             free_space: free_space(&cfg_dir),
             poll_ticks: 0,
             done_collapsed: false,
             sub_filter: None,
+            subs_limit: SUBS_PAGE,
             notice_epoch: 0,
             focus: cx.focus_handle(),
             _poll: poll,
@@ -500,6 +584,8 @@ impl HyperApp {
                 finished_at: saved.finished_at,
                 size: None,
                 space_warning: None,
+                paused: None,
+                ignore_space: false,
             });
         }
         app.start_queued();
@@ -510,8 +596,12 @@ impl HyperApp {
 
         // Per hyperbolic://-Link oder mit Links als Argument gestartet
         let quality = app.cfg.quality;
-        for url in initial_urls {
-            app.add_urls(&url, quality, cx);
+        for link in initial_links {
+            if link.subscribe {
+                app.subscribe(&link.url, cx);
+            } else {
+                app.add_urls(&link.url, quality, cx);
+            }
         }
         cx.spawn(async move |this, cx| {
             let status = cx.background_executor().spawn(async { launch::install_desktop_integration() }).await;
@@ -528,6 +618,7 @@ impl HyperApp {
     fn attach_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.window = Some(window.window_handle());
         window.focus(&self.focus, cx);
+        self.sync_sub_words(window, cx);
         self.ui._subs.push(cx.observe_window_appearance(window, |this, window, cx| {
             if this.cfg.design == Design::System {
                 accent::apply_design(this.cfg.design, &this.cfg.accent, cx);
@@ -643,7 +734,7 @@ impl HyperApp {
             }
             (_, n) => format!("{n} Downloads aktiv"),
         };
-        match self.subs.new_count(self.cfg.subs_hide_members) {
+        match self.subs.new_count(&self.hide()) {
             0 => text,
             1 => text + " · 1 neues Video",
             n => text + &format!(" · {n} neue Videos"),
@@ -770,6 +861,8 @@ impl HyperApp {
                 finished_at: None,
                 size: None,
                 space_warning: None,
+                paused: None,
+                ignore_space: false,
             });
             self.next_id += 1;
             n += 1;
@@ -796,12 +889,52 @@ impl HyperApp {
     }
 
     fn start_queued(&mut self) {
+        // Wartet einer auf Platz, würden weitere die RAM-Disk nur noch voller machen
+        if self.jobs.iter().any(|j| j.paused.is_some()) {
+            return;
+        }
         let running = self.jobs.iter().filter(|j| j.state == JobState::Running).count();
         let free = self.cfg.max_parallel.max(1).saturating_sub(running);
         let ids: Vec<usize> = self.jobs.iter().filter(|j| j.state == JobState::Queued).take(free).map(|j| j.id).collect();
         for id in ids {
             self.start_job(id);
         }
+    }
+
+    /// Angehaltenen Download weiterlaufen lassen, sobald genug Platz ist
+    fn check_space(&mut self, cx: &mut Context<Self>) {
+        let Some(job) = self.jobs.iter().find(|j| j.paused.is_some()) else { return };
+        let (id, size) = (job.id, job.size.unwrap_or(0));
+        let others: u64 = self.jobs.iter().map(Job::space_left_to_use).sum();
+        if self.free_space.is_none_or(|(free, ..)| space_need(size, others) <= free) {
+            self.unpause(id, cx);
+        } else if job.paused.is_some_and(|t| t.elapsed() > MAX_PAUSE) {
+            // Die Links sind bald abgelaufen: frisch anfragen (neue ID, damit das Ende des alten Prozesses nicht zählt)
+            let new_id = self.next_id;
+            self.next_id += 1;
+            if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+                if let Some(pid) = job.pid.take() {
+                    ytdlp::kill(pid);
+                }
+                job.id = new_id;
+                job.paused = None;
+                job.state = JobState::Queued;
+            }
+            self.start_job(new_id);
+        }
+    }
+
+    fn unpause(&mut self, id: usize, cx: &mut Context<Self>) {
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id)
+            && job.paused.take().is_some()
+        {
+            job.space_warning = None;
+            if let Some(pid) = job.pid {
+                ytdlp::pause(pid, false);
+            }
+        }
+        self.start_queued();
+        cx.notify();
     }
 
     fn start_job(&mut self, id: usize) {
@@ -843,6 +976,11 @@ impl HyperApp {
                 self.free_space = fs;
                 cx.notify();
             }
+            self.check_space(cx);
+            if self.poll_ticks % 200 == 0 && !self.update_ready && self.app_file.as_mut().is_some_and(launch::AppFile::replaced) {
+                self.update_ready = true;
+                cx.notify();
+            }
             let tip = self.tray_tooltip();
             if let Some(t) = &mut self.tray {
                 t.set_tooltip(tip);
@@ -851,8 +989,15 @@ impl HyperApp {
         while let Ok(ev) = self.played_rx.try_recv() {
             self.on_playback(ev, cx);
         }
-        if self.progress_dirty && self.progress_saved.elapsed() > Duration::from_secs(10) {
+        // Selten schreiben schont die SSD; beim Schließen von mpv oder Hyperbolic wird immer gespeichert
+        if self.progress_dirty && self.cfg.save_minutes > 0 && self.progress_saved.elapsed() > Duration::from_secs(self.cfg.save_minutes * 60) {
             self.save_progress();
+        }
+        // Herunterfahren oder Abmelden: erst speichern, dann gehen
+        if TERMINATE.load(Ordering::Relaxed) {
+            self.stop_for_quit();
+            cx.quit();
+            return;
         }
         while let Ok((action, token)) = self.tray_rx.try_recv() {
             self.on_tray(action, token, cx);
@@ -860,6 +1005,10 @@ impl HyperApp {
         while let Ok(req) = self.browser_rx.try_recv() {
             if req.url.is_empty() {
                 self.on_tray(tray::Action::Show, req.token, cx);
+                continue;
+            }
+            if req.subscribe {
+                self.subscribe(&req.url, cx);
                 continue;
             }
             let quality = req.quality.unwrap_or(self.cfg.quality);
@@ -873,8 +1022,8 @@ impl HyperApp {
             let others: u64 = self
                 .jobs
                 .iter()
-                .filter(|j| j.id != id && j.state == JobState::Running)
-                .filter_map(|j| j.size.map(|s| (s as f64 * (2.0 - j.fraction.unwrap_or(0.0) as f64)) as u64))
+                .filter(|j| j.id != id)
+                .map(Job::space_left_to_use)
                 .sum();
             let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) else { continue };
             match ev {
@@ -892,8 +1041,20 @@ impl HyperApp {
                 }
                 Event::Size(size) => {
                     job.size = Some(size);
-                    job.space_warning = free_space(&self.cfg.output_dir).and_then(|(free, ..)| space_shortage(size, others, free));
-                    if let Some(w) = &job.space_warning
+                    let space = free_space(&self.cfg.output_dir);
+                    job.space_warning = space.and_then(|(free, ..)| space_shortage(size, others, free));
+                    // Anhalten hilft nur, wenn das Video überhaupt hineinpassen kann
+                    let fits = space.is_some_and(|(_, total, _)| space_need(size, 0) <= total);
+                    if let (Some(w), Some(pid), true) = (&job.space_warning, job.pid, self.cfg.wait_for_space && fits && !job.ignore_space) {
+                        ytdlp::pause(pid, true);
+                        job.paused = Some(Instant::now());
+                        job.speed = None;
+                        job.eta = None;
+                        log::push(log::Level::Warn, "Hyperbolic", &format!("Wartet auf Platz: {} – {w}", job.url));
+                        if self.cfg.notifications {
+                            notify::waiting_for_space(job.title.as_deref().unwrap_or(&job.url), w);
+                        }
+                    } else if let Some(w) = &job.space_warning
                         && self.cfg.notifications
                     {
                         notify::low_space(job.title.as_deref().unwrap_or(&job.url), w);
@@ -907,6 +1068,7 @@ impl HyperApp {
                 Event::Finished(res) => {
                     job.pid = None;
                     job.space_warning = None;
+                    job.paused = None;
                     if job.state != JobState::Cancelled {
                         match res {
                             Ok(infos) => {
@@ -992,15 +1154,19 @@ impl HyperApp {
         };
         let requests: Vec<player::Request> = links
             .iter()
-            .map(|url| player::Request {
-                file: PathBuf::from(url),
-                key: url.clone(),
-                start: self.subs.resume_at(url),
-                use_mpv: true,
-                stream: Some(ytdlp::stream_options(&self.cfg, quality)),
-                title: self.subs.items.iter().find(|i| &i.url == url).map(|i| i.title.clone()),
-                ytdlp: Some(bin.clone()),
-                tx: self.played_tx.clone(),
+            .map(|url| match self.local_file(url) {
+                // Schon geladen: die Datei nehmen (nur bei mehreren, ein einzelner Link wird bewusst gestreamt)
+                Some(f) if links.len() > 1 => self.play_request(url, &f),
+                _ => player::Request {
+                    file: PathBuf::from(url),
+                    key: url.clone(),
+                    start: self.subs.resume_at(url),
+                    use_mpv: true,
+                    stream: Some(ytdlp::stream_options(&self.cfg, quality)),
+                    title: self.known_title(url),
+                    ytdlp: Some(bin.clone()),
+                    tx: self.played_tx.clone(),
+                },
             })
             .collect();
         if requests.is_empty() {
@@ -1056,14 +1222,20 @@ impl HyperApp {
                 }
             }
             Playback::Now(now) => return self.on_now(now, cx),
+            Playback::Segment { file, segment } => {
+                let url = self.playing_key(&file).unwrap_or_else(|| file.to_string_lossy().into_owned());
+                let sb = self.stream_sponsorblock(&url);
+                self.stats.stream(&url, sb).add_segment(segment);
+                self.progress_dirty = true;
+            }
             Playback::Finished { file } => {
                 let Some(key) = self.playing_key(&file) else { return };
                 self.subs.set_watched(&key, true);
-                self.save_progress();
+                self.progress_dirty = true;
             }
             Playback::Left { file, finished } => {
                 self.playing.remove(&file);
-                self.save_progress();
+                self.progress_dirty = true;
                 if finished && self.cfg.delete_watched {
                     self.delete_files(&[file], cx);
                 }
@@ -1075,12 +1247,17 @@ impl HyperApp {
                 let Some(key) = self.playing.remove(&file) else { return };
                 let name = self.known_title(&key).unwrap_or_else(|| file.to_string_lossy().into_owned());
                 log::push(log::Level::Error, "Hyperbolic", &format!("Abspielen fehlgeschlagen: {name} ({key})"));
+                let login_retry = (self.can_use_login() && log::needs_login(&error) && player::is_link(&file)).then(|| key.clone());
                 let error = if error.is_empty() { "mpv konnte das Video nicht öffnen".to_string() } else { log::readable(&error) };
-                self.show_error(format!("{name}: {error}"), cx);
+                self.show_notice(Notice { text: format!("{name}: {error}"), error: true, login_retry, ..Default::default() }, cx);
             }
             Playback::Closed => {
                 self.playing.clear();
                 self.now = None;
+                self.now_at = None;
+                if self.progress_dirty {
+                    self.save_progress();
+                }
             }
         }
         cx.notify();
@@ -1088,6 +1265,9 @@ impl HyperApp {
 
     fn save_progress(&mut self) {
         self.subs.save();
+        if !self.stats.streams.is_empty() {
+            self.stats.save();
+        }
         self.progress_dirty = false;
         self.progress_saved = Instant::now();
     }
@@ -1244,6 +1424,7 @@ impl HyperApp {
             if let Some(pid) = job.pid {
                 ytdlp::kill(pid);
             }
+            job.paused = None;
             if matches!(job.state, JobState::Queued | JobState::Running) {
                 job.state = JobState::Cancelled;
             }
@@ -1289,7 +1470,7 @@ impl HyperApp {
 
     /// Steht der Cursor gerade in einem Eingabefeld? Dann gehört Strg+V dem Feld.
     fn input_focused(&self, window: &Window, cx: &App) -> bool {
-        [&self.ui.url_input, &self.ui.sub_input, &self.ui.accent_input, &self.ui.dir_input, &self.ui.template_input, &self.ui.subs_input, &self.ui.ytdlp_input]
+        [&self.ui.url_input, &self.ui.sub_input, &self.ui.sub_search, &self.ui.sub_words, &self.ui.hide_words, &self.ui.accent_input, &self.ui.dir_input, &self.ui.template_input, &self.ui.subs_input, &self.ui.ytdlp_input]
             .iter()
             .any(|i| i.read(cx).focus_handle(cx).contains_focused(window, cx))
     }
@@ -1331,6 +1512,230 @@ impl HyperApp {
         })
         .detach();
         cx.notify();
+    }
+
+    // ------------------------------------------------------- Kleine Helfer ----
+
+    /// Was in den Abos ausgeblendet wird
+    fn hide(&self) -> subs::Hide {
+        subs::Hide::new(self.cfg.subs_hide_members, &self.cfg.subs_hide_words, &self.subs.subs)
+    }
+
+    /// Eingabefeld mit den Stichwörtern des gewählten Kanals füllen
+    fn sync_sub_words(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let words = self.subs.subs.iter().find(|s| Some(&s.url) == self.sub_filter.as_ref()).map(|s| s.hide_words.clone()).unwrap_or_default();
+        self.ui.sub_words.update(cx, |s, cx| s.set_value(words, window, cx));
+    }
+
+    /// Noch keine Browser-Cookies eingestellt?
+    fn can_use_login(&self) -> bool {
+        self.cfg.cookies_browser.is_empty()
+    }
+
+    /// Firefox-Cookies für YouTube einschalten
+    fn use_firefox_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cfg.cookies_browser = "firefox".into();
+        self.cfg.save();
+        let row = index_of(&COOKIE_BROWSERS, &"firefox");
+        self.ui.cookies_select.update(cx, |s, cx| s.set_selected_index(Some(IndexPath::new(row)), window, cx));
+        cx.notify();
+    }
+
+    fn login_button(id: impl Into<ElementId>) -> Button {
+        Button::new(id)
+            .small()
+            .icon(IconName::KeyRound)
+            .label("Firefox-Anmeldung nutzen")
+            .tooltip("Vorher in Firefox bei YouTube anmelden. Alles läuft dann über dieses Konto; bei sehr vielen Downloads kann YouTube es sperren")
+    }
+
+    /// Vorhandene Datei zu einem Link
+    fn local_file(&self, url: &str) -> Option<PathBuf> {
+        let key = subs::video_key(url);
+        self.jobs.iter().rev().filter(|j| subs::video_key(&j.url) == key).find_map(|j| j.files.iter().find(|f| f.exists()).cloned())
+    }
+
+    /// Auf die Merkliste "Später ansehen" setzen bzw. wieder herunternehmen
+    fn toggle_later(&mut self, url: &str, cx: &mut Context<Self>) {
+        if self.subs.is_later(url) {
+            self.subs.remove_later(url);
+            self.subs.save();
+            cx.notify();
+            return;
+        }
+        let item = self.subs.item(url);
+        let entry = subs::Later {
+            url: url.to_string(),
+            title: self.known_title(url),
+            channel: item.map(|i| i.channel.clone()).unwrap_or_default(),
+            duration: item.and_then(|i| i.duration),
+        };
+        let unknown = entry.title.is_none();
+        self.subs.add_later(entry);
+        self.subs.save();
+        self.fetch_job_thumb(url, cx);
+        if unknown && let Some((bin, _)) = ytdlp::resolve(&self.cfg) {
+            let (link, cookies) = (url.to_string(), self.cfg.cookies_browser.clone());
+            cx.spawn(async move |this, cx| {
+                let fetch_url = link.clone();
+                let info = cx.background_executor().spawn(async move { subs::fetch_info(&bin, &fetch_url, &cookies) }).await;
+                let _ = this.update(cx, |app, cx| {
+                    if let Some((title, channel, duration)) = info
+                        && let Some(l) = app.subs.later.iter_mut().find(|l| l.url == link)
+                    {
+                        (l.title, l.channel, l.duration) = (Some(title), channel, duration);
+                        app.subs.save();
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn later_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.ui.url_input.read(cx).value().to_string();
+        let links: Vec<String> = text.split_whitespace().filter(|u| player::is_link(Path::new(u))).map(str::to_string).collect();
+        if links.is_empty() {
+            return;
+        }
+        for url in &links {
+            if !self.subs.is_later(url) {
+                self.toggle_later(url, cx);
+            }
+        }
+        self.ui.url_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.show_notice(Notice { text: "Für später gemerkt – steht auf der Startseite".into(), ..Default::default() }, cx);
+    }
+
+    /// Neue Version starten; laufende Downloads macht sie weiter
+    fn restart(&mut self, cx: &mut Context<Self>) {
+        let Some(Err(e)) = self.app_file.as_ref().map(launch::AppFile::start_after_exit) else {
+            self.stop_for_quit();
+            cx.quit();
+            return;
+        };
+        self.show_error(format!("Neustart nicht möglich: {e}"), cx);
+    }
+
+    // ------------------------------------------------- Dateien: Abos, Backup ----
+
+    /// Speicherort erfragen und Text dorthin schreiben
+    fn save_as(&mut self, name: &str, text: String, done: &'static str, cx: &mut Context<Self>) {
+        let dir = dirs::document_dir().filter(|d| d.is_dir()).or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("/"));
+        let rx = cx.prompt_for_new_path(&dir, Some(name));
+        cx.spawn(async move |this, cx| {
+            let res = match rx.await {
+                Ok(Ok(Some(path))) => backup::write(&path, &text).map(|_| path),
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(e)) => Err(e.to_string()),
+            };
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(p) => app.show_notice(Notice { text: format!("{done}: {}", p.display()), ..Default::default() }, cx),
+                Err(e) => app.show_error(format!("Speichern fehlgeschlagen: {e}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Datei auswählen lassen und ihren Text weiterreichen
+    fn open_file(&mut self, prompt: &'static str, window: &mut Window, cx: &mut Context<Self>, then: fn(&mut Self, String, &mut Window, &mut Context<Self>)) {
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some(prompt.into()) });
+        cx.spawn_in(window, async move |this, cx| {
+            let text = match rx.await {
+                Ok(Ok(Some(paths))) => match paths.first().map(std::fs::read) {
+                    Some(Ok(bytes)) if bytes.starts_with(b"PK") => Err("Das ist ein ZIP-Archiv. Bitte erst entpacken und die CSV-Datei darin wählen.".to_string()),
+                    Some(Ok(bytes)) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+                    Some(Err(e)) => Err(format!("Datei nicht lesbar: {e}")),
+                    None => return,
+                },
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(e)) => Err(format!("Dateiauswahl nicht möglich: {e}")),
+            };
+            let _ = this.update_in(cx, |app, window, cx| match text {
+                Ok(t) => then(app, t, window, cx),
+                Err(e) => app.show_error(e, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn import_subs(&mut self, text: String, _: &mut Window, cx: &mut Context<Self>) {
+        let list = subs::parse_csv(&text);
+        if list.is_empty() {
+            self.show_error("In der Datei stehen keine Kanäle. Erwartet wird die Abo-Liste (CSV) aus Hyperbolic oder Google Takeout.".into(), cx);
+            return;
+        }
+        let total = list.len();
+        let new = self.subs.import(list);
+        self.subs.save();
+        let mut text = if new == 1 { "1 Abo übernommen".to_string() } else { format!("{new} Abos übernommen") };
+        if total > new {
+            text += &format!(", {} gab es schon", total - new);
+        }
+        self.show_notice(Notice { text, ..Default::default() }, cx);
+        if new > 0 {
+            self.refresh_subs(cx);
+        }
+    }
+
+    fn save_backup(&mut self, cx: &mut Context<Self>) {
+        match backup::to_json(&self.cfg, &self.subs, &self.stats) {
+            Ok(json) => self.save_as(&format!("hyperbolic-backup-{}.json", stats::fmt_date(stats::now())), json, "Backup gespeichert", cx),
+            Err(e) => self.show_error(format!("Backup nicht möglich: {e}"), cx),
+        }
+    }
+
+    fn confirm_restore(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let b = match backup::parse(&text) {
+            Ok(b) => b,
+            Err(e) => return self.show_error(e, cx),
+        };
+        let app = cx.entity().downgrade();
+        let count = |s: &subs::Subs, st: &stats::Stats| format!("{} Abos, {} gesehene Videos, {} Downloads in der Statistik", s.subs.len(), s.watched.len(), st.downloads.len());
+        let text = format!("Backup vom {}: {}.", stats::fmt_date(b.created), count(&b.subs, &b.stats));
+        let current = format!("Es ersetzt deine Einstellungen und den jetzigen Stand: {}.", count(&self.subs, &self.stats));
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (app, b) = (app.clone(), b.clone());
+            dialog
+                .title("Backup wiederherstellen?")
+                .w(px(560.))
+                .child(v_flex().gap_2().text_sm().child(text.clone()).child(current.clone()).child(format!("Der jetzige Stand wird vorher gesichert: {}", backup::safety_path().display())))
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .justify_end()
+                        .child(Button::new("restore-no").ghost().label("Abbrechen").on_click(|_, window, cx| window.close_dialog(cx)))
+                        .child(Button::new("restore-yes").primary().label("Wiederherstellen").on_click(move |_, window, cx| {
+                            window.close_dialog(cx);
+                            let _ = app.update(cx, |app, cx| app.restore_backup(b.clone(), window, cx));
+                        })),
+                )
+        });
+    }
+
+    fn restore_backup(&mut self, b: backup::Backup, window: &mut Window, cx: &mut Context<Self>) {
+        // Ohne Sicherung des jetzigen Stands nichts überschreiben
+        if let Err(e) = backup::to_json(&self.cfg, &self.subs, &self.stats).and_then(|s| backup::write(&backup::safety_path(), &s)) {
+            self.show_error(format!("Abgebrochen, der jetzige Stand ließ sich nicht sichern: {e}"), cx);
+            return;
+        }
+        (self.cfg, self.subs, self.stats) = (b.config, b.subs, b.stats);
+        self.cfg.save();
+        self.stats.save();
+        self.save_progress();
+        self.sub_filter = None;
+        accent::apply_design(self.cfg.design, &self.cfg.accent, cx);
+        self.ui = Ui::new(&self.cfg, window, cx);
+        self.attach_window(window, cx);
+        self.ensure_tray();
+        self.refresh_tools(cx);
+        self.load_thumbs(cx);
+        self.refresh_subs(cx);
+        window.refresh();
+        self.show_notice(Notice { text: "Backup wiederhergestellt".into(), ..Default::default() }, cx);
     }
 
     fn set_accent(&mut self, hex: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1399,7 +1804,7 @@ impl HyperApp {
         let selected_bg = theme.secondary;
         let on_accent = theme.primary_foreground;
         let active = self.active_count();
-        let new_subs = self.subs.new_count(self.cfg.subs_hide_members);
+        let new_subs = self.subs.new_count(&self.hide());
         let page = self.page;
         let slim = self.cfg.sidebar_slim;
 
@@ -1502,6 +1907,32 @@ impl HyperApp {
             .child(item("nav-stats", "Statistik", IconName::ChartColumn, Page::Stats, None, cx))
             .child(item("nav-set", "Einstellungen", IconName::Settings, Page::Settings, None, cx))
             .child(div().flex_1())
+            .when(self.update_ready, |d| {
+                // Ohne "fortsetzen" gingen laufende Downloads verloren
+                let blocked = active > 0 && !self.cfg.resume_downloads;
+                let button = Button::new("restart").primary().small().icon(IconName::RotateCw).disabled(blocked).on_click(cx.listener(|this, _, _, cx| this.restart(cx)));
+                let tip = match (blocked, active > 0) {
+                    (true, _) => "Neue Version bereit. Neustart geht, sobald die Downloads fertig sind",
+                    (_, true) => "Neue Version bereit. Neu starten – Downloads laufen danach weiter",
+                    _ => "Neue Version bereit. Neu starten",
+                };
+                if slim {
+                    d.child(div().flex().justify_center().pb_2().child(button.tooltip(tip)))
+                } else {
+                    d.child(
+                        v_flex()
+                            .gap_2()
+                            .p_3()
+                            .mb_2()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(accent)
+                            .text_sm()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child("Neue Version bereit"))
+                            .child(button.label("Neu starten").tooltip(tip)),
+                    )
+                }
+            })
             .when(!slim, |d| d.child(status))
     }
 
@@ -1523,9 +1954,19 @@ impl HyperApp {
                 Button::new("paste")
                     .large()
                     .h(px(44.))
+                    .w(px(44.))
                     .icon(IconName::ClipboardPaste)
                     .tooltip("Aus Zwischenablage einfügen & laden (Strg+V)")
                     .on_click(cx.listener(|this, _, _, cx| this.paste_and_add(cx))),
+            )
+            .child(
+                Button::new("later")
+                    .large()
+                    .h(px(44.))
+                    .w(px(44.))
+                    .icon(IconName::BookmarkPlus)
+                    .tooltip("Link für später merken")
+                    .on_click(cx.listener(|this, _, window, cx| this.later_from_input(window, cx))),
             )
             .when(player::mpv_available(), |row| {
                 row.child(
@@ -1734,6 +2175,33 @@ impl HyperApp {
         row
     }
 
+    /// Knöpfe für einen Download, der auf Platz wartet
+    fn space_buttons(&self, id: usize, cx: &mut Context<Self>) -> Vec<Button> {
+        let (files, bytes) = self.watched_files();
+        let mut out = vec![];
+        if !files.is_empty() {
+            out.push(
+                Button::new(("space-free", id))
+                    .small()
+                    .icon(IconName::Trash)
+                    .label(format!("Gesehene löschen · {}", stats::fmt_bytes(bytes)))
+                    .tooltip("Gesehene Dateien endgültig löschen")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let (files, _) = this.watched_files();
+                        this.delete_files(&files, cx);
+                        this.check_space(cx);
+                    })),
+            );
+        }
+        out.push(Button::new(("space-ignore", id)).ghost().small().label("Trotzdem laden").on_click(cx.listener(move |this, _, _, cx| {
+            if let Some(j) = this.jobs.iter_mut().find(|j| j.id == id) {
+                j.ignore_space = true;
+            }
+            this.unpause(id, cx);
+        })));
+        out
+    }
+
     fn render_active(&self, job: &Job, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (muted, border, card) = (theme.muted_foreground, theme.border, theme.secondary);
@@ -1741,6 +2209,7 @@ impl HyperApp {
         let title = job.title.clone().unwrap_or_else(|| job.url.clone());
         let status = match job.state {
             JobState::Queued => "Wartet…".to_string(),
+            _ if job.paused.is_some() => "Wartet auf freien Platz, läuft dann von selbst weiter".to_string(),
             _ => {
                 let mut parts = vec![];
                 if let Some(f) = job.fraction {
@@ -1773,10 +2242,11 @@ impl HyperApp {
                     .gap_2()
                     .child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(title))
                     .child(self.job_badges(job, cx))
-                    .child(Progress::new(("p", id)).value(job.fraction.unwrap_or(0.0) * 100.0).loading(job.fraction.is_none() && job.state == JobState::Running))
+                    .child(Progress::new(("p", id)).value(job.fraction.unwrap_or(0.0) * 100.0).loading(job.fraction.is_none() && job.state == JobState::Running && job.paused.is_none()))
                     .child(div().text_xs().text_color(muted).truncate().child(status))
                     .when_some(job.space_warning.clone(), |d, w| d.child(div().text_xs().text_color(theme.warning).truncate().child(w))),
             )
+            .when(job.paused.is_some(), |d| d.children(self.space_buttons(id, cx)))
             .child(
                 Button::new(("cancel", id))
                     .ghost()
@@ -1799,6 +2269,7 @@ impl HyperApp {
 
         let mut meta: Vec<String> = vec![];
         let mut error = None;
+        let mut login = false;
         let (status, status_color) = match &job.state {
             JobState::Done => {
                 let bytes: u64 = job.files.iter().filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum();
@@ -1821,6 +2292,7 @@ impl HyperApp {
             }
             JobState::Failed(e) => {
                 error = Some(log::readable(e));
+                login = self.can_use_login() && log::needs_login(e);
                 ("Fehler".to_string(), theme.danger)
             }
             _ => ("Abgebrochen".to_string(), muted),
@@ -1898,7 +2370,13 @@ impl HyperApp {
                             .child(self.job_badges(job, cx))
                             .child(div().min_w_0().truncate().text_xs().text_color(muted).child(meta.join("  ·  "))),
                     )
-                    .children(error.map(|e| div().pt_0p5().text_xs().text_color(status_color).line_clamp(3).child(e))),
+                    .children(error.map(|e| div().pt_0p5().text_xs().text_color(status_color).line_clamp(3).child(e)))
+                    .when(login, |d| {
+                        d.child(h_flex().pt_1().child(Self::login_button(("login", id)).label("Firefox-Anmeldung nutzen & erneut laden").on_click(cx.listener(move |this, _, window, cx| {
+                            this.use_firefox_login(window, cx);
+                            this.retry(id, cx);
+                        }))))
+                    }),
             )
             .child(div().text_xs().text_color(status_color).group_hover(group, |s| s.invisible()).child(status))
             .child(actions)
@@ -1909,7 +2387,11 @@ impl HyperApp {
 
     /// Alle Abos im Hintergrund abfragen und neue Videos einarbeiten.
     fn refresh_subs(&mut self, cx: &mut Context<Self>) {
-        if self.subs_busy || self.subs.subs.is_empty() {
+        if self.subs.subs.is_empty() {
+            return;
+        }
+        if self.subs_busy {
+            self.subs_again = true;
             return;
         }
         let Some((bin, _)) = ytdlp::resolve(&self.cfg) else {
@@ -1922,28 +2404,52 @@ impl HyperApp {
         let urls: Vec<String> = self.subs.subs.iter().map(|s| s.url.clone()).collect();
         let cookies = self.cfg.cookies_browser.clone();
         cx.spawn(async move |this, cx| {
-            let results = cx
-                .background_executor()
-                .spawn(async move { urls.into_iter().map(|u| { let r = subs::fetch(&bin, &u, &cookies); (u, r) }).collect::<Vec<_>>() })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                let mut errors = vec![];
+            let total = urls.len();
+            let (mut done, mut errors, mut login) = (0, vec![], false);
+            // In Häppchen, damit bei vielen Abos schon etwas zu sehen ist
+            for chunk in urls.chunks(8) {
+                let (bin, cookies, chunk) = (bin.clone(), cookies.clone(), chunk.to_vec());
+                done += chunk.len();
+                let results = cx.background_executor().spawn(async move { subs::fetch_many(&bin, chunk, &cookies) }).await;
+                let ok = this.update(cx, |app, cx| {
                 for (url, res) in results {
+                    // Inzwischen entfernt?
+                    let Some(sub) = app.subs.subs.iter_mut().find(|s| s.url == url) else { continue };
                     match res {
-                        Ok((_, items)) => app.subs.merge(&url, items, true),
+                        Ok(feed) => {
+                            sub.channel_id = feed.channel_id.or(sub.channel_id.take());
+                            // Erste Abfrage (z. B. nach einem Import): nichts davon ist "neu"
+                            let known = app.subs.items.iter().any(|i| i.sub_url == url);
+                            app.subs.merge(&url, feed.items, known);
+                        }
                         Err(e) => {
+                            login |= log::needs_login(&e);
                             let name = app.subs.subs.iter().find(|s| s.url == url).map_or(url.clone(), |s| s.name.clone());
                             log::push(log::Level::Error, "Abos", &format!("{name}: {e}"));
                             errors.push(format!("{name}: {}", log::readable(&e)));
                         }
                     }
                 }
+                app.subs.save();
+                app.subs_progress = Some((done, total));
+                cx.notify();
+                });
+                if ok.is_err() {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |app, cx| {
                 app.subs.last_refresh = stats::now() as i64;
                 app.subs.save();
                 app.subs_busy = false;
+                app.subs_progress = None;
+                app.subs_login = login;
                 app.subs_error = (!errors.is_empty()).then(|| errors.join(" · "));
                 app.load_thumbs(cx);
                 cx.notify();
+                if std::mem::take(&mut app.subs_again) {
+                    app.refresh_subs(cx);
+                }
             });
         })
         .detach();
@@ -1951,7 +2457,7 @@ impl HyperApp {
 
     fn load_thumbs(&mut self, cx: &mut Context<Self>) {
         let items = self.subs.items.clone();
-        let keep: Vec<PathBuf> = self.jobs.iter().map(|j| &j.url).chain(self.subs.progress.keys()).filter_map(|u| subs::thumb_for_url(u)).map(|(p, _)| p).collect();
+        let keep: Vec<PathBuf> = self.jobs.iter().map(|j| &j.url).chain(self.subs.progress.keys()).chain(self.subs.later.iter().map(|l| &l.url)).filter_map(|u| subs::thumb_for_url(u)).map(|(p, _)| p).collect();
         cx.spawn(async move |this, cx| {
             let new = cx
                 .background_executor()
@@ -1973,46 +2479,69 @@ impl HyperApp {
 
     fn add_sub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.ui.sub_input.read(cx).value().trim().to_string();
-        if !(raw.starts_with("http://") || raw.starts_with("https://")) || self.subs_busy {
-            return;
+        if self.subscribe(&raw, cx) {
+            self.ui.sub_input.update(cx, |s, cx| s.set_value("", window, cx));
         }
-        let url = subs::normalize_url(&raw);
-        if self.subs.subs.iter().any(|s| s.url == url) {
-            self.subs_error = Some("Dieses Abo gibt es schon.".into());
-            cx.notify();
-            return;
+    }
+
+    /// Kanal, Playlist oder Feed abonnieren. `false`, wenn der Link nicht passt.
+    fn subscribe(&mut self, raw: &str, cx: &mut Context<Self>) -> bool {
+        if !player::is_link(Path::new(raw)) {
+            return false;
+        }
+        let url = subs::normalize_url(raw);
+        if self.subscribing.contains(&url) {
+            return true;
+        }
+        if self.subs.has_sub(&url, None) {
+            self.sub_result(Ok("Dieses Abo gibt es schon".into()), cx);
+            return true;
         }
         let Some((bin, _)) = ytdlp::resolve(&self.cfg) else {
-            self.subs_error = Some("yt-dlp nicht gefunden".into());
-            cx.notify();
-            return;
+            self.sub_result(Err("yt-dlp nicht gefunden – siehe Einstellungen".into()), cx);
+            return false;
         };
-        self.subs_busy = true;
-        self.subs_error = None;
-        self.ui.sub_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.subscribing.push(url.clone());
         cx.notify();
         let cookies = self.cfg.cookies_browser.clone();
         cx.spawn(async move |this, cx| {
             let fetch_url = url.clone();
             let res = cx.background_executor().spawn(async move { subs::fetch(&bin, &fetch_url, &cookies) }).await;
             let _ = this.update(cx, |app, cx| {
-                app.subs_busy = false;
-                match res {
-                    Ok((name, items)) => {
-                        app.subs.subs.push(subs::Subscription { url: url.clone(), name });
-                        app.subs.merge(&url, items, false);
+                app.subscribing.retain(|u| *u != url);
+                let result = match res {
+                    // Erst jetzt ist die Kanal-ID bekannt
+                    Ok(feed) if app.subs.has_sub(&url, feed.channel_id.as_deref()) => Ok(format!("{} ist schon abonniert", feed.name)),
+                    Ok(feed) => {
+                        let text = format!("Abonniert: {}", feed.name);
+                        app.subs.subs.push(subs::Subscription { url: url.clone(), name: feed.name, channel_id: feed.channel_id, hide_words: String::new() });
+                        app.subs.merge(&url, feed.items, false);
                         app.subs.save();
                         app.load_thumbs(cx);
+                        Ok(text)
                     }
                     Err(e) => {
                         log::push(log::Level::Error, "Abos", &format!("{url}: {e}"));
-                        app.subs_error = Some(format!("Abo nicht möglich: {}", log::readable(&e)));
+                        Err(format!("Abo nicht möglich: {}", log::readable(&e)))
                     }
-                }
-                cx.notify();
+                };
+                app.sub_result(result, cx);
             });
         })
         .detach();
+        true
+    }
+
+    /// Ergebnis zeigen; ist das Fenster im Tray, als Benachrichtigung
+    fn sub_result(&mut self, res: Result<String, String>, cx: &mut Context<Self>) {
+        let (text, error) = match res {
+            Ok(t) => (t, false),
+            Err(t) => (t, true),
+        };
+        if self.window.is_none() {
+            notify::message(&text);
+        }
+        self.show_notice(Notice { text, error, ..Default::default() }, cx);
     }
 
     fn render_subs(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2022,7 +2551,10 @@ impl HyperApp {
         let grid = self.cfg.subs_tiles;
 
         let status = if self.subs_busy {
-            "Wird abgefragt…".to_string()
+            match self.subs_progress {
+                Some((done, total)) if total > 8 => format!("Wird abgefragt… {done} von {total}"),
+                _ => "Wird abgefragt…".to_string(),
+            }
         } else if self.subs.last_refresh > 0 {
             let mins = (stats::now() as i64 - self.subs.last_refresh).max(0) / 60;
             let ago = match mins {
@@ -2045,15 +2577,22 @@ impl HyperApp {
             }))
         };
         let filter = self.sub_filter.clone();
-        let unwatched = self.subs.shown(self.cfg.subs_hide_members).any(|i| !i.watched && filter.as_deref().is_none_or(|f| i.sub_url == f));
-        let mark_filter = filter.clone();
+        let hide = self.hide();
+        let search = self.ui.sub_search.read(cx).value().to_string();
+        let searching = !search.trim().is_empty();
+        let in_view = |i: &&subs::FeedItem| filter.as_deref().is_none_or(|f| i.sub_url == f) && subs::matches_search(i, &search);
+        let unwatched: Vec<String> = self.subs.shown(&hide).filter(in_view).filter(|i| !i.watched).map(|i| i.url.clone()).collect();
         let mark_all = Button::new("mark-all")
             .icon(IconName::Eye)
             .label("Alle als gesehen")
-            .tooltip(if filter.is_some() { "Alle Videos dieses Kanals als gesehen markieren" } else { "Alle Videos aller Abos als gesehen markieren" })
-            .disabled(!unwatched)
+            .tooltip(match (searching, filter.is_some()) {
+                (true, _) => "Alle gefundenen Videos als gesehen markieren",
+                (_, true) => "Alle Videos dieses Kanals als gesehen markieren",
+                _ => "Alle Videos aller Abos als gesehen markieren",
+            })
+            .disabled(unwatched.is_empty())
             .on_click(cx.listener(move |this, _, _, cx| {
-                let undo = this.subs.mark_all_watched(mark_filter.as_deref(), this.cfg.subs_hide_members);
+                let undo = this.subs.mark_all_watched(unwatched.clone());
                 this.subs.save();
                 let text = match undo.len() {
                     1 => "1 Video als gesehen markiert".to_string(),
@@ -2072,6 +2611,12 @@ impl HyperApp {
                     .child(div().text_xs().text_color(muted).truncate().child(status))
                     .when_some(self.subs_error.clone(), |this, e| this.child(div().text_xs().text_color(theme.danger).truncate().child(e))),
             )
+            .when(self.subs_error.is_some() && self.subs_login && self.can_use_login(), |d| {
+                d.child(Self::login_button("subs-login").on_click(cx.listener(|this, _, window, cx| {
+                    this.use_firefox_login(window, cx);
+                    this.refresh_subs(cx);
+                })))
+            })
             .child(
                 h_flex()
                     .gap_0p5()
@@ -2107,9 +2652,28 @@ impl HyperApp {
                     .primary()
                     .icon(IconName::Plus)
                     .label("Abonnieren")
-                    .loading(self.subs_busy)
+                    .loading(!self.subscribing.is_empty())
                     .on_click(cx.listener(|this, _, window, cx| this.add_sub(window, cx))),
-            );
+            )
+            .child(
+                Button::new("sub-import")
+                    .icon(IconName::Upload)
+                    .label("Importieren")
+                    .tooltip("Abo-Liste als CSV: Export aus Hyperbolic oder Google Takeout. Vorhandene Abos bleiben")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_file("Abo-Liste wählen", window, cx, Self::import_subs))),
+            )
+            .when(!self.subs.subs.is_empty(), |d| {
+                d.child(
+                    Button::new("sub-export")
+                        .icon(IconName::Download)
+                        .label("Exportieren")
+                        .tooltip("Alle Abos als CSV-Datei speichern")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let csv = subs::to_csv(&this.subs.subs);
+                            this.save_as("hyperbolic-abos.csv", csv, "Abos gespeichert", cx);
+                        })),
+                )
+            });
 
         // Kanal-Chips: Klick filtert, × (am gewählten Kanal) entfernt das Abo
         let chip = |id: (&'static str, usize), label: String, selected: bool, target: Option<String>, removable: Option<String>, cx: &mut Context<Self>| {
@@ -2126,8 +2690,10 @@ impl HyperApp {
                 .text_sm()
                 .text_color(if selected { on_accent } else { fg })
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.sub_filter = target.clone();
+                    this.subs_limit = SUBS_PAGE;
+                    this.sync_sub_words(window, cx);
                     cx.notify();
                 }))
                 .child(label)
@@ -2144,6 +2710,7 @@ impl HyperApp {
                                     this.sub_filter = None;
                                 }
                                 this.subs.save();
+                                cx.stop_propagation();
                                 cx.notify();
                             })),
                     )
@@ -2151,7 +2718,7 @@ impl HyperApp {
         };
         let mut chips = h_flex().gap_2().flex_wrap().items_center().child(chip(
             ("chip-all", 0),
-            format!("Alle · {}", self.subs.shown(self.cfg.subs_hide_members).count()),
+            format!("Alle · {}", self.subs.shown(&hide).count()),
             filter.is_none(),
             None,
             None,
@@ -2161,8 +2728,13 @@ impl HyperApp {
             let sel = filter.as_deref() == Some(sub.url.as_str());
             chips = chips.child(chip(("chip", i + 1), sub.name.clone(), sel, Some(sub.url.clone()), sel.then(|| sub.url.clone()), cx));
         }
-        chips = chips.child(div().flex_1());
-        chips = chips.child(
+        // Bei vielen Abos (Import) scrollen die Chips, statt die Seite zu füllen
+        let chips = div().id("chips").flex_none().max_h(px(118.)).overflow_y_scroll().child(chips);
+        let tools = h_flex()
+            .gap_4()
+            .child(div().w(px(320.)).child(Input::new(&self.ui.sub_search).cleanable(true).prefix(Icon::new(IconName::Search).text_color(muted))))
+            .child(div().flex_1())
+            .child(
             Switch::new("hide-dl")
                 .checked(self.cfg.subs_hide_watched)
                 .label("Gesehene ausblenden")
@@ -2173,14 +2745,27 @@ impl HyperApp {
                 })),
         );
 
-        let items: Vec<(usize, &subs::FeedItem)> = self
-            .subs
-            .shown(self.cfg.subs_hide_members)
-            .filter(|i| filter.as_deref().is_none_or(|f| i.sub_url == f))
-            .filter(|i| !(self.cfg.subs_hide_watched && i.watched))
-            .take(300)
-            .enumerate()
-            .collect();
+        // Stichwörter nur für den gewählten Kanal
+        let words_row = filter.as_deref().map(|f| {
+            let n = self.subs.items.iter().filter(|i| i.sub_url == f && hide.word_hit(i)).count();
+            h_flex()
+                .gap_3()
+                .text_sm()
+                .child(div().flex_none().text_color(muted).child("Bei diesem Kanal ausblenden:"))
+                .child(div().flex_1().child(Input::new(&self.ui.sub_words).cleanable(true)))
+                .when(n > 0, |d| d.child(div().flex_none().text_xs().text_color(muted).child(if n == 1 { "1 Video ausgeblendet".to_string() } else { format!("{n} Videos ausgeblendet") })))
+        });
+
+        let mut items: Vec<(usize, &subs::FeedItem)> =
+            self.subs.shown(&hide).filter(in_view).filter(|i| !(self.cfg.subs_hide_watched && i.watched)).enumerate().collect();
+        let more = items.len().saturating_sub(self.subs_limit);
+        items.truncate(self.subs_limit);
+        let more_btn = (more > 0).then(|| {
+            h_flex().justify_center().pb_6().child(Button::new("subs-more").label(format!("Weitere anzeigen · noch {more}")).on_click(cx.listener(|this, _, _, cx| {
+                this.subs_limit += SUBS_PAGE;
+                cx.notify();
+            })))
+        });
 
         // Ohne Download direkt in mpv ansehen
         let can_stream = player::mpv_available();
@@ -2332,7 +2917,7 @@ impl HyperApp {
                 .items_center()
                 .justify_center()
                 .text_color(muted)
-                .child("Keine Videos für diese Auswahl")
+                .child(if searching { "Nichts gefunden" } else { "Keine Videos für diese Auswahl" })
                 .into_any_element()
         } else if grid {
             let cards: Vec<AnyElement> = items
@@ -2348,6 +2933,7 @@ impl HyperApp {
                 .min_h_0()
                 .overflow_y_scrollbar()
                 .child(div().grid().grid_cols(self.tile_columns(window)).gap_x(px(home::TILE_GAP)).gap_y_6().pr_2().pb_6().children(cards))
+                .children(more_btn)
                 .into_any_element()
         } else {
             let rows = items.into_iter().map(|(i, item)| {
@@ -2382,7 +2968,7 @@ impl HyperApp {
                             )
                             .child(div().text_xs().text_color(muted).truncate().child(meta.join("  ·  "))),
                     )
-                    .child(h_flex().flex_none().gap_2().child(eye(i, item, cx)).child(action(i, item, cx)))
+                    .child(h_flex().flex_none().gap_2().child(eye(i, item, cx)).child(Self::act_button(("sub-later", i), self.later_act(&item.url, cx)).xsmall()).child(action(i, item, cx)))
             });
             div()
                 .id(("subs-list", self.thumbs_epoch as usize))
@@ -2390,6 +2976,7 @@ impl HyperApp {
                 .min_h_0()
                 .overflow_y_scrollbar()
                 .child(v_flex().gap_2().pr_2().pb_6().children(rows))
+                .children(more_btn)
                 .into_any_element()
         };
 
@@ -2400,7 +2987,7 @@ impl HyperApp {
             .gap_4()
             .child(header)
             .when(self.sub_add_open || self.subs.subs.is_empty(), |d| d.child(add_row))
-            .when(!self.subs.subs.is_empty(), |this| this.child(chips))
+            .when(!self.subs.subs.is_empty(), |this| this.child(tools).child(chips).children(words_row))
             .child(list)
     }
 
@@ -2413,7 +3000,7 @@ impl HyperApp {
         let s = self.stats.summary();
         let d = self.stats.download_summary();
 
-        if s.videos == 0 && d.count == 0 {
+        if s.videos == 0 && d.count == 0 && self.stats.streams.is_empty() {
             return v_flex()
                 .size_full()
                 .items_center()
@@ -2427,7 +3014,7 @@ impl HyperApp {
                         .text_xs()
                         .max_w(px(420.))
                         .text_center()
-                        .child("Sobald du etwas herunterlädst, siehst du hier Gesamtlänge und Datenmenge – und bei YouTube mit SponsorBlock, wie viel Werbung, Intros & Co. dir erspart geblieben sind."),
+                        .child("Sobald du etwas herunterlädst oder streamst, siehst du hier Gesamtlänge und Datenmenge – und bei YouTube mit SponsorBlock, wie viel Werbung, Intros & Co. dir erspart geblieben sind."),
                 )
                 .into_any_element();
         }
@@ -2488,8 +3075,22 @@ impl HyperApp {
             }))
         });
         let downloads = Self::section("Downloads insgesamt").child(dl_cards).children(sites);
+        let streams = (!self.stats.streams.is_empty()).then(|| {
+            let all = &self.stats.streams;
+            let watched: f64 = all.iter().map(|x| x.watched).sum();
+            let bytes = all.iter().map(|x| x.bytes).sum::<f64>() as u64;
+            Self::section("Gestreamt").child(
+                h_flex()
+                    .items_stretch()
+                    .gap_3()
+                    .flex_wrap()
+                    .child(card("Videos", all.len().to_string(), None))
+                    .child(card("Geschaut", fmt_duration(watched), None))
+                    .child(card("Datenmenge", format!("~{}", fmt_bytes(bytes)), Some("aus der Geschwindigkeit berechnet".into()))),
+            )
+        });
 
-        let first = self.stats.entries.iter().map(|e| e.timestamp).min().unwrap_or(0);
+        let first = self.stats.sponsor_entries().map(|(e, _)| e.timestamp).min().unwrap_or(0);
         let hero = v_flex()
             .p_5()
             .gap_1()
@@ -2506,8 +3107,9 @@ impl HyperApp {
             )
             .child(div().text_3xl().font_weight(FontWeight::BOLD).child(fmt_duration(s.sponsor_total())))
             .child(div().text_xs().text_color(muted).child(format!(
-                "{} herausgeschnitten  ·  {} als Kapitel markiert (überspringbar)",
+                "{} herausgeschnitten  ·  {} beim Streamen übersprungen  ·  {} als Kapitel markiert",
                 fmt_duration(s.removed),
+                fmt_duration(s.skipped),
                 fmt_duration(s.marked)
             )));
 
@@ -2550,12 +3152,13 @@ impl HyperApp {
                 .child(div().w(px(110.)).flex_none().text_right().text_color(muted).child(fmt_duration(*secs)))
         }));
 
-        let recent = Self::section("Zuletzt").children(self.stats.recent(15).into_iter().map(|e| {
+        let recent = Self::section("Zuletzt").children(self.stats.recent(15).into_iter().map(|(e, streamed)| {
+            let cut = if streamed { "übersprungen" } else { "geschnitten" };
             let saved = e.sponsor_seconds();
             let mode = match (e.has(SbAction::Remove), e.has(SbAction::Mark)) {
-                (true, true) => "geschnitten + markiert",
-                (true, false) => "geschnitten",
-                _ => "markiert",
+                (true, true) => format!("{cut} + markiert"),
+                (true, false) => cut.to_string(),
+                _ => "markiert".to_string(),
             };
             h_flex()
                 .gap_3()
@@ -2619,6 +3222,7 @@ impl HyperApp {
                     .gap_6()
                     .max_w(px(900.))
                     .child(downloads)
+                    .children(streams)
                     .child(div().h(px(1.)).bg(border))
                     .when(s.videos == 0, |this| {
                         this.child(
@@ -2626,7 +3230,7 @@ impl HyperApp {
                                 div()
                                     .text_sm()
                                     .text_color(muted)
-                                    .child("Noch keine YouTube-Videos mit aktivem SponsorBlock geladen."),
+                                    .child("Noch keine YouTube-Videos mit aktivem SponsorBlock geladen oder gestreamt."),
                             ),
                         )
                     })
@@ -2814,6 +3418,32 @@ impl HyperApp {
                 "Videos nur für Mitglieder",
                 Some("Erscheinen in den Abos erst, wenn sie für alle frei sind"),
                 self.cfg_check("hide-members", "In den Abos ausblenden", |c| c.subs_hide_members, |c, v| c.subs_hide_members = v, cx),
+                muted,
+            ))
+            .child(Self::row(
+                "Stichwörter ausblenden",
+                Some("Videos mit diesen Wörtern im Titel fehlen in den Abos. Für einen einzelnen Kanal: dort den Kanal anklicken"),
+                div().w(px(400.)).child(Input::new(&self.ui.hide_words)),
+                muted,
+            ))
+            .child(Self::row(
+                "Fortschritt speichern",
+                Some("Stelle und Statistik beim Schauen. Seltener schont die SSD. Beim Schließen von mpv oder Hyperbolic wird immer gespeichert"),
+                h_flex().gap_1().children([(1, "1 Min."), (5, "5 Min."), (15, "15 Min."), (0, "Nur beim Schließen")].into_iter().map(|(m, label)| {
+                    let b = Button::new(("save-min", m as usize)).small().label(label);
+                    let b = if m == self.cfg.save_minutes { b.primary() } else { b.ghost() };
+                    b.on_click(cx.listener(move |this, _, _, cx| {
+                        this.cfg.save_minutes = m;
+                        this.cfg.save();
+                        cx.notify();
+                    }))
+                })),
+                muted,
+            ))
+            .child(Self::row(
+                "Zielordner voll",
+                Some("Der Download wartet und läuft weiter, sobald genug Platz frei ist"),
+                self.cfg_check("wait-space", "Auf freien Platz warten", |c| c.wait_for_space, |c, v| c.wait_for_space = v, cx),
                 muted,
             ))
             .child(Self::row(
@@ -3045,7 +3675,7 @@ impl HyperApp {
                 muted,
             ));
 
-        let groups = [("Aussehen", IconName::Palette), ("Allgemein", IconName::Settings), ("Qualität", IconName::Film), ("SponsorBlock", IconName::Scissors), ("Werkzeuge", IconName::Wrench), ("Protokoll", IconName::ScrollText)];
+        let groups = [("Aussehen", IconName::Palette), ("Allgemein", IconName::Settings), ("Qualität", IconName::Film), ("SponsorBlock", IconName::Scissors), ("Werkzeuge", IconName::Wrench), ("Backup", IconName::Archive), ("Protokoll", IconName::ScrollText)];
         let tab = self.settings_tab;
         let selected_bg = cx.theme().secondary;
         let accent = cx.theme().primary;
@@ -3072,6 +3702,23 @@ impl HyperApp {
             1 => general,
             2 => quality,
             3 => sponsor,
+            5 => Self::section("Backup")
+                .child(Self::row(
+                    "Backup erstellen",
+                    Some("Eine Datei mit Einstellungen, Abos, gesehenen Videos, gemerkten Stellen, Merkliste und Statistik. Videos und Cookies sind nicht dabei"),
+                    Button::new("backup-save").primary().icon(IconName::Save).label("Backup speichern").on_click(cx.listener(|this, _, _, cx| this.save_backup(cx))),
+                    muted,
+                ))
+                .child(Self::row(
+                    "Backup wiederherstellen",
+                    Some("Ersetzt den jetzigen Stand. Vorher kommt eine Rückfrage"),
+                    Button::new("backup-load")
+                        .icon(IconName::RotateCcw)
+                        .label("Datei wählen")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_file("Backup wählen", window, cx, Self::confirm_restore))),
+                    muted,
+                ))
+                .child(Self::row("Nur die Abos", Some("Exportieren und Importieren geht auf der Abo-Seite unter „Kanal abonnieren“"), div(), muted)),
             LOG_TAB => self.render_log(cx),
             _ => v_flex()
                 .gap_8()
@@ -3231,6 +3878,13 @@ impl Render for HyperApp {
                         this.navigate(Page::Settings, cx);
                     })))
                 })
+                .when_some(notice.login_retry.clone(), |row, url| {
+                    row.child(Self::login_button("toast-login").on_click(cx.listener(move |this, _, window, cx| {
+                        this.notice = None;
+                        this.use_firefox_login(window, cx);
+                        this.stream(&url, this.cfg.quality, cx);
+                    })))
+                })
                 .when(!undo.is_empty(), |row| {
                     row.child(Button::new("toast-undo").small().label("Rückgängig").on_click(cx.listener(move |this, _, _, cx| {
                         this.subs.undo_watched(&undo);
@@ -3288,9 +3942,16 @@ impl Render for HyperApp {
 fn main() {
     // Mit Links gestartet (z. B. vom Firefox-Add-on über hyperbolic://)?
     // Läuft Hyperbolic schon, dorthin weiterreichen statt ein zweites Fenster zu öffnen.
-    let initial_urls = launch::urls_from_args(std::env::args().skip(1));
+    // SAFETY: der Handler setzt nur ein atomares Flag
+    unsafe {
+        let handler = on_terminate as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::signal(sig, handler);
+        }
+    }
+    let initial_links = launch::urls_from_args(std::env::args().skip(1));
     // Ohne Links: das (evtl. im Tray versteckte) Fenster der laufenden Instanz zeigen.
-    let running = if initial_urls.is_empty() { launch::show_running() } else { launch::forward_to_running(&initial_urls) };
+    let running = if initial_links.is_empty() { launch::show_running() } else { launch::forward_to_running(&initial_links) };
     if running {
         return;
     }
@@ -3300,7 +3961,7 @@ fn main() {
         let cfg = Config::load();
         accent::apply_design(cfg.design, &cfg.accent, cx);
         let options = window_options(None, cx);
-        let (_, app) = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| HyperApp::new(initial_urls, window, cx))).expect("Fenster konnte nicht geöffnet werden");
+        let (_, app) = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| HyperApp::new(initial_links, window, cx))).expect("Fenster konnte nicht geöffnet werden");
         // Lebt weiter, wenn das Fenster in den Tray geschlossen wird
         cx.set_global(KeepAlive(app));
         cx.activate(true);

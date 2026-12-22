@@ -28,6 +28,21 @@ pub fn in_tray() {
     });
 }
 
+pub fn message(text: &str) {
+    let n = base("Hyperbolic", text);
+    std::thread::spawn(move || {
+        let _ = n.show();
+    });
+}
+
+/// Download angehalten, bis wieder Platz ist
+pub fn waiting_for_space(title: &str, warning: &str) {
+    let n = base("Download wartet auf freien Platz", &format!("{title}\n{warning}"));
+    std::thread::spawn(move || {
+        let _ = n.show();
+    });
+}
+
 /// Reicht der Platz voraussichtlich nicht?
 pub fn low_space(title: &str, warning: &str) {
     let n = base("Speicherplatz wird knapp", &format!("{title}\n{warning}"));

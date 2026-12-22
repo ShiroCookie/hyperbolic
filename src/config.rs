@@ -249,6 +249,12 @@ pub struct Config {
     pub subs_hide_watched: bool,
     /// Abos: Videos nur für Kanalmitglieder ausblenden
     pub subs_hide_members: bool,
+    /// Abos: Videos mit diesen Wörtern im Titel ausblenden (mit Komma getrennt)
+    pub subs_hide_words: String,
+    /// Reicht der Platz nicht, den Download anhalten, bis wieder genug frei ist
+    pub wait_for_space: bool,
+    /// Beim Schauen Stelle und Statistik alle x Minuten speichern; 0 = nur beim Schließen von mpv/Hyperbolic
+    pub save_minutes: u64,
     /// Verbindungen pro Datei für aria2c (-x/-s, max. 16)
     pub aria2_connections: u32,
     pub filename_template: String,
@@ -305,6 +311,9 @@ impl Default for Config {
             start_page: StartPage::Home,
             subs_hide_watched: false,
             subs_hide_members: true,
+            subs_hide_words: String::new(),
+            wait_for_space: true,
+            save_minutes: 5,
             aria2_connections: 8,
             filename_template: "%(title)s [%(id)s].%(ext)s".into(),
             cookies_browser: String::new(),
@@ -331,7 +340,7 @@ impl Config {
             .unwrap_or_default()
     }
 
-    fn parse(text: &str) -> Option<Self> {
+    pub fn parse(text: &str) -> Option<Self> {
         let mut cfg: Config = toml::from_str(text).ok()?;
         // Alte Versionen: ein Modus für alle angehakten Kategorien
         #[derive(Deserialize)]

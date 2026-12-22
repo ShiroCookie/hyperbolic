@@ -46,26 +46,34 @@ fn is_web_url(s: &str) -> bool {
     (s.starts_with("https://") || s.starts_with("http://")) && !s.contains(char::is_whitespace)
 }
 
-/// Video-Links aus den Startargumenten: `hyperbolic://download?url=…` oder direkte http(s)-Links.
-pub fn urls_from_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
+#[derive(Debug, Clone, PartialEq)]
+pub struct Link {
+    pub url: String,
+    /// `hyperbolic://subscribe?url=…`: Kanal abonnieren statt laden
+    pub subscribe: bool,
+}
+
+/// Links aus den Startargumenten: `hyperbolic://download?url=…`, `hyperbolic://subscribe?url=…`
+/// oder direkte http(s)-Links.
+pub fn urls_from_args(args: impl IntoIterator<Item = String>) -> Vec<Link> {
     args.into_iter()
         .filter_map(|arg| {
             if let Some(rest) = arg.strip_prefix(&format!("{SCHEME}://")) {
                 let query = rest.split_once('?')?.1;
                 let url = query.split('&').find_map(|kv| kv.strip_prefix("url="))?;
-                Some(percent_decode(url))
+                Some(Link { url: percent_decode(url), subscribe: rest.starts_with("subscribe") })
             } else {
-                Some(arg)
+                Some(Link { url: arg, subscribe: false })
             }
         })
-        .filter(|u| is_web_url(u))
+        .filter(|l| is_web_url(&l.url))
         .collect()
 }
 
 /// Gibt Links an eine bereits laufende Hyperbolic-Instanz weiter.
 /// `true`, wenn eine Instanz läuft und alle Links angenommen hat.
-pub fn forward_to_running(urls: &[String]) -> bool {
-    urls.iter().all(|url| post("/download", &serde_json::json!({ "url": url }).to_string()))
+pub fn forward_to_running(links: &[Link]) -> bool {
+    links.iter().all(|l| post(if l.subscribe { "/subscribe" } else { "/download" }, &serde_json::json!({ "url": l.url }).to_string()))
 }
 
 /// Holt das Fenster einer laufenden Instanz nach vorn (auch aus dem Tray).
@@ -92,6 +100,53 @@ fn post(path: &str, body: &str) -> bool {
 /// (sonst würde z. B. `cargo run` einen Eintrag auf target/debug anlegen).
 fn launcher_path() -> Option<PathBuf> {
     std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_file())
+}
+
+/// Die gestartete AppImage-Datei: wird sie durch ein Update ersetzt, läuft noch die alte Version
+pub struct AppFile {
+    path: PathBuf,
+    started_as: FileId,
+    last: FileId,
+}
+
+/// Inode, Größe und Änderungszeit
+type FileId = (u64, u64, i64);
+
+fn file_id(p: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(p).ok().filter(|m| m.is_file() && m.mode() & 0o111 != 0).map(|m| (m.ino(), m.len(), m.mtime()))
+}
+
+impl AppFile {
+    pub fn current() -> Option<Self> {
+        Self::at(launcher_path()?)
+    }
+
+    fn at(path: PathBuf) -> Option<Self> {
+        let id = file_id(&path)?;
+        Some(Self { path, started_as: id, last: id })
+    }
+
+    /// `true`, wenn eine andere Datei fertig dort liegt (zweimal gleich gesehen, also nicht mehr im Kopieren)
+    pub fn replaced(&mut self) -> bool {
+        let Some(id) = file_id(&self.path) else { return false };
+        let stable = id == self.last;
+        self.last = id;
+        stable && id != self.started_as
+    }
+
+    /// Startet die neue Version, sobald dieser Prozess beendet ist
+    pub fn start_after_exit(&self) -> std::io::Result<()> {
+        use std::os::unix::process::CommandExt;
+        const WAIT: &str = r#"i=0; while kill -0 "$1" 2>/dev/null && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; exec "$2""#;
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", WAIT, "sh", &std::process::id().to_string()]).arg(&self.path);
+        // Gehören zur alten Version bzw. sind verbraucht
+        for var in ["APPDIR", "APPIMAGE", "ARGV0", "OWD", "XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"] {
+            cmd.env_remove(var);
+        }
+        cmd.process_group(0).spawn().map(drop)
+    }
 }
 
 /// Pfad für das Exec-Feld einer .desktop-Datei quoten (Desktop Entry Spec).
@@ -302,7 +357,7 @@ mod tests {
     use super::*;
 
     fn args(a: &[&str]) -> Vec<String> {
-        urls_from_args(a.iter().map(|s| s.to_string()))
+        urls_from_args(a.iter().map(|s| s.to_string())).into_iter().map(|l| l.url).collect()
     }
 
     #[test]
@@ -316,6 +371,30 @@ mod tests {
         assert!(args(&["hyperbolic://download?url=file%3A%2F%2F%2Fetc%2Fpasswd"]).is_empty());
         assert!(args(&["hyperbolic://download"]).is_empty());
         assert_eq!(percent_decode("a%2"), "a%2");
+        let sub = urls_from_args(["hyperbolic://subscribe?url=https%3A%2F%2Fwww.youtube.com%2F%40x".to_string()]);
+        assert_eq!(sub, [Link { url: "https://www.youtube.com/@x".into(), subscribe: true }]);
+    }
+
+    #[test]
+    fn replaced_appimage_is_noticed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("hyp-appfile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (p, new) = (dir.join("H.AppImage"), dir.join("neu"));
+        let put = |p: &Path, s: &str| {
+            std::fs::write(p, s).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        put(&p, "alt");
+        let mut f = AppFile::at(p.clone()).unwrap();
+        assert!(!f.replaced() && !f.replaced());
+        put(&new, "neue version");
+        std::fs::rename(&new, &p).unwrap();
+        assert!(!f.replaced(), "erst beim zweiten Blick");
+        assert!(f.replaced());
+        std::fs::remove_file(&p).unwrap();
+        assert!(!f.replaced(), "gerade weg");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

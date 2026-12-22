@@ -12,6 +12,12 @@ local NAMES = {
 
 local segments, last = {}, nil
 
+-- Für die Statistik in Hyperbolic (liest über den IPC-Socket mit)
+local function report(action, seg, from)
+    mp.commandv("script-message", "hyperbolic-segment", mp.get_property("path", ""), action, seg.category,
+        string.format("%.3f", from), string.format("%.3f", seg.stop))
+end
+
 local function set_of(list)
     local set = {}
     for name in (list or ""):gmatch("[^,]+") do set[name] = true end
@@ -60,12 +66,13 @@ mp.register_event("file-loaded", function()
     local json = result and result.stdout and utils.parse_json(result.stdout)
     local marks = {}
     for _, s in ipairs(type(json) == "table" and type(json.sponsorblock_chapters) == "table" and json.sponsorblock_chapters or {}) do
-        local seg = { start = s.start_time, stop = s.end_time, name = NAMES[s.category] or s.category }
+        local seg = { start = s.start_time, stop = s.end_time, category = s.category, name = NAMES[s.category] or s.category }
         if seg.start and seg.stop and seg.stop > seg.start then
             if skip[s.category] and s.type == "skip" then
                 segments[#segments + 1] = seg
             elseif mark[s.category] then
                 marks[#marks + 1] = seg
+                if s.type == "skip" then report("mark", seg, seg.start) end
             end
         end
     end
@@ -82,6 +89,7 @@ mp.observe_property("time-pos", "number", function(_, pos)
         -- Nur von vorn kommend überspringen: Wer absichtlich in ein Segment zurückspult, darf es sehen
         if pos >= s.start and pos < s.stop - 0.3 and (not before or before <= s.start + 0.1) then
             last = s.stop
+            report("skip", s, pos)
             local duration = mp.get_property_number("duration")
             if duration and s.stop >= duration - 0.5 then
                 -- Bis zum Schluss: nächstes Video bzw. Ende
