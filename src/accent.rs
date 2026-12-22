@@ -54,6 +54,15 @@ pub fn apply_design(design: Design, hex: &str, cx: &mut App) {
     apply(hex, cx);
 }
 
+/// Farben für die Vorschau in den Einstellungen: Hintergrund, Seitenleiste, Linien, Text
+pub fn preview(design: Design) -> [u32; 4] {
+    match design {
+        Design::Light => [0xffffff, 0xf5f5f7, 0xd3d4da, 0x17181c],
+        Design::Grey => [0x25262b, 0x1e1f23, 0x4b4d56, 0xf4f5f7],
+        Design::Dark | Design::System => [0x0a0a0a, 0x111114, 0x3a3b42, 0xf5f5f6],
+    }
+}
+
 /// Dunkles Theme mit Grau- statt Schwarztönen
 fn grey(t: &mut Theme) {
     let c = |hex: &str| parse(hex).expect("feste Farbe ist gültig");

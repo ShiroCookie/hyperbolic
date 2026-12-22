@@ -114,13 +114,32 @@ pub enum Design {
 }
 
 impl Design {
-    pub const ALL: [Design; 4] = [Design::System, Design::Light, Design::Grey, Design::Dark];
     pub fn label(self) -> &'static str {
         match self {
             Design::System => "System",
             Design::Light => "Hell",
             Design::Grey => "Grau",
             Design::Dark => "Dunkel",
+        }
+    }
+}
+
+/// Seite, mit der Hyperbolic aufgeht
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum StartPage {
+    #[default]
+    Home,
+    Downloads,
+    Subs,
+}
+
+impl StartPage {
+    pub const ALL: [StartPage; 3] = [StartPage::Home, StartPage::Downloads, StartPage::Subs];
+    pub fn label(self) -> &'static str {
+        match self {
+            StartPage::Home => "Weiterschauen",
+            StartPage::Downloads => "Downloads",
+            StartPage::Subs => "Abos",
         }
     }
 }
@@ -219,8 +238,12 @@ pub struct Config {
     pub delete_watched: bool,
     /// Akzentfarbe als Hex, z. B. "#7c5cff"
     pub accent: String,
-    /// Abos als Kacheln statt Liste
-    pub subs_grid: bool,
+    /// Abos als Kacheln statt Liste (hieß bis 0.10 `subs_grid`; neuer Name, damit die
+    /// neuen großen Kacheln einmal für alle zum Standard werden)
+    pub subs_tiles: bool,
+    /// Seitenleiste nur mit Symbolen
+    pub sidebar_slim: bool,
+    pub start_page: StartPage,
     /// Abos: gesehene Videos ausblenden (hieß bis 0.6 "geladene ausblenden")
     #[serde(alias = "subs_hide_downloaded")]
     pub subs_hide_watched: bool,
@@ -275,7 +298,9 @@ impl Default for Config {
             use_mpv: true,
             delete_watched: false,
             accent: crate::accent::DEFAULT.to_string(),
-            subs_grid: false,
+            subs_tiles: true,
+            sidebar_slim: false,
+            start_page: StartPage::Home,
             subs_hide_watched: false,
             aria2_connections: 8,
             filename_template: "%(title)s [%(id)s].%(ext)s".into(),

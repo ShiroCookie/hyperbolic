@@ -1,6 +1,7 @@
 mod accent;
 mod activation;
 mod config;
+mod home;
 mod launch;
 mod notify;
 mod player;
@@ -11,7 +12,7 @@ mod subs;
 mod tray;
 mod ytdlp;
 
-use config::{COOKIE_BROWSERS, Config, Container, Design, Quality, SB_CATEGORIES, SbAction};
+use config::{COOKIE_BROWSERS, Config, Container, Design, Quality, StartPage, SB_CATEGORIES, SbAction};
 use std::collections::BTreeMap;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::*;
@@ -35,6 +36,7 @@ type Choice = Entity<SelectState<SearchableVec<SharedString>>>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
+    Home,
     Downloads,
     Subs,
     Stats,
@@ -234,6 +236,12 @@ impl Ui {
 
 struct HyperApp {
     ui: Ui,
+    /// Was mpv gerade spielt (Leiste unten)
+    now: Option<player::Now>,
+    /// Gewählte Gruppe in den Einstellungen
+    settings_tab: usize,
+    /// Eingabefeld "Kanal abonnieren" aufgeklappt
+    sub_add_open: bool,
     /// Offenes Fenster; `None` = nur im Tray
     window: Option<AnyWindowHandle>,
     /// Größe beim letzten Schließen
@@ -377,6 +385,11 @@ impl HyperApp {
 
         let cfg_dir = cfg.output_dir.clone();
         let ui = Ui::new(&cfg, window, cx);
+        let page = match cfg.start_page {
+            StartPage::Home => Page::Home,
+            StartPage::Downloads => Page::Downloads,
+            StartPage::Subs => Page::Subs,
+        };
 
         let poll = cx.spawn(async move |this, cx| {
             loop {
@@ -401,13 +414,16 @@ impl HyperApp {
         let (tray_tx, tray_rx) = channel();
         let mut app = Self {
             ui,
+            now: None,
+            settings_tab: 0,
+            sub_add_open: false,
             window: None,
             last_size: None,
             tray: None,
             tray_tx,
             tray_rx,
             cfg,
-            page: Page::Downloads,
+            page,
             jobs: Vec::new(),
             next_id: 0,
             tx,
@@ -830,7 +846,7 @@ impl HyperApp {
             }
             let quality = req.quality.unwrap_or(self.cfg.quality);
             self.add_urls(&req.url, quality, cx);
-            self.page = Page::Downloads;
+            self.show_downloads(cx);
         }
         let mut changed = false;
         while let Ok((id, ev)) = self.rx.try_recv() {
@@ -972,6 +988,9 @@ impl HyperApp {
         if requests.is_empty() {
             return false;
         }
+        for url in &links {
+            self.fetch_job_thumb(url, cx);
+        }
         // Nacheinander, damit die Reihenfolge in der Playlist stimmt
         std::thread::spawn(move || requests.iter().for_each(player::Request::play));
         self.show_notice(Notice { text: "Stream wird in mpv geöffnet…".into(), file: None, url: String::new(), undo: vec![] }, cx);
@@ -1018,6 +1037,7 @@ impl HyperApp {
                     return;
                 }
             }
+            Playback::Now(now) => return self.on_now(now, cx),
             Playback::Finished { file } => {
                 let Some(key) = self.playing_key(&file) else { return };
                 self.subs.set_watched(&key, true);
@@ -1031,6 +1051,9 @@ impl HyperApp {
                 }
             }
             Playback::Failed { file, error } => {
+                if self.now.as_ref().is_some_and(|n| n.file == file) {
+                    self.now = None;
+                }
                 if self.playing.remove(&file).is_none() {
                     return;
                 }
@@ -1038,7 +1061,10 @@ impl HyperApp {
                 let text = if error.is_empty() { "mpv konnte das Video nicht öffnen".to_string() } else { format!("Abspielen fehlgeschlagen: {error}") };
                 self.show_notice(Notice { text, file: None, url: String::new(), undo: vec![] }, cx);
             }
-            Playback::Closed => self.playing.clear(),
+            Playback::Closed => {
+                self.playing.clear();
+                self.now = None;
+            }
         }
         cx.notify();
     }
@@ -1258,6 +1284,13 @@ impl HyperApp {
         cx.notify();
     }
 
+    /// Nach neuen Downloads dorthin, wo man sie sieht (die Startseite zeigt sie auch)
+    fn show_downloads(&mut self, cx: &mut Context<Self>) {
+        if self.page != Page::Home {
+            self.navigate(Page::Downloads, cx);
+        }
+    }
+
     /// Kurze Einblendung unten rechts, verschwindet nach 8 Sekunden
     fn show_notice(&mut self, notice: Notice, cx: &mut Context<Self>) {
         self.notice_epoch = self.notice_epoch.wrapping_add(1);
@@ -1307,7 +1340,7 @@ impl HyperApp {
         self.subs
             .items
             .iter()
-            .find(|i| i.url == url)
+            .find(|i| subs::video_key(&i.url) == subs::video_key(url))
             .map(subs::thumb_path)
             .filter(|p| p.exists())
             .or_else(|| subs::thumb_for_url(url).map(|(p, _)| p).filter(|p| p.exists()))
@@ -1332,6 +1365,10 @@ impl HyperApp {
 
     // --------------------------------------------------------- Seitenleiste ----
 
+    fn sidebar_width(&self) -> f32 {
+        if self.cfg.sidebar_slim { 68. } else { 220. }
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (accent, muted, fg, border) = (theme.primary, theme.muted_foreground, theme.foreground, theme.border);
@@ -1340,11 +1377,16 @@ impl HyperApp {
         let active = self.active_count();
         let new_subs = self.subs.new_count();
         let page = self.page;
+        let slim = self.cfg.sidebar_slim;
 
         let item = |id: &'static str, label: &'static str, icon: IconName, p: Page, badge: Option<String>, cx: &mut Context<Self>| {
             let selected = page == p;
             h_flex()
                 .id(id)
+                .relative()
+                .when(slim, |d| {
+                    d.h(px(42.)).justify_center().tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx))
+                })
                 .gap_2p5()
                 .px_2p5()
                 .py_2()
@@ -1354,9 +1396,10 @@ impl HyperApp {
                 .when(selected, |d| d.bg(selected_bg).font_weight(FontWeight::MEDIUM))
                 .hover(|s| s.bg(selected_bg))
                 .on_click(cx.listener(move |this, _, _, cx| this.navigate(p, cx)))
-                .child(Icon::new(icon).text_color(if selected { accent } else { muted }))
-                .child(div().flex_1().child(label))
-                .when_some(badge, |d, b| {
+                .child(Icon::new(icon).when(slim, |i| i.size_5()).text_color(if selected { accent } else { muted }))
+                .when(!slim, |d| d.child(div().flex_1().child(label)))
+                .when(slim && badge.is_some(), |d| d.child(div().absolute().top(px(7.)).right(px(9.)).size(px(8.)).rounded_full().bg(accent)))
+                .when_some(badge.filter(|_| !slim), |d, b| {
                     d.child(
                         div()
                             .px_1p5()
@@ -1401,7 +1444,7 @@ impl HyperApp {
         });
 
         v_flex()
-            .w(px(220.))
+            .w(px(self.sidebar_width()))
             .flex_none()
             .h_full()
             .p_3()
@@ -1415,9 +1458,11 @@ impl HyperApp {
                     .px_2p5()
                     .pt_1()
                     .pb_4()
+                    .when(slim, |d| d.justify_center())
                     .child(
                         div()
                             .size(px(28.))
+                            .flex_none()
                             .rounded_lg()
                             .bg(accent)
                             .flex()
@@ -1425,29 +1470,35 @@ impl HyperApp {
                             .justify_center()
                             .child(Icon::new(IconName::Download).text_color(on_accent)),
                     )
-                    .child(div().text_base().font_weight(FontWeight::BOLD).child("Hyperbolic")),
+                    .when(!slim, |d| d.child(div().text_base().font_weight(FontWeight::BOLD).child("Hyperbolic"))),
             )
+            .child(item("nav-home", "Start", IconName::House, Page::Home, None, cx))
             .child(item("nav-dl", "Downloads", IconName::Download, Page::Downloads, (active > 0).then(|| active.to_string()), cx))
             .child(item("nav-subs", "Abos", IconName::Rss, Page::Subs, (new_subs > 0).then(|| format!("{new_subs} neu")), cx))
             .child(item("nav-stats", "Statistik", IconName::ChartColumn, Page::Stats, None, cx))
             .child(item("nav-set", "Einstellungen", IconName::Settings, Page::Settings, None, cx))
             .child(div().flex_1())
-            .child(status)
+            .when(!slim, |d| d.child(status))
     }
 
     // ----------------------------------------------------------- Downloads ----
 
-    fn render_downloads(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Link-Zeile und Hinweise über dem Inhalt (Start und Downloads)
+    fn with_top_bar(&self, full: bool, content: AnyElement, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
         let (muted, warning) = (theme.muted_foreground, theme.warning);
 
         let input_row = h_flex()
             .gap_2()
             .child(div().flex_1().child(Input::new(&self.ui.url_input).large().cleanable(true).prefix(Icon::new(IconName::Link).text_color(muted))))
-            .child(div().w(px(230.)).child(Select::new(&self.ui.quality_override).large().title_prefix("Qualität: ")))
+            // Auf der Startseite nur zeigen, wenn etwas anderes als "Standard" gewählt ist
+            .when(full || self.ui.quality_override.read(cx).selected_index(cx).is_some_and(|i| i.row > 0), |row| {
+                row.child(div().w(px(230.)).child(Select::new(&self.ui.quality_override).large().title_prefix("Qualität: ")))
+            })
             .child(
                 Button::new("paste")
                     .large()
+                    .h(px(44.))
                     .icon(IconName::ClipboardPaste)
                     .tooltip("Aus Zwischenablage einfügen & laden (Strg+V)")
                     .on_click(cx.listener(|this, _, _, cx| this.paste_and_add(cx))),
@@ -1456,6 +1507,7 @@ impl HyperApp {
                 row.child(
                     Button::new("stream")
                         .large()
+                    .h(px(44.))
                         .icon(IconName::Play)
                         .label("Streamen")
                         .tooltip("Direkt in mpv ansehen, ohne Download. SponsorBlock-Teile werden übersprungen")
@@ -1466,6 +1518,8 @@ impl HyperApp {
                 Button::new("go")
                     .primary()
                     .large()
+                    .h(px(44.))
+                    .icon(IconName::Download)
                     .label("Laden")
                     .on_click(cx.listener(|this, _, window, cx| this.add_from_input(window, cx))),
             );
@@ -1492,6 +1546,48 @@ impl HyperApp {
             }
         });
 
+        v_flex()
+            .size_full()
+            .px_8()
+            .pt_6()
+            .gap_5()
+            .child(input_row)
+            .when_some(self.ytdlp_outdated.clone(), |this, (installed, latest)| {
+                this.child(
+                    banner(
+                        IconName::TriangleAlert,
+                        warning,
+                        format!("yt-dlp ist veraltet ({installed}, aktuell {latest}). Bei YouTube-Fehlern hilft „sudo pacman -Syu yt-dlp“ – oder eine eigene, automatisch aktuelle Kopie."),
+                    )
+                    .child(
+                        Button::new("outdated-fix")
+                            .small()
+                            .label("Eigene Kopie verwenden")
+                            .loading(self.updating)
+                            .on_click(cx.listener(|this, _, _, cx| this.update_ytdlp(cx))),
+                    ),
+                )
+            })
+            .when(self.quit_when_done, |this| {
+                this.child(
+                    banner(IconName::Power, muted, "Hyperbolic beendet sich, sobald alle Downloads fertig sind.".into()).child(
+                        Button::new("quit-undo")
+                            .ghost()
+                            .small()
+                            .label("Doch nicht")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.quit_when_done = false;
+                                cx.notify();
+                            })),
+                    ),
+                )
+            })
+            .when_some(warning_text, |this, w| this.child(banner(IconName::TriangleAlert, warning, w.to_string())))
+            .child(content)
+    }
+
+    fn render_downloads(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
         let active: Vec<&Job> = self.jobs.iter().rev().filter(|j| matches!(j.state, JobState::Running | JobState::Queued)).collect();
         let done: Vec<&Job> = self.jobs.iter().rev().filter(|j| !matches!(j.state, JobState::Running | JobState::Queued)).collect();
         let heading = |text: String| div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(text.to_uppercase());
@@ -1519,6 +1615,7 @@ impl HyperApp {
                     v_flex()
                         .gap_5()
                         .pr_2()
+                        .pb_6()
                         .when(!active.is_empty(), |this| {
                             this.child(
                                 v_flex()
@@ -1582,44 +1679,7 @@ impl HyperApp {
                 .into_any_element()
         };
 
-        v_flex()
-            .size_full()
-            .px_8()
-            .py_6()
-            .gap_5()
-            .child(input_row)
-            .when_some(self.ytdlp_outdated.clone(), |this, (installed, latest)| {
-                this.child(
-                    banner(
-                        IconName::TriangleAlert,
-                        warning,
-                        format!("yt-dlp ist veraltet ({installed}, aktuell {latest}). Bei YouTube-Fehlern hilft „sudo pacman -Syu yt-dlp“ – oder eine eigene, automatisch aktuelle Kopie."),
-                    )
-                    .child(
-                        Button::new("outdated-fix")
-                            .small()
-                            .label("Eigene Kopie verwenden")
-                            .loading(self.updating)
-                            .on_click(cx.listener(|this, _, _, cx| this.update_ytdlp(cx))),
-                    ),
-                )
-            })
-            .when(self.quit_when_done, |this| {
-                this.child(
-                    banner(IconName::Power, muted, "Hyperbolic beendet sich, sobald alle Downloads fertig sind.".into()).child(
-                        Button::new("quit-undo")
-                            .ghost()
-                            .small()
-                            .label("Doch nicht")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.quit_when_done = false;
-                                cx.notify();
-                            })),
-                    ),
-                )
-            })
-            .when_some(warning_text, |this, w| this.child(banner(IconName::TriangleAlert, warning, w.to_string())))
-            .child(content)
+        self.with_top_bar(true, content, cx)
     }
 
     /// Badges eines Downloads: Qualität, Container, SponsorBlock-Ersparnis
@@ -1864,7 +1924,7 @@ impl HyperApp {
 
     fn load_thumbs(&mut self, cx: &mut Context<Self>) {
         let items = self.subs.items.clone();
-        let keep: Vec<PathBuf> = self.jobs.iter().filter_map(|j| subs::thumb_for_url(&j.url)).map(|(p, _)| p).collect();
+        let keep: Vec<PathBuf> = self.jobs.iter().map(|j| &j.url).chain(self.subs.progress.keys()).filter_map(|u| subs::thumb_for_url(u)).map(|(p, _)| p).collect();
         cx.spawn(async move |this, cx| {
             let new = cx
                 .background_executor()
@@ -1925,11 +1985,11 @@ impl HyperApp {
         .detach();
     }
 
-    fn render_subs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_subs(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (muted, border, card_bg, success, accent, fg, on_accent) =
             (theme.muted_foreground, theme.border, theme.secondary, theme.success, theme.primary, theme.foreground, theme.primary_foreground);
-        let grid = self.cfg.subs_grid;
+        let grid = self.cfg.subs_tiles;
 
         let status = if self.subs_busy {
             "Wird abgefragt…".to_string()
@@ -1940,20 +2000,38 @@ impl HyperApp {
                 1 => "vor 1 Min.".to_string(),
                 m => format!("vor {m} Min."),
             };
-            format!("Aktualisiert {ago} · automatisch alle 30 Min. · geladen wird nur per Klick")
+            format!("Aktualisiert {ago} · geladen wird nur per Klick")
         } else {
             "Automatisch alle 30 Min. · geladen wird nur per Klick".to_string()
         };
 
         let view_btn = |id: &'static str, label: &'static str, icon: IconName, on: bool, cx: &mut Context<Self>| {
-            let b = Button::new(id).small().icon(icon).label(label);
+            let b = Button::new(id).small().icon(icon).tooltip(label);
             let b = if on { b } else { b.ghost() };
             b.on_click(cx.listener(move |this, _, _, cx| {
-                this.cfg.subs_grid = id == "view-grid";
+                this.cfg.subs_tiles = id == "view-grid";
                 this.cfg.save();
                 cx.notify();
             }))
         };
+        let filter = self.sub_filter.clone();
+        let unwatched = self.subs.items.iter().any(|i| !i.watched && filter.as_deref().is_none_or(|f| i.sub_url == f));
+        let mark_filter = filter.clone();
+        let mark_all = Button::new("mark-all")
+            .icon(IconName::Eye)
+            .label("Alle als gesehen")
+            .tooltip(if filter.is_some() { "Alle Videos dieses Kanals als gesehen markieren" } else { "Alle Videos aller Abos als gesehen markieren" })
+            .disabled(!unwatched)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let undo = this.subs.mark_all_watched(mark_filter.as_deref());
+                this.subs.save();
+                let text = match undo.len() {
+                    1 => "1 Video als gesehen markiert".to_string(),
+                    n => format!("{n} Videos als gesehen markiert"),
+                };
+                this.show_notice(Notice { text, file: None, url: String::new(), undo }, cx);
+                cx.notify();
+            }));
         let header = h_flex()
             .gap_3()
             .child(
@@ -1981,7 +2059,15 @@ impl HyperApp {
                     .loading(self.subs_busy)
                     .disabled(self.subs.subs.is_empty())
                     .on_click(cx.listener(|this, _, _, cx| this.refresh_subs(cx))),
-            );
+            )
+            .when(!self.subs.subs.is_empty(), |d| d.child(mark_all))
+            .child(Button::new("sub-open").primary().icon(IconName::Rss).label("Kanal abonnieren").on_click(cx.listener(|this, _, window, cx| {
+                this.sub_add_open = !this.sub_add_open;
+                if this.sub_add_open {
+                    this.ui.sub_input.update(cx, |s, cx| s.focus(window, cx));
+                }
+                cx.notify();
+            })));
 
         let add_row = h_flex()
             .gap_2()
@@ -1995,21 +2081,20 @@ impl HyperApp {
                     .on_click(cx.listener(|this, _, window, cx| this.add_sub(window, cx))),
             );
 
-        // Kanal-Chips: Klick filtert, × entfernt das Abo
-        let filter = self.sub_filter.clone();
+        // Kanal-Chips: Klick filtert, × (am gewählten Kanal) entfernt das Abo
         let chip = |id: (&'static str, usize), label: String, selected: bool, target: Option<String>, removable: Option<String>, cx: &mut Context<Self>| {
             h_flex()
                 .id(id)
                 .gap_1()
-                .h(px(30.))
+                .h(px(34.))
                 .pl_3()
                 .pr(px(if removable.is_some() { 4. } else { 12. }))
                 .rounded_full()
                 .border_1()
                 .border_color(if selected { accent } else { border })
-                .when(selected, |d| d.bg(card_bg))
+                .when(selected, |d| d.bg(accent).font_weight(FontWeight::SEMIBOLD))
                 .text_sm()
-                .text_color(if selected { fg } else { muted })
+                .text_color(if selected { on_accent } else { fg })
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.sub_filter = target.clone();
@@ -2019,7 +2104,7 @@ impl HyperApp {
                 .when_some(removable, |d, url| {
                     d.child(
                         Button::new(("sub-rm", id.1))
-                            .ghost()
+                            .primary()
                             .xsmall()
                             .icon(IconName::X)
                             .tooltip("Abo entfernen")
@@ -2044,29 +2129,9 @@ impl HyperApp {
         ));
         for (i, sub) in self.subs.subs.iter().enumerate() {
             let sel = filter.as_deref() == Some(sub.url.as_str());
-            chips = chips.child(chip(("chip", i + 1), sub.name.clone(), sel, Some(sub.url.clone()), Some(sub.url.clone()), cx));
+            chips = chips.child(chip(("chip", i + 1), sub.name.clone(), sel, Some(sub.url.clone()), sel.then(|| sub.url.clone()), cx));
         }
-        let unwatched = self.subs.items.iter().any(|i| !i.watched && filter.as_deref().is_none_or(|f| i.sub_url == f));
-        let mark_filter = filter.clone();
-        chips = chips.child(div().flex_1()).child(
-            Button::new("mark-all")
-                .ghost()
-                .small()
-                .icon(IconName::Eye)
-                .label("Alle als gesehen")
-                .tooltip(if filter.is_some() { "Alle Videos dieses Kanals als gesehen markieren" } else { "Alle Videos aller Abos als gesehen markieren" })
-                .disabled(!unwatched)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let undo = this.subs.mark_all_watched(mark_filter.as_deref());
-                    this.subs.save();
-                    let text = match undo.len() {
-                        1 => "1 Video als gesehen markiert".to_string(),
-                        n => format!("{n} Videos als gesehen markiert"),
-                    };
-                    this.show_notice(Notice { text, file: None, url: String::new(), undo }, cx);
-                    cx.notify();
-                })),
-        );
+        chips = chips.child(div().flex_1());
         chips = chips.child(
             Switch::new("hide-dl")
                 .checked(self.cfg.subs_hide_watched)
@@ -2189,15 +2254,9 @@ impl HyperApp {
                 .text_color(on_accent)
                 .child("NEU")
         };
-        let thumb_with_overlays = |item: &subs::FeedItem, w: Option<f32>, h: f32, cx: &App| {
+        let thumb_with_overlays = |item: &subs::FeedItem, w: f32, h: f32, cx: &App| {
             let p = Some(subs::thumb_path(item)).filter(|p| p.exists());
-            let base = match w {
-                Some(w) => self.thumb(p, w, h, false, cx),
-                None => {
-                    let t = self.thumb(p, 10., h, false, cx);
-                    t.w_full()
-                }
-            };
+            let base = self.thumb(p, w, h, false, cx);
             base.when(item.watched, |d| d.opacity(0.45))
                 .when_some(self.subs.progress(&item.url), |d, p| {
                     d.child(
@@ -2225,7 +2284,6 @@ impl HyperApp {
                             .child(fmt_eta(dur as u64)),
                     )
                 })
-                .when(item.is_new && w.is_none(), |d| d.child(div().absolute().left(px(8.)).top(px(8.)).child(new_badge())))
         };
 
         let list: AnyElement = if self.subs.subs.is_empty() {
@@ -2248,31 +2306,19 @@ impl HyperApp {
                 .child("Keine Videos für diese Auswahl")
                 .into_any_element()
         } else if grid {
-            let cards = items.into_iter().map(|(i, item)| {
-                let mut meta = vec![item.channel.clone(), subs::fmt_relative(item.time())];
-                if filter.is_some() {
-                    meta.remove(0);
-                }
-                v_flex()
-                    .gap_2()
-                    .min_w_0()
-                    .child(thumb_with_overlays(item, None, 132., cx))
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).line_clamp(2).h(px(44.)).child(item.title.clone()))
-                    .child(div().min_w_0().truncate().text_xs().text_color(muted).child(meta.join(" · ")))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .justify_between()
-                            .child(eye(i, item, cx))
-                            .child(action(i, item, cx)),
-                    )
-            });
+            let cards: Vec<AnyElement> = items
+                .into_iter()
+                .map(|(i, item)| {
+                    let tile = self.sub_tile(item, filter.is_none(), cx);
+                    self.render_tile(("sub-tile", i), tile, cx)
+                })
+                .collect();
             div()
                 .id(("subs-grid", self.thumbs_epoch as usize))
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scrollbar()
-                .child(div().grid().grid_cols(4).gap_4().pr_2().children(cards))
+                .child(div().grid().grid_cols(self.tile_columns(window)).gap_x(px(home::TILE_GAP)).gap_y_6().pr_2().pb_6().children(cards))
                 .into_any_element()
         } else {
             let rows = items.into_iter().map(|(i, item)| {
@@ -2292,7 +2338,7 @@ impl HyperApp {
                     .border_1()
                     .border_color(border)
                     .bg(card_bg)
-                    .child(thumb_with_overlays(item, Some(128.), 72., cx))
+                    .child(thumb_with_overlays(item, 128., 72., cx))
                     .child(
                         v_flex()
                             .flex_1()
@@ -2314,17 +2360,17 @@ impl HyperApp {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scrollbar()
-                .child(v_flex().gap_2().pr_2().children(rows))
+                .child(v_flex().gap_2().pr_2().pb_6().children(rows))
                 .into_any_element()
         };
 
         v_flex()
             .size_full()
             .px_8()
-            .py_6()
+            .pt_6()
             .gap_4()
             .child(header)
-            .child(add_row)
+            .when(self.sub_add_open || self.subs.subs.is_empty(), |d| d.child(add_row))
             .when(!self.subs.subs.is_empty(), |this| this.child(chips))
             .child(list)
     }
@@ -2566,20 +2612,26 @@ impl HyperApp {
     }
 
     fn section(title: &str) -> Div {
-        v_flex().gap_3().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title.to_string()))
+        v_flex().child(div().pb_2().text_lg().font_weight(FontWeight::BOLD).child(title.to_string()))
     }
 
+    /// Zeile: links Name und Erklärung, rechts das Bedienelement (rutscht bei wenig Platz darunter)
     fn row(label: &str, hint: Option<&str>, control: impl IntoElement, muted: Hsla) -> Div {
         h_flex()
-            .gap_4()
+            .flex_wrap()
+            .gap_x_6()
+            .gap_y_2()
+            .py_4()
+            .border_b_1()
+            .border_color(muted.opacity(0.2))
             .child(
                 v_flex()
-                    .w(px(260.))
-                    .flex_none()
-                    .child(div().text_sm().child(label.to_string()))
+                    .flex_1()
+                    .min_w(px(230.))
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label.to_string()))
                     .when_some(hint, |this, h| this.child(div().text_xs().text_color(muted).child(h.to_string()))),
             )
-            .child(div().flex_1().child(control))
+            .child(div().flex_none().max_w_full().child(control))
     }
 
     fn cfg_check(
@@ -2599,15 +2651,92 @@ impl HyperApp {
 
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
-        let sep = || div().h(px(1.)).bg(border);
 
-        // ---- Allgemein ----
+        let cards: Vec<AnyElement> = [Design::Light, Design::Grey, Design::Dark].into_iter().enumerate().map(|(i, d)| self.design_card(i, d, cx)).collect();
+        let look = Self::section("Aussehen")
+            .child(
+                v_flex()
+                    .gap_3()
+                    .pb_4()
+                    .border_b_1()
+                    .border_color(muted.opacity(0.2))
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Design"))
+                    .child(h_flex().flex_wrap().gap_3().children(cards))
+                    .child(Checkbox::new("design-system").label("Dem System folgen").checked(self.cfg.design == Design::System).on_click(cx.listener(|this, v: &bool, window, cx| {
+                        let d = if *v {
+                            Design::System
+                        } else if cx.theme().mode.is_dark() {
+                            Design::Dark
+                        } else {
+                            Design::Light
+                        };
+                        this.set_design(d, window, cx);
+                    }))),
+            )
+            .child(Self::row(
+                "Akzentfarbe",
+                Some("Färbt Knöpfe, Fortschritt, Markierungen und Zähler"),
+                {
+                    let current = accent::parse(&self.cfg.accent);
+                    let fg = cx.theme().foreground;
+                    let swatches = h_flex().gap_2().flex_wrap().children(accent::PRESETS.iter().enumerate().map(|(i, (name, hex))| {
+                        let c = accent::parse(hex).unwrap();
+                        let selected = current == Some(c);
+                        let hex = hex.to_string();
+                        div()
+                            .id(("accent", i))
+                            .size(px(28.))
+                            .rounded_full()
+                            .bg(c)
+                            .cursor_pointer()
+                            .border_2()
+                            .border_color(if selected { fg } else { c })
+                            .tooltip({
+                                let name = name.to_string();
+                                move |window, cx| gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_accent(&hex, window, cx);
+                                let h = hex.clone();
+                                this.ui.accent_input.update(cx, |s, cx| s.set_value(h, window, cx));
+                            }))
+                    }));
+                    v_flex().gap_2().child(swatches).child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().text_xs().text_color(muted).child("Eigene Farbe (Hex):"))
+                            .child(div().w(px(120.)).child(Input::new(&self.ui.accent_input).small())),
+                    )
+                },
+                muted,
+            ))
+            .child(Self::row(
+                "Schmale Seitenleiste",
+                Some("Nur Symbole, mehr Platz für Videos"),
+                self.cfg_check("slim", "Nur Symbole", |c| c.sidebar_slim, |c, v| c.sidebar_slim = v, cx),
+                muted,
+            ))
+            .child(Self::row(
+                "Startseite",
+                Some("Damit geht Hyperbolic auf"),
+                h_flex().gap_1().children(StartPage::ALL.into_iter().enumerate().map(|(i, p)| {
+                    let b = Button::new(("start-page", i)).small().label(p.label());
+                    let b = if p == self.cfg.start_page { b.primary() } else { b.ghost() };
+                    b.on_click(cx.listener(move |this, _, _, cx| {
+                        this.cfg.start_page = p;
+                        this.cfg.save();
+                        cx.notify();
+                    }))
+                })),
+                muted,
+            ));
+
         let general = Self::section("Allgemein")
             .child(Self::row(
                 "Zielordner",
                 Some("Alle Downloads landen hier"),
                 h_flex()
+                    .w(px(400.))
                     .gap_2()
                     .child(div().flex_1().child(Input::new(&self.ui.dir_input)))
                     .child(
@@ -2621,40 +2750,7 @@ impl HyperApp {
             .child(Self::row(
                 "Dateiname",
                 Some("yt-dlp-Vorlage"),
-                Input::new(&self.ui.template_input),
-                muted,
-            ))
-            .child(Self::row(
-                "Parallele Downloads",
-                Some("Mehrere Videos gleichzeitig – bringt bei schneller Leitung am meisten"),
-                div().w(px(120.)).child(Select::new(&self.ui.parallel_select)),
-                muted,
-            ))
-            .child(Self::row(
-                "Gleichzeitige Fragmente",
-                Some("Pro Download (yt-dlp -N). Beschleunigt Livestreams, Twitch, Vimeo u. a.; normale YouTube-Videos laden ohnehin am Stück"),
-                div().w(px(120.)).child(Select::new(&self.ui.fragments_select)),
-                muted,
-            ))
-            .child(Self::row(
-                "Mehrere Verbindungen pro Datei",
-                Some("Lädt einzelne Dateien über aria2c in mehreren Teilen gleichzeitig. Wird bei YouTube automatisch nicht genutzt – dort ist yt-dlp allein schneller."),
-                v_flex()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .child(self.cfg_check("aria2", "aria2c verwenden", |c| c.use_aria2, |c, v| c.use_aria2 = v, cx))
-                            .child(div().w(px(110.)).child(Select::new(&self.ui.aria2_select).title_prefix("× "))),
-                    )
-                    .when(self.cfg.use_aria2 && self.tools.as_ref().is_some_and(|t| t.aria2.is_none()), |this| {
-                        this.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().warning)
-                                .child("aria2 ist nicht installiert – Downloads laufen normal weiter. Installieren: sudo pacman -S aria2"),
-                        )
-                    }),
+                div().w(px(400.)).child(Input::new(&self.ui.template_input)),
                 muted,
             ))
             .child(Self::row(
@@ -2705,58 +2801,40 @@ impl HyperApp {
                     cx.notify();
                 })),
                 muted,
-            ))
+            ));
+
+        let speed = Self::section("Geschwindigkeit")
             .child(Self::row(
-                "Design",
-                None,
-                h_flex().gap_1().children(Design::ALL.into_iter().enumerate().map(|(i, d)| {
-                    let b = Button::new(("design", i)).small().label(d.label());
-                    let b = if d == self.cfg.design { b.primary() } else { b.ghost() };
-                    b.on_click(cx.listener(move |this, _, window, cx| {
-                        this.cfg.design = d;
-                        this.cfg.save();
-                        accent::apply_design(d, &this.cfg.accent, cx);
-                        window.refresh();
-                        cx.notify();
-                    }))
-                })),
+                "Parallele Downloads",
+                Some("Mehrere Videos gleichzeitig – bringt bei schneller Leitung am meisten"),
+                div().w(px(120.)).child(Select::new(&self.ui.parallel_select)),
                 muted,
             ))
             .child(Self::row(
-                "Akzentfarbe",
-                Some("Färbt Knöpfe, Fortschritt, Markierungen und Zähler"),
-                {
-                    let current = accent::parse(&self.cfg.accent);
-                    let fg = cx.theme().foreground;
-                    let swatches = h_flex().gap_2().flex_wrap().children(accent::PRESETS.iter().enumerate().map(|(i, (name, hex))| {
-                        let c = accent::parse(hex).unwrap();
-                        let selected = current == Some(c);
-                        let hex = hex.to_string();
-                        div()
-                            .id(("accent", i))
-                            .size(px(28.))
-                            .rounded_full()
-                            .bg(c)
-                            .cursor_pointer()
-                            .border_2()
-                            .border_color(if selected { fg } else { c })
-                            .tooltip({
-                                let name = name.to_string();
-                                move |window, cx| gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(window, cx)
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.set_accent(&hex, window, cx);
-                                let h = hex.clone();
-                                this.ui.accent_input.update(cx, |s, cx| s.set_value(h, window, cx));
-                            }))
-                    }));
-                    v_flex().gap_2().child(swatches).child(
+                "Gleichzeitige Fragmente",
+                Some("Pro Download (yt-dlp -N). Beschleunigt Livestreams, Twitch, Vimeo u. a.; normale YouTube-Videos laden ohnehin am Stück"),
+                div().w(px(120.)).child(Select::new(&self.ui.fragments_select)),
+                muted,
+            ))
+            .child(Self::row(
+                "Mehrere Verbindungen pro Datei",
+                Some("Lädt einzelne Dateien über aria2c in mehreren Teilen gleichzeitig. Wird bei YouTube automatisch nicht genutzt – dort ist yt-dlp allein schneller."),
+                v_flex()
+                    .gap_2()
+                    .child(
                         h_flex()
-                            .gap_2()
-                            .child(div().text_xs().text_color(muted).child("Eigene Farbe (Hex):"))
-                            .child(div().w(px(120.)).child(Input::new(&self.ui.accent_input).small())),
+                            .gap_3()
+                            .child(self.cfg_check("aria2", "aria2c verwenden", |c| c.use_aria2, |c, v| c.use_aria2 = v, cx))
+                            .child(div().w(px(110.)).child(Select::new(&self.ui.aria2_select).title_prefix("× "))),
                     )
-                },
+                    .when(self.cfg.use_aria2 && self.tools.as_ref().is_some_and(|t| t.aria2.is_none()), |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().warning)
+                                .child("aria2 ist nicht installiert – Downloads laufen normal weiter. Installieren: sudo pacman -S aria2"),
+                        )
+                    }),
                 muted,
             ));
 
@@ -2764,7 +2842,7 @@ impl HyperApp {
         let quality = Self::section("Qualität & Format")
             .child(Self::row(
                 "Standardqualität",
-                Some("Gilt für jeden Download, außer du wählst oben etwas anderes"),
+                Some("Gilt für jeden Download, außer du wählst unter „Downloads“ etwas anderes"),
                 div().w(px(240.)).child(Select::new(&self.ui.quality_select)),
                 muted,
             ))
@@ -2820,7 +2898,7 @@ impl HyperApp {
                 })
             }) as Rc<dyn Fn(SbAction, &mut App)>
         };
-        let mut cats = v_flex().gap_2();
+        let mut cats = v_flex();
         for (i, (key, label)) in SB_CATEGORIES.iter().enumerate() {
             let this = this.clone();
             let on = Rc::new(move |a: SbAction, cx: &mut App| {
@@ -2830,18 +2908,7 @@ impl HyperApp {
                     cx.notify();
                 })
             });
-            cats = cats.child(
-                h_flex()
-                    .gap_4()
-                    .child(
-                        v_flex()
-                            .w(px(260.))
-                            .flex_none()
-                            .child(div().text_sm().child(*label))
-                            .child(div().text_xs().text_color(muted).child(sb_hint(key))),
-                    )
-                    .child(segmented(("sb", i), Some(self.cfg.sb_action(key)), on)),
-            );
+            cats = cats.child(Self::row(label, Some(sb_hint(key)), segmented(("sb", i), Some(self.cfg.sb_action(key)), on), muted));
         }
         let sponsor = Self::section("SponsorBlock")
             .child(
@@ -2905,8 +2972,7 @@ impl HyperApp {
                 }),
         };
         let ytdlp = Self::section("yt-dlp & Werkzeuge")
-            .child(tools)
-            .child(self.cfg_check(
+            .child(v_flex().gap_4().pb_4().border_b_1().border_color(muted.opacity(0.2)).child(tools).child(self.cfg_check(
                 "autoupd",
                 "yt-dlp beim Start aktualisieren (eigene Kopie) bzw. veraltetes System-yt-dlp melden",
                 |c| c.auto_update_ytdlp,
@@ -2930,7 +2996,7 @@ impl HyperApp {
                             .on_click(cx.listener(|this, _, _, cx| this.refresh_tools(cx))),
                     )
                     .when_some(self.update_msg.clone(), |this, m| this.child(div().text_xs().text_color(muted).child(m))),
-            )
+            ))
             .child(Self::row(
                 "Cookies aus Browser",
                 Some("Für altersbeschränkte oder Mitglieder-Videos"),
@@ -2940,32 +3006,114 @@ impl HyperApp {
             .child(Self::row(
                 "Eigener yt-dlp-Pfad",
                 Some("Leer: verwaltete Kopie > System > AppImage"),
-                Input::new(&self.ui.ytdlp_input),
+                div().w(px(400.)).child(Input::new(&self.ui.ytdlp_input)),
                 muted,
             ));
 
-        div().id("settings").size_full().overflow_y_scrollbar().child(
-            v_flex()
-                .p_6()
-                .gap_6()
-                .max_w(px(860.))
-                .child(general)
-                .child(sep())
-                .child(quality)
-                .child(sep())
-                .child(sponsor)
-                .child(sep())
+        let groups = [("Aussehen", IconName::Palette), ("Allgemein", IconName::Settings), ("Qualität", IconName::Film), ("SponsorBlock", IconName::Scissors), ("Werkzeuge", IconName::Wrench)];
+        let tab = self.settings_tab;
+        let selected_bg = cx.theme().secondary;
+        let accent = cx.theme().primary;
+        let tabs = v_flex().w(px(170.)).flex_none().gap_1().children(groups.into_iter().enumerate().map(|(i, (name, icon))| {
+            h_flex()
+                .id(("settings-tab", i))
+                .gap_2p5()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .cursor_pointer()
+                .text_sm()
+                .when(tab == i, |d| d.bg(selected_bg).font_weight(FontWeight::SEMIBOLD))
+                .hover(|s| s.bg(selected_bg))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.settings_tab = i;
+                    cx.notify();
+                }))
+                .child(Icon::new(icon).text_color(if tab == i { accent } else { muted }))
+                .child(name)
+        }));
+        let group = match tab {
+            0 => look,
+            1 => general,
+            2 => quality,
+            3 => sponsor,
+            _ => v_flex()
+                .gap_8()
                 .child(ytdlp)
+                .child(speed)
                 .child(div().text_xs().text_color(muted).child(format!("Hyperbolic {}  ·  Einstellungen: {}", env!("CARGO_PKG_VERSION"), Config::path().display()))),
-        )
+        };
+        v_flex()
+            .size_full()
+            .px_8()
+            .pt_6()
+            .gap_5()
+            .child(div().text_xl().font_weight(FontWeight::BOLD).child("Einstellungen"))
+            .child(
+                h_flex().flex_1().min_h_0().items_start().gap_8().child(tabs).child(
+                    // Eigene ID je Gruppe: jede beginnt oben
+                    div()
+                        .id(("settings", tab))
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .overflow_y_scrollbar()
+                        .child(group.max_w(px(780.)).pr_3().pb_6()),
+                ),
+            )
+    }
+
+    fn set_design(&mut self, d: Design, window: &mut Window, cx: &mut Context<Self>) {
+        self.cfg.design = d;
+        self.cfg.save();
+        accent::apply_design(d, &self.cfg.accent, cx);
+        window.refresh();
+        cx.notify();
+    }
+
+    /// Kleine Vorschau eines Designs zum Anklicken
+    fn design_card(&self, i: usize, d: Design, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let accent = theme.primary;
+        let [bg, side, line, text]: [Hsla; 4] = accent::preview(d).map(|c| gpui_kit::rgb(c).into());
+        let bar = |w: f32, h: f32, c: Hsla| div().w(relative(w)).h(px(h)).rounded_full().bg(c);
+        v_flex()
+            .id(("design", i))
+            .w(px(122.))
+            .p_2()
+            .gap_2()
+            .items_center()
+            .rounded_xl()
+            .bg(theme.secondary)
+            .border_2()
+            .border_color(if self.cfg.design == d { accent } else { theme.secondary })
+            .cursor_pointer()
+            .text_sm()
+            .on_click(cx.listener(move |this, _, window, cx| this.set_design(d, window, cx)))
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(68.))
+                    .items_start()
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .bg(bg)
+                    .border_1()
+                    .border_color(line)
+                    .child(div().w(px(30.)).h_full().bg(side).border_r_1().border_color(line))
+                    .child(v_flex().flex_1().p_2p5().gap_2().child(bar(0.7, 6., text)).child(bar(0.9, 6., line)).child(div().w(px(34.)).h(px(14.)).rounded_sm().bg(accent))),
+            )
+            .child(d.label())
+            .into_any_element()
     }
 }
 
 impl Render for HyperApp {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.page {
+            Page::Home => self.render_home(window, cx),
             Page::Downloads => self.render_downloads(cx).into_any_element(),
-            Page::Subs => self.render_subs(cx).into_any_element(),
+            Page::Subs => self.render_subs(window, cx).into_any_element(),
             Page::Stats => self.render_stats(cx).into_any_element(),
             Page::Settings => self.render_settings(cx).into_any_element(),
         };
@@ -3026,14 +3174,21 @@ impl Render for HyperApp {
                 let k = &ev.keystroke;
                 if k.modifiers.control && !k.modifiers.alt && !k.modifiers.shift && k.key == "v" && !this.input_focused(window, cx) {
                     this.paste_and_add(cx);
-                    this.navigate(Page::Downloads, cx);
+                    this.show_downloads(cx);
                     cx.stop_propagation();
                 }
             }))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_sidebar(cx))
-            .child(div().relative().flex_1().min_w_0().h_full().child(body).children(toast))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(div().relative().flex_1().min_h_0().w_full().child(body).children(toast))
+                    .children(self.render_now(cx)),
+            )
     }
 }
 

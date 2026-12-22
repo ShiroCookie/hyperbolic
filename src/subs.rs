@@ -67,6 +67,9 @@ pub struct Subs {
     /// Angefangene Videos: letzte Stelle in mpv
     #[serde(default)]
     pub progress: std::collections::BTreeMap<String, Progress>,
+    /// Titel angefangener Videos, die in keinem Abo stehen (z. B. per Link gestreamt)
+    #[serde(default)]
+    pub titles: std::collections::BTreeMap<String, String>,
 }
 
 /// Bis wohin ein angefangenes Video lief (Sekunden)
@@ -74,6 +77,9 @@ pub struct Subs {
 pub struct Progress {
     pub pos: f64,
     pub dur: f64,
+    /// Zuletzt gesehen (Unix-Zeit); 0 = vor Version 0.11 gespeichert
+    #[serde(default)]
+    pub at: i64,
 }
 
 impl Progress {
@@ -176,6 +182,7 @@ impl Subs {
         if watched {
             // Fertig gesehen: beim nächsten Mal wieder von vorn
             changed |= self.progress.remove(&key).is_some();
+            self.titles.remove(&key);
         }
         for i in self.items.iter_mut().filter(|i| i.watched != watched && video_key(&i.url) == key) {
             i.watched = watched;
@@ -192,14 +199,35 @@ impl Subs {
     pub fn set_progress(&mut self, url: &str, pos: f64, dur: f64) -> bool {
         let key = video_key(url);
         if pos < MIN_PROGRESS {
+            self.titles.remove(&key);
             return self.progress.remove(&key).is_some();
         }
-        let old = self.progress.insert(key, Progress { pos, dur });
+        let old = self.progress.insert(key, Progress { pos, dur, at: now() });
         old.is_none_or(|o| o.pos as u64 != pos as u64)
     }
 
     pub fn progress(&self, url: &str) -> Option<Progress> {
         self.progress.get(&video_key(url)).copied()
+    }
+
+    /// Titel zu einem angefangenen Video merken, wenn kein Abo ihn kennt
+    pub fn set_title(&mut self, url: &str, title: &str) {
+        let key = video_key(url);
+        if !title.is_empty() && self.progress.contains_key(&key) && self.item(url).is_none() {
+            self.titles.insert(key, title.to_string());
+        }
+    }
+
+    pub fn item(&self, url: &str) -> Option<&FeedItem> {
+        let key = video_key(url);
+        self.items.iter().find(|i| video_key(&i.url) == key)
+    }
+
+    /// Angefangene Videos, zuletzt gesehene zuerst
+    pub fn started(&self) -> Vec<(String, Progress)> {
+        let mut v: Vec<_> = self.progress.iter().map(|(k, p)| (k.clone(), *p)).collect();
+        v.sort_by_key(|(_, p)| std::cmp::Reverse(p.at));
+        v
     }
 
     /// Ab hier weiterspielen
@@ -248,7 +276,7 @@ impl Subs {
 }
 
 /// Dasselbe Video trotz anderer Schreibweise (youtu.be, &t=…, Shorts) erkennen
-fn video_key(url: &str) -> String {
+pub fn video_key(url: &str) -> String {
     youtube_id(url).map_or_else(|| url.to_string(), |id| format!("https://www.youtube.com/watch?v={id}"))
 }
 
@@ -328,8 +356,8 @@ pub fn parse_flat(json: &str, sub_url: &str) -> Result<(String, Vec<FeedItem>), 
             let id = e.id.clone().unwrap_or_else(|| url.clone());
             let youtube = e.ie_key.as_deref() == Some("Youtube") || crate::ytdlp::is_youtube(&url);
             let thumb_url = if youtube && e.id.is_some() {
-                // Feste, kleine Vorschau (320×180) statt der wechselnden Links aus der Liste
-                Some(format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"))
+                // Feste Vorschau (480×270 plus schwarze Balken, die beim Zuschneiden wegfallen) statt der wechselnden Links aus der Liste
+                Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"))
             } else {
                 e.thumbnail.clone().or_else(|| {
                     // Möglichst ~320 px breit
@@ -419,7 +447,7 @@ pub fn youtube_id(url: &str) -> Option<String> {
 /// Vorschaubild für einen beliebigen Download-Link (nur YouTube): (Pfad im Cache, Bild-URL)
 pub fn thumb_for_url(url: &str) -> Option<(PathBuf, String)> {
     let id = youtube_id(url)?;
-    Some((thumbs_dir().join(format!("{id}.jpg")), format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg")))
+    Some((thumbs_dir().join(format!("{id}.jpg")), format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")))
 }
 
 /// Lädt ein einzelnes Bild in den Cache (blockierend)
@@ -511,7 +539,7 @@ mod tests {
         let (name, items) = parse_flat(YT, "https://www.youtube.com/@test/videos").unwrap();
         assert_eq!(name, "Testkanal");
         assert_eq!(items.len(), 2, "Premiere wird ausgelassen");
-        assert_eq!(items[0].thumb_url.as_deref(), Some("https://i.ytimg.com/vi/vid00000001/mqdefault.jpg"));
+        assert_eq!(items[0].thumb_url.as_deref(), Some("https://i.ytimg.com/vi/vid00000001/hqdefault.jpg"));
         assert_eq!(items[0].timestamp, Some(1797000000));
         assert_eq!((items[0].rank, items[1].rank), (0, 1));
     }
@@ -572,7 +600,7 @@ mod tests {
         }
         assert_eq!(youtube_id("https://www.youtube.com/@kanal"), None);
         assert_eq!(youtube_id("https://vimeo.com/123456"), None);
-        assert!(thumb_for_url("https://youtu.be/dQw4w9WgXcQ").unwrap().1.ends_with("/vi/dQw4w9WgXcQ/mqdefault.jpg"));
+        assert!(thumb_for_url("https://youtu.be/dQw4w9WgXcQ").unwrap().1.ends_with("/vi/dQw4w9WgXcQ/hqdefault.jpg"));
     }
 
     #[test]
@@ -610,6 +638,14 @@ mod tests {
         assert!(s.set_progress(url, 2.0, 600.0));
         assert_eq!(s.resume_at(url), None);
         s.set_progress(url, 300.0, 600.0);
+        let link = "https://example.com/v";
+        s.set_progress(link, 30.0, 60.0);
+        s.set_title(link, "Ein Stream");
+        s.progress.get_mut(link).unwrap().at += 5;
+        assert_eq!(s.started()[0].0, link, "zuletzt gesehen zuerst");
+        assert_eq!(s.titles.get(link).map(String::as_str), Some("Ein Stream"));
+        s.set_watched(link, true);
+        assert!(s.titles.is_empty());
         assert!(s.set_watched(url, true));
         assert_eq!(s.progress(url), None);
     }

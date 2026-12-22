@@ -42,6 +42,8 @@ pub enum Playback {
     Started { file: PathBuf, key: String, tracked: bool },
     /// Aktuelle Stelle in Sekunden (nur bis das Video als gesehen gilt)
     Position { file: PathBuf, pos: f64, dur: f64 },
+    /// Was mpv gerade zeigt (für die Leiste unten), bei jeder Abfrage
+    Now(Now),
     /// Bis WATCHED_AT oder bis zum Ende gelaufen
     Finished { file: PathBuf },
     /// Nächstes Video oder mpv geschlossen
@@ -50,6 +52,44 @@ pub enum Playback {
     Failed { file: PathBuf, error: String },
     /// mpv ist beendet
     Closed,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Now {
+    pub file: PathBuf,
+    /// Titel laut mpv (bei Streams der Videotitel)
+    pub title: String,
+    pub pos: f64,
+    pub dur: f64,
+    pub paused: bool,
+    /// Nächster Eintrag der Playlist: (Datei oder Link, Titel falls bekannt)
+    pub next: Option<(PathBuf, Option<String>)>,
+}
+
+/// Knöpfe der Leiste unten
+#[derive(Debug, Clone, Copy)]
+pub enum Control {
+    TogglePause,
+    Back10,
+    Next,
+}
+
+/// Schickt einen Knopfdruck an das laufende mpv (im Hintergrund)
+pub fn control(c: Control) {
+    let cmd = match c {
+        Control::TogglePause => serde_json::json!(["cycle", "pause"]),
+        Control::Back10 => serde_json::json!(["seek", -10, "relative"]),
+        Control::Next => serde_json::json!(["playlist-next"]),
+    };
+    std::thread::spawn(move || send(&socket_path(), cmd));
+}
+
+/// Eintrag nach dem laufenden in mpvs Playlist
+fn next_entry(playlist: &serde_json::Value) -> Option<(PathBuf, Option<String>)> {
+    let list = playlist.as_array()?;
+    let current = list.iter().position(|e| e["current"] == true)?;
+    let e = list.get(current + 1)?;
+    Some((PathBuf::from(e["filename"].as_str()?), e["title"].as_str().map(str::to_string)))
 }
 
 /// Einstellungen, mit denen mpv einen Link über yt-dlp streamt
@@ -329,7 +369,8 @@ fn observe_loop(mut stream: UnixStream, tracker: &mut Tracker, tx: &Sender<Playb
     stream.write_all(b"{\"command\":[\"request_log_messages\",\"error\"],\"request_id\":99}\n")?;
     let (mut opening, mut error) = (None::<PathBuf>, String::new());
     // Den Pfad zweimal: hat er sich zwischendrin geändert, gehört die Stelle evtl. zum anderen Video
-    const PROPS: [&str; 4] = ["path", "time-pos", "duration", "path"];
+    const PROPS: [&str; 7] = ["path", "time-pos", "duration", "media-title", "pause", "playlist", "path"];
+    const LAST: usize = PROPS.len() - 1;
     loop {
         let mut query = String::new();
         for (id, prop) in PROPS.iter().enumerate() {
@@ -338,7 +379,7 @@ fn observe_loop(mut stream: UnixStream, tracker: &mut Tracker, tx: &Sender<Playb
         // Fehler hier nicht weiterreichen: Ist mpv schon zu, liegen seine letzten Meldungen
         // (Ende, Fehlertext) noch im Puffer. Danach endet das Lesen von selbst.
         let _ = stream.write_all(query.as_bytes());
-        let mut data: [serde_json::Value; 4] = Default::default();
+        let mut data: [serde_json::Value; PROPS.len()] = Default::default();
         loop {
             let Some(line) = lines.next() else { return Ok(()) };
             let v: serde_json::Value = serde_json::from_str(&line?).unwrap_or_default();
@@ -363,17 +404,25 @@ fn observe_loop(mut stream: UnixStream, tracker: &mut Tracker, tx: &Sender<Playb
                     let _ = tx.send(ev);
                 }
             }
-            let Some(id) = v["request_id"].as_u64().filter(|id| (1..=4).contains(id) && v["event"].is_null()) else { continue };
+            let Some(id) = v["request_id"].as_u64().filter(|id| (1..=PROPS.len() as u64).contains(id) && v["event"].is_null()) else { continue };
             data[id as usize - 1] = v["data"].clone();
-            if id == 4 {
+            if id as usize == PROPS.len() {
                 *answered = true;
                 break;
             }
         }
-        opening = data[3].as_str().map(PathBuf::from);
+        opening = data[LAST].as_str().map(PathBuf::from);
         if let (Some(path), Some(pos), Some(dur)) = (data[0].as_str(), data[1].as_f64(), data[2].as_f64())
-            && data[0] == data[3]
+            && data[0] == data[LAST]
         {
+            let _ = tx.send(Playback::Now(Now {
+                file: PathBuf::from(path),
+                title: data[3].as_str().unwrap_or_default().to_string(),
+                pos,
+                dur,
+                paused: data[4] == true,
+                next: next_entry(&data[5]),
+            }));
             for ev in tracker.position(Path::new(path), pos, dur) {
                 let _ = tx.send(ev);
             }
@@ -456,6 +505,14 @@ mod tests {
         assert_eq!(t.left(true), [Playback::Left { file: link.clone(), finished: false }]);
         t.position(&link, 70.0, 100.0);
         assert_eq!(t.left(true).len(), 2);
+    }
+
+    #[test]
+    fn next_in_playlist() {
+        let list = serde_json::json!([{"filename": "a"}, {"filename": "b", "current": true}, {"filename": "https://c", "title": "C"}]);
+        assert_eq!(next_entry(&list), Some((PathBuf::from("https://c"), Some("C".into()))));
+        assert_eq!(next_entry(&serde_json::json!([{"filename": "a", "current": true}])), None);
+        assert_eq!(next_entry(&serde_json::Value::Null), None);
     }
 
     fn play(file: &Path, start: Option<f64>, tx: &Sender<Playback>) {
