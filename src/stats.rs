@@ -30,6 +30,9 @@ pub struct Entry {
     /// Originallänge des Videos in Sekunden (vor dem Schneiden)
     pub duration: f64,
     pub segments: Vec<Segment>,
+    /// Kam per Sync von einem anderen Gerät; dieses hier zählt darin nicht weiter
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub foreign: bool,
 }
 
 impl Entry {
@@ -64,6 +67,7 @@ impl Entry {
             mode: None,
             duration: info.duration.unwrap_or(0.0),
             segments,
+            foreign: false,
         };
         // Nach dem Schneiden meldet yt-dlp die *gekürzte* Länge
         entry.duration += entry.seconds(SbAction::Remove);
@@ -82,6 +86,35 @@ impl Entry {
     /// Gesamte Segmentdauer (geschnitten + markiert), Überlappungen einmal.
     pub fn sponsor_seconds(&self) -> f64 {
         union_len(self.segments.iter().map(|s| (s.start, s.end)))
+    }
+
+    /// Herausgeschnittene Bereiche, sortiert und zusammengefasst
+    fn cuts(&self) -> Vec<(f64, f64)> {
+        let mut iv: Vec<(f64, f64)> = self.segments.iter().filter(|s| self.action(s) == SbAction::Remove).map(|s| (s.start, s.end)).collect();
+        iv.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut out: Vec<(f64, f64)> = vec![];
+        for (s, e) in iv {
+            match out.last_mut() {
+                Some(l) if s <= l.1 => l.1 = l.1.max(e),
+                _ => out.push((s, e)),
+            }
+        }
+        out
+    }
+
+    /// Stelle in der geschnittenen Datei -> Stelle im Originalvideo
+    pub fn to_original(&self, mut pos: f64) -> f64 {
+        for (s, e) in self.cuts() {
+            if pos >= s {
+                pos += e - s;
+            }
+        }
+        pos
+    }
+
+    /// Stelle im Originalvideo -> Stelle in der geschnittenen Datei
+    pub fn to_cut(&self, pos: f64) -> f64 {
+        pos - self.cuts().iter().map(|(s, e)| (pos.min(*e) - s).max(0.0)).sum::<f64>()
     }
 
     pub fn has(&self, action: SbAction) -> bool {
@@ -122,6 +155,9 @@ pub struct Stats {
     /// Gestreamte Videos, je Video ein Eintrag (auch wenn man später weiterschaut)
     #[serde(default)]
     pub streams: Vec<Stream>,
+    /// Gesamtsummen von Geräten, die keine einzelnen Videos melden (per Sync)
+    #[serde(default)]
+    pub totals: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -129,6 +165,9 @@ pub struct Stream {
     /// Segmente: `Remove` = wirklich übersprungen, `Mark` = als Kapitel markiert
     #[serde(flatten)]
     pub entry: Entry,
+    /// Zum ersten Mal gestreamt (Unix-Zeit); mit der Video-ID eindeutig
+    #[serde(default)]
+    pub created: u64,
     /// War SponsorBlock dafür an (YouTube und mindestens eine Kategorie)?
     pub sponsorblock: bool,
     /// Tatsächlich geschaute Sekunden
@@ -233,6 +272,7 @@ impl Stats {
     }
 
     pub fn save(&self) {
+        crate::subs::SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = Self::path();
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -249,17 +289,28 @@ impl Stats {
     /// Fügt einen Eintrag hinzu; ein erneuter Download desselben Videos ersetzt den alten.
     pub fn record(&mut self, entry: Entry) {
         if !entry.id.is_empty() {
-            self.entries.retain(|e| e.id != entry.id);
+            self.entries.retain(|e| e.id != entry.id || e.foreign);
         }
         self.entries.push(entry);
+    }
+
+    /// Ist die geladene Datei zu diesem Video geschnitten? Dann läuft sie in einer anderen Zeit als
+    /// das Original, in der Stellen gespeichert werden (Stream, andere Geräte).
+    pub fn cut_entry(&self, url: &str) -> Option<&Entry> {
+        let key = crate::subs::video_key(url);
+        let e = self.entries.iter().rev().find(|e| !e.foreign && crate::subs::video_key(&e.url) == key && e.has(SbAction::Remove))?;
+        // Danach ungeschnitten erneut geladen? Dann passt die Länge nicht.
+        let file = self.downloads.iter().rev().find(|d| d.id == e.id)?;
+        let cut = e.duration - e.seconds(SbAction::Remove);
+        ((file.duration - cut).abs() < (file.duration - e.duration).abs()).then_some(e)
     }
 
     /// Statistik-Eintrag eines gestreamten Videos, bei Bedarf neu
     pub fn stream(&mut self, url: &str, sponsorblock: bool) -> &mut Stream {
         let id = crate::subs::video_key(url);
-        let i = self.streams.iter().position(|s| s.entry.id == id).unwrap_or_else(|| {
-            let entry = Entry { timestamp: now(), id, title: String::new(), url: url.to_string(), mode: None, duration: 0.0, segments: vec![] };
-            self.streams.push(Stream { entry, sponsorblock: false, watched: 0.0, bytes: 0.0 });
+        let i = self.streams.iter().position(|s| s.entry.id == id && !s.entry.foreign).unwrap_or_else(|| {
+            let entry = Entry { timestamp: now(), id, title: String::new(), url: url.to_string(), mode: None, duration: 0.0, segments: vec![], foreign: false };
+            self.streams.push(Stream { created: entry.timestamp, entry, sponsorblock: false, watched: 0.0, bytes: 0.0 });
             self.streams.len() - 1
         });
         let s = &mut self.streams[i];
@@ -291,6 +342,11 @@ impl Stats {
             e.0 += 1;
             e.1 += dl.bytes;
         }
+        for t in self.totals.values() {
+            let n = t["videos"].as_u64().unwrap_or(0);
+            d.count += n as usize;
+            d.bytes += t["bytes"].as_u64().unwrap_or(0);
+        }
         d.by_site = sites.into_iter().map(|(k, (n, b))| (k, n, b)).collect();
         d.by_site.sort_by(|a, b| b.2.cmp(&a.2));
         d
@@ -315,6 +371,12 @@ impl Stats {
             }
             for seg in &e.segments {
                 *cats.entry(seg.category.clone()).or_default() += seg.end - seg.start;
+            }
+        }
+        for t in self.totals.values() {
+            s.removed += t["saved"].as_f64().unwrap_or(0.0);
+            for (c, secs) in t["by_category"].as_object().into_iter().flatten() {
+                *cats.entry(c.clone()).or_default() += secs.as_f64().unwrap_or(0.0);
             }
         }
         s.by_category = cats.into_iter().collect();
@@ -403,6 +465,28 @@ mod tests {
             "intro" | "poi_highlight" => SbAction::Mark,
             _ => SbAction::Ignore,
         }
+    }
+
+    #[test]
+    fn positions_in_cut_files() {
+        let seg = |start, end, action| Segment { category: "sponsor".into(), start, end, action: Some(action) };
+        let mut st = Stats::default();
+        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+        st.entries.push(Entry {
+            timestamp: 1, id: "dQw4w9WgXcQ".into(), title: String::new(), url: url.into(), mode: None, duration: 1000.0, foreign: false,
+            segments: vec![seg(500.0, 560.0, SbAction::Remove), seg(0.0, 30.0, SbAction::Remove), seg(20.0, 40.0, SbAction::Remove), seg(700.0, 800.0, SbAction::Mark)],
+        });
+        assert!(st.cut_entry(url).is_none(), "Datei unbekannt");
+        let dl = |duration| Download { timestamp: 1, id: "dQw4w9WgXcQ".into(), title: String::new(), site: "Youtube".into(), duration, bytes: 1 };
+        st.downloads.push(dl(900.0));
+        let e = st.cut_entry(url).unwrap();
+        for (cut, original) in [(0.0, 40.0), (100.0, 140.0), (459.0, 499.0), (460.0, 560.0), (700.0, 800.0)] {
+            assert_eq!(e.to_original(cut), original);
+            assert_eq!(e.to_cut(original), cut);
+        }
+        assert_eq!(e.to_cut(530.0), 460.0, "mitten im Schnitt");
+        st.downloads.push(dl(1000.0));
+        assert!(st.cut_entry(url).is_none(), "ungeschnitten neu geladen");
     }
 
     #[test]

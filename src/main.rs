@@ -11,6 +11,7 @@ mod queue;
 mod server;
 mod stats;
 mod subs;
+mod sync;
 mod tray;
 mod ytdlp;
 
@@ -75,7 +76,9 @@ extern "C" fn on_terminate(_: libc::c_int) {
     TERMINATE.store(true, Ordering::Relaxed);
 }
 
-const LOG_TAB: usize = 6;
+const LOG_TAB: usize = 7;
+/// So oft wird ohne eigene Änderungen nachgesehen, ob es Neues von anderen Geräten gibt
+const SYNC_EVERY: Duration = Duration::from_secs(5 * 60);
 /// Videos je "Seite" in den Abos: alle auf einmal zu zeichnen wird bei vielen Kanälen zäh
 const SUBS_PAGE: usize = 60;
 /// So viele Zeilen zeigt die Ansicht; "Kopieren" nimmt alle
@@ -160,6 +163,9 @@ struct Ui {
     template_input: Entity<InputState>,
     subs_input: Entity<InputState>,
     ytdlp_input: Entity<InputState>,
+    sync_url: Entity<InputState>,
+    sync_key: Entity<InputState>,
+    sync_name: Entity<InputState>,
     quality_select: Choice,
     container_select: Choice,
     parallel_select: Choice,
@@ -177,7 +183,7 @@ struct Ui {
 }
 
 impl Ui {
-    fn new(cfg: &Config, window: &mut Window, cx: &mut Context<HyperApp>) -> Self {
+    fn new(cfg: &Config, sync: &sync::Sync, window: &mut Window, cx: &mut Context<HyperApp>) -> Self {
         let url_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Link einfügen – oder einfach Strg+V im Fenster")
         });
@@ -192,6 +198,9 @@ impl Ui {
         let template_input = text(cfg.filename_template.clone(), "%(title)s [%(id)s].%(ext)s", window, cx);
         let hide_words = text(cfg.subs_hide_words.clone(), "z. B. Podcast, Livestream", window, cx);
         let subs_input = text(cfg.sub_langs.clone(), "de,en", window, cx);
+        let sync_url = text(sync.url.clone(), "http://homelab:8080", window, cx);
+        let sync_key = cx.new(|cx| InputState::new(window, cx).placeholder("Zugangsschlüssel").default_value(sync.key.clone()).masked(true));
+        let sync_name = text(sync.name.clone(), "PC", window, cx);
         let ytdlp_input = text(cfg.ytdlp_path.clone(), "leer = automatisch", window, cx);
 
         let q_labels: Vec<&str> = Quality::ALL.iter().map(|q| q.label()).collect();
@@ -288,6 +297,9 @@ impl Ui {
             template_input,
             subs_input,
             ytdlp_input,
+            sync_url,
+            sync_key,
+            sync_name,
             quality_select,
             container_select,
             parallel_select,
@@ -371,6 +383,13 @@ struct HyperApp {
     /// AppImage auf der Platte, um Updates zu bemerken
     app_file: Option<launch::AppFile>,
     update_ready: bool,
+    sync: sync::Sync,
+    sync_busy: bool,
+    sync_error: Option<String>,
+    /// Wann der nächste Abgleich ansteht
+    sync_due: Instant,
+    /// Stand von `subs::SAVES` beim letzten Blick
+    sync_saves: u32,
     /// Vorschaubilder neu laden lassen (GPUI merkt sich Bilder pro Pfad)
     thumbs_epoch: u32,
     _subs_timer: Task<()>,
@@ -471,7 +490,7 @@ impl HyperApp {
         });
 
         let cfg_dir = cfg.output_dir.clone();
-        let ui = Ui::new(&cfg, window, cx);
+        let ui = Ui::new(&cfg, &sync::Sync::load(), window, cx);
         let page = match cfg.start_page {
             StartPage::Home => Page::Home,
             StartPage::Downloads => Page::Downloads,
@@ -543,6 +562,11 @@ impl HyperApp {
             subscribing: vec![],
             app_file: launch::AppFile::current(),
             update_ready: false,
+            sync: sync::Sync::load(),
+            sync_busy: false,
+            sync_error: None,
+            sync_due: Instant::now(),
+            sync_saves: 0,
             thumbs_epoch: 0,
             _subs_timer: subs_timer,
             free_space: free_space(&cfg_dir),
@@ -669,6 +693,7 @@ impl HyperApp {
 
     /// Fenster nach vorn holen bzw. aus dem Tray neu öffnen
     fn show_window(app: Entity<Self>, token: Option<&str>, cx: &mut App) {
+        app.update(cx, |a, _| a.sync_due = Instant::now());
         let (open, last_size) = { let a = app.read(cx); (a.window, a.last_size) };
         if let Some(w) = open
             && w.update(cx, |_, window, _| {
@@ -682,7 +707,7 @@ impl HyperApp {
         }
         let opened = gpui_kit::open_window(window_options(last_size, cx), cx, |window, cx| {
             app.update(cx, |this, cx| {
-                this.ui = Ui::new(&this.cfg, window, cx);
+                this.ui = Ui::new(&this.cfg, &this.sync, window, cx);
                 this.attach_window(window, cx);
                 cx.notify();
             });
@@ -977,6 +1002,7 @@ impl HyperApp {
                 cx.notify();
             }
             self.check_space(cx);
+            self.check_sync(cx);
             if self.poll_ticks % 200 == 0 && !self.update_ready && self.app_file.as_mut().is_some_and(launch::AppFile::replaced) {
                 self.update_ready = true;
                 cx.notify();
@@ -1135,7 +1161,7 @@ impl HyperApp {
         let key = self.jobs.iter().find(|j| j.files.iter().any(|f| f == file)).map_or_else(|| url.to_string(), |j| media_key(&j.url, &j.files, file));
         player::Request {
             file: file.to_path_buf(),
-            start: self.subs.resume_at(&key),
+            start: self.subs.resume_at(&key).map(|p| self.stats.cut_entry(&key).map_or(p, |e| e.to_cut(p))),
             key,
             use_mpv: self.cfg.use_mpv,
             stream: None,
@@ -1216,6 +1242,11 @@ impl HyperApp {
             }
             Playback::Position { file, pos, dur } => {
                 let Some(key) = self.playing_key(&file) else { return };
+                // Geschnittene Dateien: gespeichert wird immer die Stelle im Original
+                let (pos, dur) = match self.stats.cut_entry(&key).filter(|_| !player::is_link(&file)) {
+                    Some(e) => (e.to_original(pos), e.duration),
+                    None => (pos, dur),
+                };
                 self.progress_dirty = true;
                 if !self.subs.set_progress(&key, pos, dur) {
                     return;
@@ -1346,6 +1377,190 @@ impl HyperApp {
         if self.progress_dirty {
             self.save_progress();
         }
+        if self.sync.active() && self.sync.note(&self.subs, &self.stats) {
+            self.sync.save();
+            // Noch schnell abliefern, aber nur, wenn der Server zuletzt da war. Sonst beim nächsten Start.
+            if self.sync_error.is_none() && self.sync.last_ok > 0 {
+                let _ = sync::send(&self.sync.request(&self.subs, &self.stats), Duration::from_secs(2));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ Sync ----
+
+    fn check_sync(&mut self, cx: &mut Context<Self>) {
+        if !self.sync.active() {
+            return;
+        }
+        let saves = subs::SAVES.load(Ordering::Relaxed);
+        if saves != self.sync_saves {
+            self.sync_saves = saves;
+            // Gleich festhalten: die Zeit der Änderung zählt, nicht die des Abgleichs
+            if self.sync.note(&self.subs, &self.stats) {
+                self.sync.save();
+                self.sync_due = Instant::now();
+            }
+        }
+        if !self.sync_busy && Instant::now() >= self.sync_due {
+            self.run_sync(cx);
+        }
+    }
+
+    fn run_sync(&mut self, cx: &mut Context<Self>) {
+        if self.sync_busy || !self.sync.active() {
+            return;
+        }
+        self.sync_busy = true;
+        self.sync_due = Instant::now() + SYNC_EVERY;
+        self.sync.note(&self.subs, &self.stats);
+        let request = self.sync.request(&self.subs, &self.stats);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let sent = request.clone();
+            let res = cx.background_executor().spawn(async move { sync::send(&sent, Duration::from_secs(60)) }).await;
+            let _ = this.update(cx, |app, cx| {
+                app.sync_busy = false;
+                match res {
+                    Ok(reply) => {
+                        app.sync_error = None;
+                        let out = app.sync.finish(&request, reply, &mut app.subs, &mut app.stats);
+                        app.sync.save();
+                        app.synced(&out, cx);
+                        if out.again {
+                            app.run_sync(cx);
+                        }
+                    }
+                    Err(e) => {
+                        if app.sync_error.as_ref() != Some(&e) {
+                            log::push(log::Level::Warn, "Sync", &e);
+                        }
+                        app.sync_error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Von außen übernommene Einträge speichern und anzeigen
+    fn synced(&mut self, out: &sync::Outcome, cx: &mut Context<Self>) {
+        if !out.changed {
+            return;
+        }
+        self.subs.save();
+        self.stats.save();
+        if self.sub_filter.as_ref().is_some_and(|f| !self.subs.subs.iter().any(|s| &s.url == f)) {
+            self.sub_filter = None;
+        }
+        if out.subs_added {
+            self.refresh_subs(cx);
+        }
+        self.load_thumbs(cx);
+        cx.notify();
+    }
+
+    fn connect_sync(&mut self, cx: &mut Context<Self>) {
+        let v = |i: &Entity<InputState>, cx: &App| i.read(cx).value().trim().to_string();
+        let (url, key, name) = (v(&self.ui.sync_url, cx), v(&self.ui.sync_key, cx), v(&self.ui.sync_name, cx));
+        if url.is_empty() || key.is_empty() {
+            self.show_error("Adresse und Zugangsschlüssel eintragen".into(), cx);
+            return;
+        }
+        if !name.is_empty() {
+            self.sync.name = name;
+        }
+        self.sync.last_ok = 0;
+        self.sync_error = None;
+        self.sync.connect(&url, &key);
+        self.sync.save();
+        self.run_sync(cx);
+    }
+
+    fn disconnect_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync.key.clear();
+        self.sync.rejoin();
+        self.sync.save();
+        self.sync_error = None;
+        self.ui.sync_key.update(cx, |s, cx| s.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn import_sync(&mut self, text: String, _: &mut Window, cx: &mut Context<Self>) {
+        match self.sync.import(&text, &mut self.subs, &mut self.stats) {
+            Ok((n, out)) => {
+                self.synced(&out, cx);
+                let text = match n {
+                    0 => "Alles schon vorhanden".to_string(),
+                    1 => "1 Eintrag übernommen".to_string(),
+                    n => format!("{n} Einträge übernommen"),
+                };
+                self.show_notice(Notice { text, ..Default::default() }, cx);
+            }
+            Err(e) => self.show_error(e, cx),
+        }
+    }
+
+    fn render_sync(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let on = self.sync.active();
+        let status = if self.sync_busy {
+            "Wird abgeglichen…".to_string()
+        } else if let Some(e) = &self.sync_error {
+            format!("{e}. Änderungen werden gemerkt und später abgeglichen")
+        } else if on && self.sync.last_ok > 0 {
+            format!("Zuletzt abgeglichen {}", subs::fmt_ago(self.sync.last_ok as i64))
+        } else {
+            "Nicht verbunden".to_string()
+        };
+        let color = if self.sync_error.is_some() { cx.theme().danger } else { muted };
+        let field = |i: &Entity<InputState>| div().w(px(400.)).child(Input::new(i).disabled(on));
+        let web = self.sync.url.clone();
+        Self::section("Sync")
+            .child(div().text_sm().text_color(muted).child("Gleicht Abos, gesehene Videos, Stellen, Merkliste und Statistik mit deinen anderen Geräten ab, über einen kleinen eigenen Server (Docker). Videos, Einstellungen und Cookies bleiben hier."))
+            .child(Self::row("Server", Some("Adresse im Heimnetz oder VPN"), field(&self.ui.sync_url), muted))
+            .child(Self::row("Zugangsschlüssel", Some("Zeigt der Server beim ersten Start in seinem Protokoll"), div().w(px(400.)).child(Input::new(&self.ui.sync_key).disabled(on)), muted))
+            .child(Self::row("Name dieses Geräts", None, field(&self.ui.sync_name), muted))
+            .child(Self::row(
+                "Abgleichen",
+                Some("Abgeschaltetes bleibt nur auf diesem Gerät"),
+                h_flex().flex_wrap().justify_end().gap_x_5().gap_y_2().w(px(400.)).children(sync::PARTS.iter().enumerate().map(|(i, (label, _))| {
+                    Checkbox::new(("sync-part", i)).label(*label).checked(self.sync.part_on(i)).on_click(cx.listener(move |this, on: &bool, _, cx| {
+                        this.sync.set_part(i, *on);
+                        this.sync.save();
+                        this.sync_due = Instant::now();
+                        cx.notify();
+                    }))
+                })),
+                muted,
+            ))
+            .child(
+                h_flex()
+                    .py_2()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(div().flex_1().min_w(px(200.)).text_sm().text_color(color).child(status))
+                    .when(!on, |d| d.child(Button::new("sync-on").primary().icon(IconName::RefreshCw).label("Verbinden").on_click(cx.listener(|this, _, _, cx| this.connect_sync(cx)))))
+                    .when(on, |d| {
+                        d.child(Button::new("sync-web").icon(IconName::ExternalLink).label("Statistik im Browser").on_click(move |_, _, cx| cx.open_url(&web)))
+                            .child(Button::new("sync-now").icon(IconName::RefreshCw).label("Jetzt abgleichen").loading(self.sync_busy).on_click(cx.listener(|this, _, _, cx| this.run_sync(cx))))
+                            .child(Button::new("sync-off").ghost().label("Trennen").on_click(cx.listener(|this, _, window, cx| this.disconnect_sync(window, cx))))
+                    }),
+            )
+            .child(div().pt_4().text_lg().font_weight(FontWeight::BOLD).child("Ohne Server"))
+            .child(Self::row(
+                "Als Datei austauschen",
+                Some("Derselbe Inhalt als Datei. Beim Zusammenführen kommt nur dazu, was hier fehlt"),
+                h_flex()
+                    .gap_2()
+                    .child(Button::new("sync-import").icon(IconName::Upload).label("Zusammenführen").on_click(cx.listener(|this, _, window, cx| this.open_file("Sync-Datei wählen", window, cx, Self::import_sync))))
+                    .child(Button::new("sync-export").icon(IconName::Download).label("Exportieren").on_click(cx.listener(|this, _, _, cx| {
+                        let text = this.sync.export(&this.subs, &this.stats);
+                        this.sync.save();
+                        this.save_as("hyperbolic-sync.json", text, "Exportiert", cx);
+                    }))),
+                muted,
+            ))
     }
 
     /// Laufende + wartende Downloads
@@ -1470,7 +1685,7 @@ impl HyperApp {
 
     /// Steht der Cursor gerade in einem Eingabefeld? Dann gehört Strg+V dem Feld.
     fn input_focused(&self, window: &Window, cx: &App) -> bool {
-        [&self.ui.url_input, &self.ui.sub_input, &self.ui.sub_search, &self.ui.sub_words, &self.ui.hide_words, &self.ui.accent_input, &self.ui.dir_input, &self.ui.template_input, &self.ui.subs_input, &self.ui.ytdlp_input]
+        [&self.ui.url_input, &self.ui.sub_input, &self.ui.sub_search, &self.ui.sub_words, &self.ui.hide_words, &self.ui.accent_input, &self.ui.dir_input, &self.ui.template_input, &self.ui.subs_input, &self.ui.ytdlp_input, &self.ui.sync_url, &self.ui.sync_key, &self.ui.sync_name]
             .iter()
             .any(|i| i.read(cx).focus_handle(cx).contains_focused(window, cx))
     }
@@ -1696,6 +1911,7 @@ impl HyperApp {
         let count = |s: &subs::Subs, st: &stats::Stats| format!("{} Abos, {} gesehene Videos, {} Downloads in der Statistik", s.subs.len(), s.watched.len(), st.downloads.len());
         let text = format!("Backup vom {}: {}.", stats::fmt_date(b.created), count(&b.subs, &b.stats));
         let current = format!("Es ersetzt deine Einstellungen und den jetzigen Stand: {}.", count(&self.subs, &self.stats));
+        let current = if self.sync.active() { format!("{current} Danach wird es mit dem Sync-Server zusammengeführt; bei Unterschieden gilt der Stand des Servers.") } else { current };
         window.open_dialog(cx, move |dialog, _, _| {
             let (app, b) = (app.clone(), b.clone());
             dialog
@@ -1726,9 +1942,14 @@ impl HyperApp {
         self.cfg.save();
         self.stats.save();
         self.save_progress();
+        if self.sync.active() {
+            self.sync.rejoin();
+            self.sync.save();
+            self.sync_due = Instant::now();
+        }
         self.sub_filter = None;
         accent::apply_design(self.cfg.design, &self.cfg.accent, cx);
-        self.ui = Ui::new(&self.cfg, window, cx);
+        self.ui = Ui::new(&self.cfg, &self.sync, window, cx);
         self.attach_window(window, cx);
         self.ensure_tray();
         self.refresh_tools(cx);
@@ -3199,7 +3420,7 @@ impl HyperApp {
                     .flex_none()
                     .small()
                     .icon(IconName::Trash)
-                    .label(if self.confirm_reset { "Wirklich alles löschen" } else { "Statistik zurücksetzen" })
+                    .label(if self.confirm_reset && self.sync.active() { "Auf allen Geräten löschen" } else if self.confirm_reset { "Wirklich alles löschen" } else { "Statistik zurücksetzen" })
                     .when(self.confirm_reset, |b| b.danger())
                     .when(!self.confirm_reset, |b| b.ghost())
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -3675,7 +3896,7 @@ impl HyperApp {
                 muted,
             ));
 
-        let groups = [("Aussehen", IconName::Palette), ("Allgemein", IconName::Settings), ("Qualität", IconName::Film), ("SponsorBlock", IconName::Scissors), ("Werkzeuge", IconName::Wrench), ("Backup", IconName::Archive), ("Protokoll", IconName::ScrollText)];
+        let groups = [("Aussehen", IconName::Palette), ("Allgemein", IconName::Settings), ("Qualität", IconName::Film), ("SponsorBlock", IconName::Scissors), ("Werkzeuge", IconName::Wrench), ("Sync", IconName::RefreshCw), ("Backup", IconName::Archive), ("Protokoll", IconName::ScrollText)];
         let tab = self.settings_tab;
         let selected_bg = cx.theme().secondary;
         let accent = cx.theme().primary;
@@ -3702,7 +3923,8 @@ impl HyperApp {
             1 => general,
             2 => quality,
             3 => sponsor,
-            5 => Self::section("Backup")
+            5 => self.render_sync(cx),
+            6 => Self::section("Backup")
                 .child(Self::row(
                     "Backup erstellen",
                     Some("Eine Datei mit Einstellungen, Abos, gesehenen Videos, gemerkten Stellen, Merkliste und Statistik. Videos und Cookies sind nicht dabei"),

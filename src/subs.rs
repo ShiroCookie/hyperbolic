@@ -153,6 +153,9 @@ impl Progress {
     }
 }
 
+/// Zählt Speichervorgänge (Abos und Statistik): Anlass für den Sync, nach Änderungen zu sehen
+pub static SAVES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// Darunter lohnt sich kein "Weiter ab" – das Video beginnt einfach von vorn
 const MIN_PROGRESS: f64 = 10.0;
 /// So weit vor die gemerkte Stelle springen, um wieder reinzukommen
@@ -177,6 +180,7 @@ impl Subs {
     }
 
     pub fn save(&self) {
+        SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let p = Self::path();
         if let Some(d) = p.parent() {
             let _ = std::fs::create_dir_all(d);
@@ -284,6 +288,18 @@ impl Subs {
         }
         let old = self.progress.insert(key, Progress { pos, dur, at: now() });
         old.is_none_or(|o| o.pos as u64 != pos as u64)
+    }
+
+    /// Stelle samt Zeitpunkt übernehmen (Sync); `false`, wenn es nichts zu merken gibt
+    pub fn restore_progress(&mut self, url: &str, p: Progress) -> bool {
+        let key = video_key(url);
+        if p.pos < MIN_PROGRESS {
+            self.progress.remove(&key);
+            self.titles.remove(&key);
+            return false;
+        }
+        self.progress.insert(key, p);
+        true
     }
 
     pub fn progress(&self, url: &str) -> Option<Progress> {
@@ -739,6 +755,16 @@ pub fn prune_thumbs(items: &[FeedItem], extra: &[PathBuf]) {
 }
 
 /// "heute", "gestern", "vor 3 Tagen", "vor 2 Wochen", sonst Datum
+/// "gerade eben", "vor 5 Min.", "vor 3 Std.", danach das Datum
+pub fn fmt_ago(ts: i64) -> String {
+    match (now() - ts).max(0) / 60 {
+        0 => "gerade eben".into(),
+        m @ 1..=59 => format!("vor {m} Min."),
+        m @ 60..=1439 => format!("vor {} Std.", m / 60),
+        _ => crate::stats::fmt_date(ts.max(0) as u64),
+    }
+}
+
 pub fn fmt_relative(ts: i64) -> String {
     let days = (now() - ts).max(0) / 86400;
     match days {

@@ -1,0 +1,60 @@
+name: Sync-Server (Docker)
+
+# Baut ghcr.io/<Besitzer>/hyperbolic-sync für amd64 und arm64, sobald sich etwas in sync-server/ ändert
+on:
+  push:
+    branches: [main]
+    paths: ["sync-server/**", ".github/workflows/sync-server.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: sync-server
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tests
+        run: cargo test --locked --manifest-path sync-server/Cargo.toml
+      - name: Image bauen und kurz starten
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/hyperbolic-sync"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          docker build -t "$IMAGE:${{ matrix.arch }}" --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" sync-server
+          docker run -d --name t -p 8080:8080 -v sync-test:/data "$IMAGE:${{ matrix.arch }}"
+          sleep 2
+          curl -fsS http://localhost:8080/api/ping
+          docker exec t /hyperbolic-sync --health
+          docker logs t | grep -q Port
+          docker stop -t 5 t
+          docker images "$IMAGE"
+      - name: Hochladen
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:${{ matrix.arch }}"
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Beide Architekturen zusammenfassen
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/hyperbolic-sync"
+          V=$(grep -m1 '^version' sync-server/Cargo.toml | cut -d'"' -f2)
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create -t "$IMAGE:latest" -t "$IMAGE:$V" "$IMAGE:amd64" "$IMAGE:arm64"
