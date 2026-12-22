@@ -318,7 +318,7 @@ impl HyperApp {
                     title: l.title.unwrap_or_else(|| l.url.clone()),
                     meta: l.channel,
                     thumb: self.job_thumb(&l.url),
-                    duration: l.duration,
+                    duration: l.duration.filter(|d| *d > 0.0), // 0 = andere App kennt die Länge nicht
                     status: self.loading_text(&l.url).or_else(|| self.local_file(&l.url).map(|_| "Geladen".into())),
                     acts,
                     ..Default::default()
