@@ -26,6 +26,8 @@ pub struct Request {
     pub url: String,
     /// None = Standardqualität aus den Einstellungen
     pub quality: Option<Quality>,
+    /// Wayland-Token des zweiten Programmstarts (nur /show)
+    pub token: Option<String>,
 }
 
 pub fn quality_from_key(key: &str) -> Option<Quality> {
@@ -136,7 +138,10 @@ pub fn respond(raw: &str) -> (u16, String, Option<Request>) {
 
     match (method, path) {
         ("GET", "/ping") => (200, json(true, "pong"), None),
-        ("POST", "/show") => (200, json(true, "ok"), Some(Request { url: String::new(), quality: None })),
+        ("POST", "/show") => {
+            let token = serde_json::from_str::<serde_json::Value>(body).ok().and_then(|v| Some(v.get("token")?.as_str()?.to_string()));
+            (200, json(true, "ok"), Some(Request { url: String::new(), quality: None, token }))
+        }
         ("POST", "/download") => {
             #[derive(serde::Deserialize)]
             struct Body {
@@ -151,7 +156,7 @@ pub fn respond(raw: &str) -> (u16, String, Option<Request>) {
             if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains(char::is_whitespace) {
                 return (400, json(false, "ungültiger Link"), None);
             }
-            let req = Request { url, quality: quality_from_key(&b.quality) };
+            let req = Request { url, quality: quality_from_key(&b.quality), token: None };
             (200, json(true, "Download gestartet"), Some(req))
         }
         _ => (404, json(false, "not found"), None),
@@ -181,11 +186,13 @@ mod tests {
         );
         let (status, _, request) = respond(&r);
         assert_eq!(status, 200);
-        assert_eq!(request, Some(Request { url: "https://www.youtube.com/watch?v=x".into(), quality: Some(Quality::AudioMp3) }));
+        assert_eq!(request, Some(Request { url: "https://www.youtube.com/watch?v=x".into(), quality: Some(Quality::AudioMp3), token: None }));
         let (status, _, request) = respond(&req("POST", "/download", &["X-Hyperbolic: 1"], r#"{"url":"https://y/x"}"#));
         assert_eq!((status, request.unwrap().quality), (200, None));
         let (status, _, request) = respond(&req("POST", "/show", &["X-Hyperbolic: 1"], ""));
         assert_eq!((status, request.unwrap().url.as_str()), (200, ""));
+        let (_, _, request) = respond(&req("POST", "/show", &["X-Hyperbolic: 1"], r#"{"token":"kwin-1"}"#));
+        assert_eq!(request.unwrap().token.as_deref(), Some("kwin-1"));
     }
 
     #[test]

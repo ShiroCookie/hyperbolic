@@ -1,6 +1,6 @@
 [package]
 name = "hyperbolic"
-version = "0.10.0"
+version = "0.10.1"
 edition = "2024"
 description = "Schlanker yt-dlp-Frontend (Parabolic-ähnlich) in Rust/GPUI"
 license = "MIT"
@@ -14,6 +14,9 @@ dirs = "7"
 serde_json = "1"
 notify-rust = "4.19"
 libc = "0.2"
+raw-window-handle = "0.6"
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 ksni = { version = "0.3.9", default-features = false, features = ["async-io", "blocking"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 

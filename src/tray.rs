@@ -16,11 +16,27 @@ pub enum Action {
     Quit,
 }
 
+/// Aktion plus Wayland-Token des Klicks (nötig, um das Fenster nach vorn zu holen)
+pub type Click = (Action, Option<String>);
+
 struct Icon {
-    tx: Sender<Action>,
+    tx: Sender<Click>,
     tooltip: String,
     online: Arc<AtomicBool>,
     icons: Vec<ksni::Icon>,
+}
+
+impl Icon {
+    fn send(&self, action: Action) {
+        // Das Token kann knapp nach dem Klick eintreffen
+        let token = (0..10).find_map(|i| {
+            if i > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            ksni::current_xdg_activation_token()
+        });
+        let _ = self.tx.send((action, token));
+    }
 }
 
 impl ksni::Tray for Icon {
@@ -41,15 +57,13 @@ impl ksni::Tray for Icon {
         ksni::ToolTip { title: "Hyperbolic".into(), description: self.tooltip.clone(), ..Default::default() }
     }
     fn activate(&mut self, _: i32, _: i32) {
-        let _ = self.tx.send(Action::Show);
+        self.send(Action::Show);
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         let item = |label: &str, action: Action| {
             StandardItem {
                 label: label.into(),
-                activate: Box::new(move |t: &mut Self| {
-                    let _ = t.tx.send(action);
-                }),
+                activate: Box::new(move |t: &mut Self| t.send(action)),
                 ..Default::default()
             }
             .into()
@@ -78,7 +92,7 @@ pub struct Tray {
 
 impl Tray {
     /// `None`, wenn es keine Kontrollleiste mit Symbolen gibt. Blockiert kurz (D-Bus).
-    pub fn start(tx: Sender<Action>) -> Option<Self> {
+    pub fn start(tx: Sender<Click>) -> Option<Self> {
         let online = Arc::new(AtomicBool::new(true));
         let icon = Icon { tx, tooltip: String::new(), online: online.clone(), icons: pixmaps() };
         let handle = icon.spawn().ok()?;

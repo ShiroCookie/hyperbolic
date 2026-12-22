@@ -70,7 +70,7 @@ pub fn forward_to_running(urls: &[String]) -> bool {
 
 /// Holt das Fenster einer laufenden Instanz nach vorn (auch aus dem Tray).
 pub fn show_running() -> bool {
-    post("/show", "")
+    post("/show", &serde_json::json!({ "token": crate::activation::startup_token() }).to_string())
 }
 
 fn post(path: &str, body: &str) -> bool {

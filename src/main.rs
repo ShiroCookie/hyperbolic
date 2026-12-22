@@ -1,4 +1,5 @@
 mod accent;
+mod activation;
 mod config;
 mod launch;
 mod notify;
@@ -238,8 +239,8 @@ struct HyperApp {
     /// Größe beim letzten Schließen
     last_size: Option<gpui_kit::Size<Pixels>>,
     tray: Option<tray::Tray>,
-    tray_tx: Sender<tray::Action>,
-    tray_rx: Receiver<tray::Action>,
+    tray_tx: Sender<tray::Click>,
+    tray_rx: Receiver<tray::Click>,
     cfg: Config,
     page: Page,
     jobs: Vec<Job>,
@@ -548,10 +549,15 @@ impl HyperApp {
     }
 
     /// Fenster nach vorn holen bzw. aus dem Tray neu öffnen
-    fn show_window(app: Entity<Self>, cx: &mut App) {
+    fn show_window(app: Entity<Self>, token: Option<&str>, cx: &mut App) {
         let (open, last_size) = { let a = app.read(cx); (a.window, a.last_size) };
         if let Some(w) = open
-            && w.update(cx, |_, window, _| window.activate_window()).is_ok()
+            && w.update(cx, |_, window, _| {
+                if !token.is_some_and(|t| activation::activate(window, t)) {
+                    window.activate_window();
+                }
+            })
+            .is_ok()
         {
             return;
         }
@@ -561,6 +567,9 @@ impl HyperApp {
                 this.attach_window(window, cx);
                 cx.notify();
             });
+            if let Some(t) = token {
+                activation::activate(window, t);
+            }
             app.clone()
         });
         match opened {
@@ -569,7 +578,7 @@ impl HyperApp {
         }
     }
 
-    fn on_tray(&mut self, action: tray::Action, cx: &mut Context<Self>) {
+    fn on_tray(&mut self, action: tray::Action, token: Option<String>, cx: &mut Context<Self>) {
         let app = cx.entity();
         match action {
             tray::Action::Show => {}
@@ -583,7 +592,7 @@ impl HyperApp {
         }
         // Erst nach dem laufenden Update: das neue Fenster zeichnet diese Entity sofort
         cx.defer(move |cx| {
-            Self::show_window(app.clone(), cx);
+            Self::show_window(app.clone(), token.as_deref(), cx);
             if action == tray::Action::Quit
                 && let Some(w) = app.read(cx).window
             {
@@ -811,12 +820,12 @@ impl HyperApp {
         if self.progress_dirty && self.progress_saved.elapsed() > Duration::from_secs(10) {
             self.save_progress();
         }
-        while let Ok(action) = self.tray_rx.try_recv() {
-            self.on_tray(action, cx);
+        while let Ok((action, token)) = self.tray_rx.try_recv() {
+            self.on_tray(action, token, cx);
         }
         while let Ok(req) = self.browser_rx.try_recv() {
             if req.url.is_empty() {
-                self.on_tray(tray::Action::Show, cx);
+                self.on_tray(tray::Action::Show, req.token, cx);
                 continue;
             }
             let quality = req.quality.unwrap_or(self.cfg.quality);

@@ -3216,7 +3216,7 @@ dependencies = [
 
 [[package]]
 name = "hyperbolic"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "dirs 7.0.0",
  "gpui-kit",
@@ -3224,10 +3224,13 @@ dependencies = [
  "ksni",
  "libc",
  "notify-rust",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",
  "toml 1.2.3+spec-1.1.0",
+ "wayland-client",
+ "wayland-protocols",
 ]
 
 [[package]]
