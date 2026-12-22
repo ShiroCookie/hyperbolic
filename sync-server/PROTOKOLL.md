@@ -131,6 +131,12 @@ zusätzlich als `download` oder `sponsor` kommen.
 { "videos": 42, "bytes": 9000000000, "saved": 1234.5, "by_category": { "sponsor": 1000.0 } }
 ```
 
+## Kopplungs-Link
+
+`<Adresse>/#key=<Zugangsschlüssel, URL-kodiert>`, zum Beispiel `http://192.168.1.10:8080/#key=abc%2B1`.
+Clients trennen am `#key=`; ein Pfad davor (Reverse-Proxy) gehört zur Adresse. Hyperbolic zeigt den Link
+als QR-Code. Im Browser geöffnet meldet er an und bietet den Link zum Kopieren an.
+
 ## Austausch als Datei
 
 `GET /api/export` und „Als Datei exportieren“ in Hyperbolic liefern dasselbe Format, mit Einträgen wie in `changes`:

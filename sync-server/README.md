@@ -18,9 +18,10 @@ Den Zugangsschlüssel erzeugt der Server beim ersten Start:
 docker compose logs hyperbolic-sync
 ```
 
-Du kannst auch selbst einen vorgeben (`SYNC_KEY`, mindestens 12 Zeichen).
+Du kannst auch selbst einen vorgeben (`SYNC_KEY`, mindestens 12 Zeichen, ohne Umlaute und Leerzeichen).
 
 - **Hyperbolic:** *Einstellungen → Sync* → Adresse (z. B. `http://192.168.1.10:8080`) und Schlüssel eintragen → *Verbinden*.
+- **Weitere Geräte:** *Einstellungen → Sync → Gerät koppeln* zeigt einen QR-Code und einen Link mit Adresse und Schlüssel. Die Webseite hat denselben Link unter *App koppeln*.
 - **Webseite:** dieselbe Adresse im Browser öffnen und mit dem Schlüssel anmelden.
 
 Aktualisieren:

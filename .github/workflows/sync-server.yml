@@ -31,12 +31,12 @@ jobs:
           IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/hyperbolic-sync"
           echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
           docker build -t "$IMAGE:${{ matrix.arch }}" --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" sync-server
-          docker run -d --name t -p 8080:8080 -v sync-test:/data "$IMAGE:${{ matrix.arch }}"
+          docker run -d --name synctest -p 8080:8080 -v sync-test:/data "$IMAGE:${{ matrix.arch }}"
           sleep 2
           curl -fsS http://localhost:8080/api/ping
-          docker exec t /hyperbolic-sync --health
-          docker logs t | grep -q Port
-          docker stop -t 5 t
+          docker exec synctest /hyperbolic-sync --health
+          docker logs synctest | grep -q Port
+          docker stop -t 5 synctest
           docker images "$IMAGE"
       - name: Hochladen
         env:

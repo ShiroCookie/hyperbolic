@@ -23,6 +23,25 @@ pub const PARTS: [(&str, &[&str]); 4] = [
     ("Statistik", &["download", "sponsor", "stream", "totals"]),
 ];
 
+/// Kopplungs-Link: `<Adresse>/#key=<Schlüssel>`. Was hinter # steht, schickt kein Browser an den Server.
+pub fn pair_link(url: &str, key: &str) -> String {
+    let key: String = key.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    format!("{}/#key={key}", url.trim_end_matches('/'))
+}
+
+/// Adresse und Schlüssel aus einem Kopplungs-Link
+pub fn parse_pair(link: &str) -> Option<(String, String)> {
+    let (url, key) = link.trim().split_once("#key=")?;
+    let (mut out, mut rest) = (vec![], key.as_bytes());
+    while let [b, tail @ ..] = rest {
+        let hex = tail.get(..2).filter(|_| *b == b'%').and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok());
+        out.push(hex.unwrap_or(*b));
+        rest = if hex.is_some() { &tail[2..] } else { tail };
+    }
+    let key = String::from_utf8(out).ok()?;
+    (!url.is_empty() && !key.is_empty()).then(|| (url.trim_end_matches('/').to_string(), key))
+}
+
 /// (Art, Schlüssel) -> Inhalt
 type Records = BTreeMap<(String, String), Value>;
 
@@ -578,6 +597,16 @@ mod tests {
         assert!(a.subs.is_watched(V) && a.subs.progress(V).is_none());
         assert_eq!(a.subs.subs.len(), 2, "Abbestellen kommt an");
         assert_eq!(a.sync(&mut s), 0);
+    }
+
+    #[test]
+    fn pair_link_round_trip() {
+        for (url, key) in [("http://192.168.1.10:8080", "abc+1/ä %&#=x"), ("https://x.de/sync", "0123456789ab")] {
+            assert_eq!(parse_pair(&pair_link(url, key)), Some((url.into(), key.into())));
+        }
+        assert_eq!(pair_link("http://h:1/", "a+b"), "http://h:1/#key=a%2Bb");
+        assert_eq!(parse_pair("http://h/#key=50%"), Some(("http://h".into(), "50%".into())));
+        assert_eq!((parse_pair("http://h"), parse_pair("http://h/#key=")), (None, None));
     }
 
     #[test]

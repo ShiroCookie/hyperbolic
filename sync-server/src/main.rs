@@ -48,6 +48,8 @@ fn main() {
     let db = db::Db::open(&dir.join("sync.db")).unwrap_or_else(|e| fail(&format!("Datenbank in {} nicht nutzbar (Schreibrechte?)", dir.display()), &e));
     let token = match std::env::var("SYNC_KEY").ok().map(|k| k.trim().to_string()).filter(|k| !k.is_empty()) {
         Some(k) if k.len() < 12 => fail("SYNC_KEY", &"mindestens 12 Zeichen"),
+        // Er reist in einem HTTP-Header; dort sind Umlaute und Leerzeichen nicht erlaubt
+        Some(k) if !k.bytes().all(|b| b.is_ascii_graphic()) => fail("SYNC_KEY", &"nur Buchstaben ohne Umlaute, Ziffern und Satzzeichen, keine Leerzeichen"),
         Some(k) => k,
         None => {
             let k = db.own_key().unwrap_or_else(|e| fail("Schlüssel", &e));

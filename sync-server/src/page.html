@@ -30,6 +30,7 @@ a{color:inherit;text-decoration-color:var(--muted);text-underline-offset:3px}
 .cat{display:grid;grid-template-columns:120px 1fr 92px;gap:12px;align-items:center;padding:5px 0}.cat i{display:block;height:10px;background:var(--bar);border-radius:0 4px 4px 0;min-width:2px}.cat span:last-child{text-align:right}
 .prog{height:4px;background:var(--line);border-radius:2px;margin-top:6px}.prog i{display:block;height:100%;background:var(--bar);border-radius:2px}
 #login{max-width:380px;margin:14vh auto;display:grid;gap:12px}#err{color:var(--bad);min-height:1.5em;margin:0}
+#pairbox{margin-bottom:14px}#pairbox div{display:flex;gap:8px;margin-top:8px}#link{flex:1;min-width:0}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -43,7 +44,12 @@ a{color:inherit;text-decoration-color:var(--muted);text-underline-offset:3px}
   <p id="err" role="alert"></p>
 </form>
 <div id="app" hidden>
-  <header><h1>Hyperbolic Sync</h1><small id="state"></small><button id="export">Daten herunterladen</button><button id="logout">Abmelden</button></header>
+  <header><h1>Hyperbolic Sync</h1><small id="state"></small><button id="pair">App koppeln</button><button id="export">Daten herunterladen</button><button id="logout">Abmelden</button></header>
+  <section class="card" id="pairbox" hidden>
+    <h2>App koppeln</h2>
+    <label for="link" class="muted">Diesen Link in der App einfügen. Er enthält den Zugangsschlüssel.</label>
+    <div><input id="link" readonly><button id="copy" class="main">Kopieren</button></div>
+  </section>
   <section class="grid" id="tiles"></section>
   <section class="grid two">
     <div class="card"><h2>Videos pro Tag, letzte 30 Tage</h2><div class="days" id="days"></div><div class="axis"><small id="from"></small><small id="tip" aria-live="polite"></small><small>heute</small></div></div>
@@ -61,6 +67,12 @@ a{color:inherit;text-decoration-color:var(--muted);text-underline-offset:3px}
 const $=id=>document.getElementById(id);
 const NAMES={sponsor:"Sponsor",selfpromo:"Eigenwerbung",interaction:"Abo-Aufrufe",intro:"Intro",outro:"Abspann",preview:"Vorschau",hook:"Aufhänger",filler:"Füller",music_offtopic:"Nicht-Musik"};
 let key=localStorage.getItem("key")||"",timer;
+// Kopplungs-Link …/#key=…: anmelden und den Schlüssel gleich aus Adresszeile und Verlauf nehmen
+function fromLink(){
+  const m=location.hash.match(/^#key=(.+)$/);if(!m)return;
+  try{key=decodeURIComponent(m[1]);$("pairbox").hidden=false}catch{}
+  history.replaceState(null,"",location.pathname);
+}
 // Nur textContent: Titel stammen aus dem Netz
 const el=(tag,text,cls)=>{const e=document.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e};
 const dur=s=>{s=Math.round(s);const h=Math.floor(s/3600),m=Math.floor(s/60)%60;return h?`${h} h ${m} min`:m?`${m} min ${s%60} s`:`${s} s`};
@@ -93,18 +105,23 @@ async function load(){
   clearTimeout(timer);
   if(!key)return show(false);
   try{
+    if(!/^[!-~]+$/.test(key)){key="";$("err").textContent="Der Schlüssel stimmt nicht.";return show(false)}
     const r=await api("/api/overview?tz="+-new Date().getTimezoneOffset());
     if(r.status===401){key="";localStorage.removeItem("key");$("err").textContent="Der Schlüssel stimmt nicht.";return show(false)}
     if(!r.ok)throw 0;
-    draw(await r.json());localStorage.setItem("key",key);show(true);
+    draw(await r.json());localStorage.setItem("key",key);$("link").value=location.origin+location.pathname.replace(/\/$/,"")+"/#key="+encodeURIComponent(key);show(true);
   }catch{show(true);$("state").textContent="Server nicht erreichbar, neuer Versuch folgt"}
   timer=setTimeout(load,60000);
 }
 $("login").onsubmit=e=>{e.preventDefault();$("err").textContent="";key=$("key").value.trim();$("key").value="";load()};
-$("logout").onclick=()=>{key="";localStorage.removeItem("key");clearTimeout(timer);show(false)};
+$("logout").onclick=()=>{key="";localStorage.removeItem("key");clearTimeout(timer);$("pairbox").hidden=true;show(false)};
+$("pair").onclick=()=>$("pairbox").hidden=!$("pairbox").hidden;
+// Ohne HTTPS gibt es navigator.clipboard nicht
+$("copy").onclick=()=>{$("link").select();$("copy").textContent=document.execCommand("copy")?"Kopiert":"Bitte von Hand kopieren";setTimeout(()=>$("copy").textContent="Kopieren",2e3)};
+addEventListener("hashchange",()=>{fromLink();load()});
 $("export").onclick=async()=>{const r=await api("/api/export");if(!r.ok)return;const a=el("a");a.href=URL.createObjectURL(await r.blob());a.download="hyperbolic-sync.json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1e4)};
 document.addEventListener("visibilitychange",()=>{if(!document.hidden&&key)load()});
-load();
+fromLink();load();
 </script>
 </body>
 </html>
