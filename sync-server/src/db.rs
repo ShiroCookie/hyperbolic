@@ -1,0 +1,160 @@
+//! Ablage: eine Tabelle mit allen Einträgen, je Eintrag gewinnt die neueste Änderung.
+
+use crate::SyncRequest;
+use rusqlite::{Connection, OptionalExtension, Result, Row, params};
+use serde_json::{Value, json};
+use std::path::Path;
+
+/// So viele Einträge höchstens je Antwort; der Rest kommt mit der nächsten Anfrage
+const PAGE: i64 = 5000;
+
+pub struct Db(pub Connection);
+
+fn record(r: &Row) -> Result<(i64, Value)> {
+    let data: Option<String> = r.get(4)?;
+    let data = data.and_then(|d| serde_json::from_str(&d).ok()).unwrap_or(Value::Null);
+    Ok((r.get(5)?, json!({ "kind": r.get::<_, String>(0)?, "key": r.get::<_, String>(1)?, "updated": r.get::<_, i64>(2)?, "device": r.get::<_, String>(3)?, "data": data })))
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::init(Connection::open(path)?)
+    }
+
+    fn init(c: Connection) -> Result<Self> {
+        c.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             CREATE TABLE IF NOT EXISTS records (
+                 kind TEXT NOT NULL, key TEXT NOT NULL,
+                 updated INTEGER NOT NULL, device TEXT NOT NULL,
+                 data TEXT,               -- JSON, NULL = gelöscht
+                 seq INTEGER NOT NULL,    -- fortlaufend: was hat sich seit … geändert?
+                 PRIMARY KEY (kind, key)
+             ) WITHOUT ROWID;
+             CREATE UNIQUE INDEX IF NOT EXISTS records_seq ON records (seq);
+             CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, app TEXT NOT NULL, seen INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )?;
+        Ok(Self(c))
+    }
+
+    /// Einmal erzeugter Zugangsschlüssel, falls keiner vorgegeben ist
+    pub fn own_key(&self) -> Result<String> {
+        self.0.execute("INSERT OR IGNORE INTO meta VALUES ('key', lower(hex(randomblob(16))))", [])?;
+        self.0.query_row("SELECT value FROM meta WHERE name = 'key'", [], |r| r.get(0))
+    }
+
+    pub fn sync(&mut self, r: &SyncRequest, now: i64) -> Result<Value> {
+        let tx = self.0.transaction()?;
+        tx.execute(
+            "INSERT INTO devices VALUES (?1, ?2, ?3, ?4) ON CONFLICT (id) DO UPDATE SET name = ?2, app = ?3, seen = ?4",
+            params![r.device, r.name, r.app, now],
+        )?;
+        let mut seq: i64 = tx.query_row("SELECT coalesce(max(seq), 0) FROM records", [], |r| r.get(0))?;
+        // Der Client kennt eine Datenbank, die es nicht mehr gibt (Volume gelöscht): er soll neu anfangen
+        if r.since > seq {
+            return Ok(json!({ "reset": true, "seq": 0, "more": false, "changes": [] }));
+        }
+        let mut lost = vec![];
+        for c in &r.changes {
+            // Vorgehende Uhren dürfen nicht dauerhaft gewinnen
+            let updated = c.updated.min(now);
+            let data = (!c.data.is_null()).then(|| c.data.to_string());
+            let old: Option<(i64, Option<String>, String)> =
+                tx.query_row("SELECT updated, data, device FROM records WHERE kind = ?1 AND key = ?2", params![c.kind, c.key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            match old {
+                Some((_, d, _)) if d == data => {}
+                // Verloren: der Client bekommt den gültigen Eintrag, auch wenn er ihn schon einmal hatte
+                Some((u, ..)) if u >= updated => lost.push((c.kind.as_str(), c.key.as_str())),
+                _ => {
+                    seq += 1;
+                    tx.execute("INSERT OR REPLACE INTO records VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![c.kind, c.key, updated, r.device, data, seq])?;
+                }
+            }
+        }
+        tx.commit()?;
+        let (mut changes, last) = self.since(r.since, PAGE)?;
+        let more = changes.len() as i64 == PAGE;
+        // Eigenes nicht zurückschicken (außer beim ersten Mal)
+        if r.since > 0 {
+            changes.retain(|c| c["device"] != r.device.as_str());
+        }
+        for (kind, key) in lost {
+            if !changes.iter().any(|c| c["kind"] == kind && c["key"] == key) {
+                changes.push(self.0.query_row("SELECT kind, key, updated, device, data, seq FROM records WHERE kind = ?1 AND key = ?2", params![kind, key], record)?.1);
+            }
+        }
+        Ok(json!({ "seq": last.unwrap_or(r.since), "more": more, "changes": changes }))
+    }
+
+    /// Alles nach `seq` und die höchste enthaltene Nummer
+    pub fn since(&self, seq: i64, limit: i64) -> Result<(Vec<Value>, Option<i64>)> {
+        let mut q = self.0.prepare_cached("SELECT kind, key, updated, device, data, seq FROM records WHERE seq > ?1 ORDER BY seq LIMIT ?2")?;
+        let rows = q.query_map(params![seq, limit], record)?.collect::<Result<Vec<_>>>()?;
+        let last = rows.last().map(|r| r.0);
+        Ok((rows.into_iter().map(|r| r.1).collect(), last))
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub fn db() -> Db {
+        Db::init(Connection::open_in_memory().unwrap()).unwrap()
+    }
+
+    pub fn req(device: &str, since: i64, changes: Value) -> SyncRequest {
+        serde_json::from_value(json!({ "device": device, "since": since, "changes": changes })).unwrap()
+    }
+
+    fn change(updated: i64, data: Value) -> Value {
+        json!([{ "kind": "video", "key": "v", "updated": updated, "data": data }])
+    }
+
+    #[test]
+    fn newest_change_wins() {
+        let mut d = db();
+        let a = d.sync(&req("a", 0, change(100, json!({ "pos": 1 }))), 1000).unwrap();
+        assert_eq!(a["seq"], 1);
+        // b hat eine ältere Änderung: verliert und bekommt den gültigen Stand, obwohl er seq 1 schon kennt
+        let b = d.sync(&req("b", 1, change(50, json!({ "pos": 9 }))), 1000).unwrap();
+        assert_eq!(b["changes"][0]["data"]["pos"], 1);
+        // Neuere gewinnt; a bekommt sie, b nicht noch einmal
+        assert!(d.sync(&req("b", 1, change(200, json!({ "pos": 2 }))), 1000).unwrap()["changes"].as_array().unwrap().is_empty());
+        let a = d.sync(&req("a", 1, json!([])), 1000).unwrap();
+        assert_eq!((a["changes"][0]["data"]["pos"].as_i64(), a["seq"].as_i64()), (Some(2), Some(2)));
+    }
+
+    #[test]
+    fn deletions_and_clock_ahead() {
+        let mut d = db();
+        // Uhr geht vor: wird auf die Serverzeit gekürzt, danach gewinnt das Löschen
+        d.sync(&req("a", 0, change(999_999, json!({ "pos": 1 }))), 1000).unwrap();
+        d.sync(&req("b", 0, change(1500, Value::Null)), 2000).unwrap();
+        let a = d.sync(&req("a", 1, json!([])), 2000).unwrap();
+        assert_eq!(a["changes"][0]["data"], Value::Null);
+        // Gleicher Inhalt erzeugt keine neue Nummer
+        assert_eq!(d.sync(&req("b", 2, change(1800, Value::Null)), 2000).unwrap()["seq"], 2);
+        assert_eq!(d.sync(&req("a", 77, json!([])), 2000).unwrap()["reset"], true);
+    }
+
+    #[test]
+    fn large_lists_come_in_pages() {
+        let mut d = db();
+        let all: Vec<Value> = (0..PAGE + 10).map(|i| json!({ "kind": "video", "key": format!("{i}"), "updated": 5, "data": {} })).collect();
+        d.sync(&req("a", 0, json!(all)), 10).unwrap();
+        let p1 = d.sync(&req("b", 0, json!([])), 10).unwrap();
+        let p2 = d.sync(&req("b", p1["seq"].as_i64().unwrap(), json!([])), 10).unwrap();
+        assert_eq!((p1["more"].as_bool(), p2["more"].as_bool()), (Some(true), Some(false)));
+        assert_eq!(p1["changes"].as_array().unwrap().len() + p2["changes"].as_array().unwrap().len(), all.len());
+    }
+
+    #[test]
+    fn key_is_stable() {
+        let d = db();
+        let k = d.own_key().unwrap();
+        assert_eq!((k.len(), d.own_key().unwrap()), (32, k));
+    }
+}

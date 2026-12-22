@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hyperbolic Sync</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%237c5cff'/%3E%3Cpath d='M12 6v9m-4-4 4 4 4-4M7 18h10' stroke='%23fff' stroke-width='2' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f6f6f8,#1c1d21);--card:light-dark(#fff,#26272c);--line:light-dark(#e2e2e8,#393a42);--ink:light-dark(#191a1f,#f2f2f5);--muted:light-dark(#5f606b,#a5a6b1);--bar:light-dark(#6a48f2,#8d72ff);--bad:light-dark(#b3261e,#ff8a80)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+main{max-width:1080px;margin:auto;padding:28px 20px 60px}
+header{display:flex;gap:12px;align-items:center;margin-bottom:22px;flex-wrap:wrap}
+h1{font-size:21px;margin:0;flex:1}h2{font-size:16px;margin:0 0 14px}
+.grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));margin-bottom:14px}
+.two{grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr))}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px;min-width:0}
+.k,small,.muted{color:var(--muted);font-size:13px}.v{font-size:25px;font-weight:650;line-height:1.35}
+.hero .v{font-size:38px}
+button,input{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 13px}
+button{cursor:pointer}button:hover{border-color:var(--bar)}:focus-visible{outline:2px solid var(--bar);outline-offset:2px}
+button.main{background:#6a48f2;border-color:#6a48f2;color:#fff}
+ul{list-style:none;margin:0;padding:0}li{display:flex;gap:12px;align-items:baseline;padding:8px 0;border-top:1px solid var(--line)}li:first-child{border:0;padding-top:0}
+li>:first-child{flex:1;min-width:0;overflow-wrap:anywhere}li>:last-child{flex:none;text-align:right}
+a{color:inherit;text-decoration-color:var(--muted);text-underline-offset:3px}
+.days{display:flex;align-items:flex-end;gap:2px;height:120px;border-bottom:1px solid var(--line)}
+.days>div{flex:1;height:100%;display:flex;align-items:flex-end}
+.days i{display:block;width:100%;max-width:24px;margin:auto auto 0;background:var(--bar);border-radius:4px 4px 0 0}.days>div:hover i{filter:brightness(1.2)}
+.axis{display:flex;justify-content:space-between;margin-top:6px}
+.cat{display:grid;grid-template-columns:120px 1fr 92px;gap:12px;align-items:center;padding:5px 0}.cat i{display:block;height:10px;background:var(--bar);border-radius:0 4px 4px 0;min-width:2px}.cat span:last-child{text-align:right}
+.prog{height:4px;background:var(--line);border-radius:2px;margin-top:6px}.prog i{display:block;height:100%;background:var(--bar);border-radius:2px}
+#login{max-width:380px;margin:14vh auto;display:grid;gap:12px}#err{color:var(--bad);min-height:1.5em;margin:0}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<form id="login" class="card" hidden>
+  <h1>Hyperbolic Sync</h1>
+  <label for="key" class="muted">Zugangsschlüssel (steht im Server-Protokoll oder in deiner compose.yaml)</label>
+  <input id="key" type="password" autocomplete="current-password" required>
+  <button class="main">Anmelden</button>
+  <p id="err" role="alert"></p>
+</form>
+<div id="app" hidden>
+  <header><h1>Hyperbolic Sync</h1><small id="state"></small><button id="export">Daten herunterladen</button><button id="logout">Abmelden</button></header>
+  <section class="grid" id="tiles"></section>
+  <section class="grid two">
+    <div class="card"><h2>Videos pro Tag, letzte 30 Tage</h2><div class="days" id="days"></div><div class="axis"><small id="from"></small><small id="tip" aria-live="polite"></small><small>heute</small></div></div>
+    <div class="card"><h2>Gesparte Zeit nach Kategorie</h2><div id="cats"></div></div>
+  </section>
+  <section class="grid two">
+    <div class="card"><h2>Geräte</h2><ul id="devices"></ul></div>
+    <div class="card"><h2>Weiterschauen</h2><ul id="started"></ul></div>
+  </section>
+  <section class="card"><h2>Zuletzt</h2><ul id="recent"></ul></section>
+</div>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const NAMES={sponsor:"Sponsor",selfpromo:"Eigenwerbung",interaction:"Abo-Aufrufe",intro:"Intro",outro:"Abspann",preview:"Vorschau",hook:"Aufhänger",filler:"Füller",music_offtopic:"Nicht-Musik"};
+let key=localStorage.getItem("key")||"",timer;
+// Nur textContent: Titel stammen aus dem Netz
+const el=(tag,text,cls)=>{const e=document.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e};
+const dur=s=>{s=Math.round(s);const h=Math.floor(s/3600),m=Math.floor(s/60)%60;return h?`${h} h ${m} min`:m?`${m} min ${s%60} s`:`${s} s`};
+const clock=s=>{s=Math.floor(s);const h=Math.floor(s/3600),p=n=>String(n).padStart(2,"0");return(h?h+":"+p(Math.floor(s/60)%60):Math.floor(s/60))+":"+p(s%60)};
+const size=b=>{const u=["KB","MB","GB","TB"];let i=0;b/=1e3;while(b>=1e3&&i<3){b/=1e3;i++}return b.toLocaleString("de",{maximumFractionDigits:b<100?1:0})+" "+u[i]};
+const date=t=>new Date(t*1e3).toLocaleString("de",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"});
+const ago=t=>{const m=Math.round((Date.now()/1e3-t)/60);return m<1?"gerade eben":m<60?`vor ${m} Min.`:m<1440?`vor ${Math.round(m/60)} Std.`:`vor ${Math.round(m/1440)} Tag(en)`};
+const link=(title,url)=>{if(!/^https?:\/\//.test(url||""))return el("span",title||"Ohne Titel");const a=el("a",title||url);a.href=url;a.target="_blank";a.rel="noreferrer noopener";return a};
+const list=(id,items,make,empty)=>$(id).replaceChildren(...(items.length?items.map(make):[el("li",empty,"muted")]));
+const api=path=>fetch(path,{headers:{Authorization:"Bearer "+key}});
+function show(on){$("app").hidden=!on;$("login").hidden=on;if(!on)$("key").focus()}
+function draw(o){
+  const tile=(k,v,h,c)=>{const d=el("div",null,"card "+(c||""));d.append(el("div",k,"k"),el("div",v,"v"),el("small",h));return d};
+  $("tiles").replaceChildren(
+    tile("Gesparte Zeit",dur(o.saved),`${dur(o.removed)} geschnitten, ${dur(o.skipped)} übersprungen, ${dur(o.marked)} markiert`,"hero"),
+    tile("Geladen",o.downloads.toLocaleString("de"),size(o.bytes)),
+    tile("Gestreamt",o.streams.toLocaleString("de"),`${dur(o.watched)} geschaut, ~${size(o.stream_bytes)}`),
+    tile("Abos",o.subs.toLocaleString("de"),`${o.seen.toLocaleString("de")} Videos gesehen, ${o.later} gemerkt`));
+  const max=Math.max(1,...o.days),day=i=>new Date((o.today-(29-i)*86400)*1e3).toLocaleDateString("de",{timeZone:"UTC",day:"2-digit",month:"2-digit"});
+  $("from").textContent=day(0);
+  $("days").replaceChildren(...o.days.map((n,i)=>{const d=el("div"),b=el("i"),t=`${day(i)}: ${n} ${n===1?"Video":"Videos"}`;b.style.height=n/max*100+"%";d.append(b);d.title=t;d.setAttribute("role","img");d.setAttribute("aria-label",t);d.onpointerenter=()=>$("tip").textContent=t;d.onpointerleave=()=>$("tip").textContent="";return d}));
+  const top=Math.max(1,...o.categories.map(c=>c[1]));
+  $("cats").replaceChildren(...(o.categories.length?o.categories.map(([c,s])=>{const r=el("div",null,"cat"),w=el("div"),b=el("i");b.style.width=s/top*100+"%";w.append(b);r.append(el("span",NAMES[c]||c),w,el("span",dur(s),"muted"));return r}):[el("p","Noch nichts übersprungen oder geschnitten.","muted")]));
+  list("devices",o.devices,d=>{const l=el("li"),a=el("div",d.name||"Gerät");a.append(el("div",`${d.app} · ${d.videos} Videos`,"muted"));l.append(a,el("span",ago(d.seen),"muted"));return l},"Noch hat sich kein Gerät gemeldet.");
+  list("started",o.started,v=>{const l=el("li"),a=el("div"),p=el("div",null,"prog"),b=el("i");b.style.width=Math.min(100,v.pos/(v.dur||1)*100)+"%";p.append(b);a.append(link(v.title,v.url),p);l.append(a,el("span",`${clock(v.pos)} von ${clock(v.dur)}`,"muted"));return l},"Nichts angefangen.");
+  list("recent",o.recent,v=>{const l=el("li"),a=el("div");a.append(link(v.title,v.url),el("div",[v.what,v.device,v.saved?dur(v.saved)+" gespart":""].filter(Boolean).join(" · "),"muted"));l.append(a,el("span",date(v.at),"muted"));return l},"Noch keine Videos.");
+  $("state").textContent=`Server ${o.version} · Datenbank ${size(o.db_bytes)}`;
+}
+async function load(){
+  clearTimeout(timer);
+  if(!key)return show(false);
+  try{
+    const r=await api("/api/overview?tz="+-new Date().getTimezoneOffset());
+    if(r.status===401){key="";localStorage.removeItem("key");$("err").textContent="Der Schlüssel stimmt nicht.";return show(false)}
+    if(!r.ok)throw 0;
+    draw(await r.json());localStorage.setItem("key",key);show(true);
+  }catch{show(true);$("state").textContent="Server nicht erreichbar, neuer Versuch folgt"}
+  timer=setTimeout(load,60000);
+}
+$("login").onsubmit=e=>{e.preventDefault();$("err").textContent="";key=$("key").value.trim();$("key").value="";load()};
+$("logout").onclick=()=>{key="";localStorage.removeItem("key");clearTimeout(timer);show(false)};
+$("export").onclick=async()=>{const r=await api("/api/export");if(!r.ok)return;const a=el("a");a.href=URL.createObjectURL(await r.blob());a.download="hyperbolic-sync.json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1e4)};
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&key)load()});
+load();
+</script>
+</body>
+</html>

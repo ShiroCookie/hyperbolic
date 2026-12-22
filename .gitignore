@@ -1,4 +1,6 @@
 /target
+/sync-server/target
+/sync-server/data
 /build
 *.AppImage
 dist/
