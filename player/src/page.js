@@ -23,19 +23,55 @@ function toast(text) {
   clearTimeout(toastTimer); toastTimer = setTimeout(() => $('toast').hidden = true, 2500);
 }
 
+let data = { new: [], started: [], later: [], subs: [] }, tab = 'new', reloadTimer;
+
+function el(name, props, ...children) { const e = Object.assign(document.createElement(name), props); e.append(...children); return e; }
+
+const ago = d => { const h = (Date.now() - new Date(d)) / 36e5; return h < 1 ? 'gerade eben' : h < 24 ? 'vor ' + Math.floor(h) + ' Std.' : h < 48 ? 'gestern' : h < 720 ? 'vor ' + Math.floor(h / 24) + ' Tagen' : new Date(d).toLocaleDateString('de'); };
+
 async function lists() {
   const l = await api('lists');
   show(true);
-  for (const name of ['started', 'later']) {
-    $(name).replaceChildren(...l[name].map(v => {
-      const li = document.createElement('li'), b = document.createElement('button');
-      b.type = 'button'; b.textContent = v.title || v.url; b.onclick = () => open(v.url);
-      if (v.dur > 0) { const p = document.createElement('progress'); p.max = v.dur; p.value = v.pos; b.append(p); }
-      li.append(b); return li;
-    }));
-    if (!l[name].length) { const li = document.createElement('li'); li.className = 'muted'; li.textContent = l.sync ? 'Nichts da' : 'Ohne Sync-Server leer'; $(name).append(li); }
-  }
-  if (l.error) $('err').textContent = 'Abgleich: ' + l.error;
+  clearTimeout(reloadTimer);
+  if (l.loading) reloadTimer = setTimeout(() => lists().catch(() => {}), 3000);
+  if (JSON.stringify(l) === JSON.stringify(data)) return;
+  data = l;
+  const chosen = $('channel').value;
+  $('channel').replaceChildren(new Option('Alle Kanäle', ''), ...l.subs.map(s => new Option(s.name, s.id)));
+  $('channel').value = l.subs.some(s => s.id === chosen) ? chosen : '';
+  draw();
+}
+
+async function mark(v, what, on) {
+  try { await api('mark', { id: v.id, title: v.title || '', channel: v.channel || '', what, on }); await lists(); } catch (e) { $('err').textContent = e.message; }
+}
+
+function card(v) {
+  const isLater = data.later.some(l => l.id === v.id);
+  const img = el('img', { src: 't/' + v.id, alt: '', loading: 'lazy' });
+  const play = el('button', { type: 'button', onclick: () => open(v.url || v.id) }, img);
+  const pos = data.started.find(s => s.id === v.id);
+  if (pos && pos.dur > 0) play.append(el('progress', { max: pos.dur, value: pos.pos }));
+  play.append(el('b', { textContent: v.title || v.id }));
+  const sub = v.published ? v.channel + ' · ' + ago(v.published) : pos && tab === 'started' ? clock(pos.pos) + ' von ' + clock(pos.dur) : v.channel || '';
+  const channel = v.channel_id ? el('button', { type: 'button', className: 'muted', textContent: sub, title: 'Nur ' + v.channel, onclick: () => { $('channel').value = v.channel_id; draw(); } }) : el('span', { className: 'muted', textContent: sub });
+  const act = (sign, label, on, what) => { const b = el('button', { type: 'button', className: 'do', textContent: sign, title: label, onclick: () => mark(v, what, !on) }); b.setAttribute('aria-label', label); b.setAttribute('aria-pressed', on); return b; };
+  return el('article', { className: v.watched ? 'v seen' : 'v' }, play, el('footer', {}, channel,
+    act('+', isLater ? 'Aus „Später ansehen“ entfernen' : 'Später ansehen', isLater, 'later'),
+    act('✓', v.watched ? 'Als ungesehen markieren' : 'Als gesehen markieren', !!v.watched, 'watched')));
+}
+
+function draw() {
+  document.querySelectorAll('[data-tab]').forEach(b => b.setAttribute('aria-pressed', b.dataset.tab === tab));
+  const isNew = tab === 'new', c = $('channel').value;
+  $('channel').hidden = $('seenbox').hidden = !isNew;
+  const items = data[tab].filter(v => !isNew || (!c || v.channel_id === c) && (!v.watched || $('seen').checked));
+  $('grid').replaceChildren(...items.map(card));
+  $('note').textContent = [
+    !data.sync ? 'Abos und Listen gibt es nur mit Sync-Server (SYNC_URL und SYNC_KEY).' : isNew && data.loading ? 'Kanäle werden geladen …' : !items.length ? 'Nichts da.' : '',
+    isNew && data.unknown ? data.unknown + ' Abos ohne YouTube-Kanal-ID fehlen hier.' : '',
+    data.error ? 'Abgleich: ' + data.error : '',
+  ].filter(Boolean).join(' ');
 }
 
 async function open(url) {
@@ -117,6 +153,8 @@ addEventListener('keydown', e => {
   e.preventDefault(); e.stopPropagation();
 }, true);
 
+document.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { tab = b.dataset.tab; draw(); });
+$('channel').onchange = $('seen').onchange = draw;
 $('open').onsubmit = e => { e.preventDefault(); open($('url').value); };
 $('quality').onchange = () => { localStorage.quality = $('quality').value; choose(); };
 $('speed').onchange = () => video.playbackRate = Number($('speed').value);

@@ -1,6 +1,7 @@
 //! Webplayer für Hyperbolic: löst YouTube-Videos mit yt-dlp auf, reicht die Streams an den Browser
 //! durch und gleicht die Stelle mit dem Sync-Server ab. Speichert selbst nichts.
 
+mod feeds;
 mod sync;
 mod video;
 mod web;

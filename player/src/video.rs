@@ -147,6 +147,11 @@ impl Videos {
         json.and_then(|b| serde_json::from_slice(&b).ok()).map(|j| segments(&j, id)).unwrap_or_default()
     }
 
+    pub async fn thumbnail(&self, id: &str) -> Option<reqwest::Response> {
+        let r = self.client.get(format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg")).timeout(Duration::from_secs(15)).send().await.ok()?;
+        (r.status() == StatusCode::OK).then_some(r)
+    }
+
     /// Einen Bereich eines Streams holen. Abgelaufene Adressen werden einmal erneuert.
     pub async fn stream(&self, id: &str, itag: &str, range: &str) -> Result<reqwest::Response, String> {
         let mut v = self.get(id).await?;
@@ -188,6 +193,9 @@ async fn extract(id: &str) -> Result<Value, String> {
         let text = String::from_utf8_lossy(&out.stderr);
         let line = text.lines().rev().find(|l| l.starts_with("ERROR")).unwrap_or("unbekannter Fehler").to_string();
         println!("{id}: {line}");
+        if line.contains("not a bot") {
+            return Err("YouTube hält den Server gerade für einen Bot und verlangt eine Anmeldung. Meist hilft es, später noch einmal zu versuchen.".into());
+        }
         return Err(line.chars().take(300).collect());
     }
     serde_json::from_slice(&out.stdout).map_err(|_| "yt-dlp lieferte nichts Lesbares".into())

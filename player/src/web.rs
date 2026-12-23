@@ -1,5 +1,6 @@
 //! Webseite, Anmeldung und Weiterreichen der Streams. Ohne Anmeldung gibt es nur die Seite selbst.
 
+use crate::feeds::Feeds;
 use crate::sync::Sync;
 use crate::video::{Videos, youtube_id};
 use http_body_util::{BodyExt, Limited};
@@ -31,6 +32,7 @@ pub struct App {
     password: [u8; 32],
     videos: Videos,
     sync: Arc<Sync>,
+    feeds: Arc<Feeds>,
     sessions: Mutex<HashMap<String, Instant>>,
     tries: Mutex<HashMap<IpAddr, (u32, Instant)>>,
 }
@@ -51,7 +53,7 @@ fn hash(s: &str) -> [u8; 32] {
 
 impl App {
     pub fn new(password: String, videos: Videos, sync: Arc<Sync>) -> Self {
-        Self { password: hash(&password), videos, sync, sessions: Default::default(), tries: Default::default() }
+        Self { password: hash(&password), videos, sync, feeds: Arc::new(Feeds::new()), sessions: Default::default(), tries: Default::default() }
     }
 
     fn signed_in(&self, cookies: &str) -> bool {
@@ -114,7 +116,7 @@ pub async fn serve(listener: TcpListener, app: Arc<App>) {
                     let mut r = answer(&app, peer.ip(), req).await;
                     let h = r.headers_mut();
                     for (k, v) in [
-                        ("content-security-policy", "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; media-src 'self' blob:; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
+                        ("content-security-policy", "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; media-src 'self' blob:; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
                         ("x-content-type-options", "nosniff"),
                         ("referrer-policy", "no-referrer"),
                         ("cross-origin-resource-policy", "same-origin"),
@@ -157,7 +159,27 @@ async fn answer(app: &App, ip: IpAddr, req: Request<Incoming>) -> Response<Body>
     }
     if head.method == Method::GET {
         if path == "/api/lists" {
-            return ok(app.sync.lists());
+            let (subs, unknown) = app.sync.subs();
+            let work = tokio::spawn(app.feeds.clone().refresh(subs.iter().map(|s| s.channel.clone()).collect()));
+            // Der erste Abruf vieler Kanäle dauert; dann erst einmal zeigen, was da ist
+            let _ = tokio::time::timeout(Duration::from_secs(3), work).await;
+            let (new, loading) = app.feeds.list(&subs, &app.sync.watched());
+            let mut l = app.sync.lists();
+            l["new"] = new.into();
+            l["loading"] = loading.into();
+            l["unknown"] = unknown.into();
+            l["subs"] = subs.iter().map(|s| json!({ "id": s.channel, "name": s.name })).collect();
+            return ok(l);
+        }
+        if let Some(id) = path.strip_prefix("/t/").and_then(youtube_id) {
+            return match app.videos.thumbnail(&id).await {
+                Some(r) => {
+                    let mut out = reply(200, "image/jpeg", r);
+                    out.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("private, max-age=86400"));
+                    out
+                }
+                None => error(404, "Kein Bild"),
+            };
         }
         let Some((id, file)) = path.strip_prefix("/v/").and_then(|p| p.split_once('/')) else { return error(404, "Gibt es nicht") };
         let Some(id) = youtube_id(id) else { return error(404, "Gibt es nicht") };
@@ -216,6 +238,19 @@ async fn answer(app: &App, ip: IpAddr, req: Request<Incoming>) -> Response<Body>
                 Ok(o) => ok(json!({ "id": o.id, "title": o.title, "duration": o.duration, "position": app.sync.position(&id), "segments": o.segments })),
                 Err(e) => error(502, &e),
             }
+        }
+        "/api/mark" => {
+            let text = |k: &str| v[k].as_str().unwrap_or_default().chars().take(300).collect::<String>();
+            let (Some(id), Some(on)) = (youtube_id(&text("id")), v["on"].as_bool()) else { return error(400, "Angaben fehlen") };
+            match (app.sync.enabled(), text("what").as_str()) {
+                (false, _) => return error(400, "Dafür braucht der Player den Sync-Server"),
+                (_, "watched") => app.sync.set_watched(&id, &text("title"), on),
+                (_, "later") => app.sync.set_later(&id, &text("title"), &text("channel"), on),
+                _ => return error(400, "Angaben fehlen"),
+            }
+            let sync = app.sync.clone();
+            tokio::spawn(async move { sync.sync().await });
+            ok(json!({}))
         }
         "/api/progress" => {
             let (Some(id), Some(pos)) = (youtube_id(v["id"].as_str().unwrap_or_default()), v["pos"].as_f64()) else { return error(400, "Angaben fehlen") };

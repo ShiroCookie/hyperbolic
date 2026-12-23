@@ -24,6 +24,7 @@ ssh -N -L 8082:localhost:8082 benutzer@server
 - Alles läuft durch den Server: 1080p braucht grob 2 bis 5 Mbit/s, 4K auch 10 bis 20.
 - Geht ein Video plötzlich nicht mehr, hat meist YouTube etwas geändert. Das Image wird jede Woche mit dem neuesten
   yt-dlp gebaut: `docker compose pull && docker compose up -d`.
-- Noch nicht dabei: Abos, Livestreams, Untertitel, Statistik, Videos mit Anmeldung (Altersbeschränkung, Mitglieder).
+- Abos kommen aus dem Sync-Server, je Kanal die 15 neuesten Videos ohne Shorts. „Ausblenden“-Wörter je Abo gelten, die allgemeinen aus Hyperbolic nicht.
+- Noch nicht dabei: Abos hinzufügen, Livestreams, Untertitel, Statistik, Videos mit Anmeldung (Altersbeschränkung, Mitglieder).
 - `PLAYER_PASSWORD` und `SYNC_KEY` gehen auch als Datei: `PLAYER_PASSWORD_FILE`, `SYNC_KEY_FILE`.
 - Der Container hat den Zugangsschlüssel zum Sync-Server, kann dort also alles lesen und ändern. yt-dlp bekommt ihn nicht übergeben.

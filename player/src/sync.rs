@@ -2,7 +2,8 @@
 //! Nach einem Neustart kommt der Stand komplett vom Server.
 
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use crate::feeds::{Sub, channel_id};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -45,7 +46,7 @@ pub fn link(id: &str) -> String {
 impl State {
     fn merge(&mut self, reply: &Value) {
         for c in reply["changes"].as_array().into_iter().flatten() {
-            let (Some(kind @ ("video" | "later")), Some(key), Some(updated)) = (c["kind"].as_str(), c["key"].as_str(), c["updated"].as_i64()) else { continue };
+            let (Some(kind @ ("video" | "later" | "sub")), Some(key), Some(updated)) = (c["kind"].as_str(), c["key"].as_str(), c["updated"].as_i64()) else { continue };
             let id = (kind.to_string(), key.to_string());
             // Eine eigene, noch nicht gesendete und neuere Änderung bleibt
             if self.entries.get(&id).is_none_or(|e| !e.unsent || e.updated <= updated) {
@@ -55,8 +56,7 @@ impl State {
     }
 
     fn progress(&mut self, id: &str, title: &str, pos: f64, dur: f64, now: i64) -> bool {
-        let key = ("video".to_string(), link(id));
-        let old = self.entries.get(&key);
+        let old = self.entries.get(&("video".to_string(), link(id)));
         if pos < MIN_POS || dur <= 0.0 || old.is_some_and(|e| e.data["watched"] == true) {
             return false;
         }
@@ -65,9 +65,41 @@ impl State {
         } else {
             json!({ "url": link(id), "title": title, "watched": false, "pos": pos, "dur": dur, "at": now / 1000 })
         };
-        let updated = now.max(old.map_or(0, |e| e.updated + 1));
-        self.entries.insert(key, Entry { updated, data, unsent: true });
+        self.put("video", id, data, now);
         true
+    }
+
+    fn put(&mut self, kind: &str, id: &str, data: Value, now: i64) {
+        let key = (kind.to_string(), link(id));
+        let updated = now.max(self.entries.get(&key).map_or(0, |e| e.updated + 1));
+        self.entries.insert(key, Entry { updated, data, unsent: true });
+    }
+
+    /// Von Hand als gesehen oder ungesehen markieren
+    fn set_watched(&mut self, id: &str, title: &str, watched: bool, now: i64) {
+        self.put("video", id, if watched { json!({ "url": link(id), "title": title, "watched": true }) } else { Value::Null }, now);
+        if watched && self.entries.get(&("later".into(), link(id))).is_some_and(|e| !e.data.is_null()) {
+            self.put("later", id, Value::Null, now);
+        }
+    }
+
+    fn subs(&self) -> (Vec<Sub>, usize) {
+        let mut all: Vec<Sub> = vec![];
+        let mut unknown = 0;
+        for ((_, key), e) in self.entries.iter().filter(|(k, e)| k.0 == "sub" && !e.data.is_null()) {
+            let Some(channel) = e.data["channel_id"].as_str().and_then(channel_id).or_else(|| channel_id(key)) else {
+                unknown += 1;
+                continue;
+            };
+            let hide_words = e.data["hide_words"].as_str().unwrap_or_default().split(',').map(|w| w.trim().to_lowercase()).filter(|w| !w.is_empty()).collect();
+            all.push(Sub { channel: channel.into(), name: e.data["name"].as_str().unwrap_or(channel).into(), hide_words });
+        }
+        all.sort_by_key(|s| s.name.to_lowercase());
+        (all, unknown)
+    }
+
+    fn watched(&self) -> HashSet<String> {
+        self.entries.iter().filter(|(k, e)| k.0 == "video" && e.data["watched"] == true).filter_map(|(k, _)| crate::video::youtube_id(&k.1)).collect()
     }
 
     fn position(&self, id: &str) -> f64 {
@@ -83,7 +115,7 @@ impl State {
         started.sort_by_key(|e| -e.data["at"].as_i64().unwrap_or(0));
         let mut later: Vec<_> = of("later").into_iter().filter(|e| !watched(&e.data["url"])).filter(ours).collect();
         later.sort_by_key(|e| -e.updated);
-        let show = |l: Vec<&Entry>| l.into_iter().take(50).map(|e| e.data.clone()).collect::<Vec<_>>();
+        let show = |l: Vec<&Entry>| l.into_iter().take(200).map(|e| { let mut d = e.data.clone(); d["id"] = crate::video::youtube_id(d["url"].as_str().unwrap_or_default()).into(); d }).collect::<Vec<_>>();
         json!({ "started": show(started), "later": show(later), "error": self.error })
     }
 }
@@ -165,6 +197,23 @@ impl Sync {
         self.enabled() && self.state().progress(id, title, pos, dur, now_ms())
     }
 
+    pub fn set_watched(&self, id: &str, title: &str, watched: bool) {
+        self.state().set_watched(id, title, watched, now_ms());
+    }
+
+    pub fn set_later(&self, id: &str, title: &str, channel: &str, on: bool) {
+        self.state().put("later", id, if on { json!({ "url": link(id), "title": title, "channel": channel }) } else { Value::Null }, now_ms());
+    }
+
+    /// Abos mit bekannter Kanal-ID und die Zahl der übrigen
+    pub fn subs(&self) -> (Vec<Sub>, usize) {
+        self.state().subs()
+    }
+
+    pub fn watched(&self) -> HashSet<String> {
+        self.state().watched()
+    }
+
     pub fn position(&self, id: &str) -> f64 {
         self.state().position(id)
     }
@@ -208,5 +257,22 @@ mod tests {
         assert!(s.progress(ID, "T", 815.0, 900.0, 3));
         assert_eq!((s.position(ID), s.lists()["started"].as_array().unwrap().len()), (0.0, 0));
         assert!(!s.progress(ID, "T", 50.0, 900.0, 4), "bleibt gesehen");
+        s.put("later", ID, json!({ "url": link(ID) }), 5);
+        s.set_watched(ID, "T", true, 6);
+        assert!(s.entries[&("later".to_string(), link(ID))].data.is_null() && s.watched().contains(ID));
+        s.set_watched(ID, "T", false, 7);
+        assert!(s.watched().is_empty() && s.progress(ID, "T", 50.0, 900.0, 8));
+    }
+
+    #[test]
+    fn subs_from_sync() {
+        let mut s = State::default();
+        let c = "UC1234567890123456789012";
+        s.merge(&json!({ "changes": [
+            { "kind": "sub", "key": c, "updated": 1, "data": { "name": "b", "channel_id": c, "hide_words": "Podcast, " } },
+            { "kind": "sub", "key": "https://example.org/x", "updated": 1, "data": { "name": "anderswo" } },
+            { "kind": "sub", "key": "UC1234567890123456789013", "updated": 1, "data": null }] }));
+        let (subs, unknown) = s.subs();
+        assert_eq!((subs.len(), subs[0].hide_words.clone(), unknown), (1, vec!["podcast".to_string()], 1));
     }
 }
