@@ -44,32 +44,34 @@ pub fn build(db: &Db, tz: i64, now_ms: i64) -> Result<Value> {
     let mut days = vec![0u64; 30];
     let (mut recent, mut started) = (vec![], vec![]);
 
-    let mut q = db.0.prepare("SELECT kind, device, data FROM records WHERE data IS NOT NULL")?;
+    let mut q = db.0.prepare("SELECT kind, device, data, key FROM records WHERE data IS NOT NULL")?;
     let mut rows = q.query([])?;
     while let Some(r) = rows.next()? {
         let (kind, device): (String, String) = (r.get(0)?, r.get(1)?);
         let Ok(d) = serde_json::from_str::<Value>(&r.get::<_, String>(2)?) else { continue };
         let at = num(&d, "timestamp") as i64;
-        let mut video = |what: &str, saved: f64| {
+        let key: String = r.get(3)?;
+        let mut video = |what: &str| {
             *per_device.entry(device.clone()).or_default() += 1;
             if let Ok(back) = usize::try_from(today - (at + tz * 60).div_euclid(DAY))
                 && back < days.len()
             {
                 days[29 - back] += 1;
             }
-            recent.push(json!({ "at": at, "title": text(&d, "title"), "url": text(&d, "url"), "what": what, "device": names.get(&device), "saved": saved }));
+            recent.push(json!({ "at": at, "title": text(&d, "title"), "url": text(&d, "url"), "what": what, "device": names.get(&device), "key": key,
+                "duration": num(&d, "duration"), "watched": num(&d, "watched"), "bytes": num(&d, "bytes"), "segments": if d["sponsorblock"] == true { d["segments"].clone() } else { json!([]) } }));
         };
         match kind.as_str() {
             "download" => {
                 downloads += 1;
                 bytes += num(&d, "bytes");
-                video("Geladen", 0.0);
+                video("Geladen");
             }
             "stream" => {
                 streams += 1;
                 watched += num(&d, "watched");
                 stream_bytes += num(&d, "bytes");
-                video("Gestreamt", seconds(&d, "Remove"));
+                video("Gestreamt");
             }
             "video" if d["watched"] == true => seen += 1,
             "video" => started.push(json!({ "at": num(&d, "at"), "title": text(&d, "title"), "pos": num(&d, "pos"), "dur": num(&d, "dur"), "url": text(&d, "url") })),
@@ -99,6 +101,26 @@ pub fn build(db: &Db, tz: i64, now_ms: i64) -> Result<Value> {
         list.sort_by(|a, b| num(b, "at").total_cmp(&num(a, "at")));
         list.truncate(15);
     }
+    for v in &mut recent {
+        // Was bei einem Download geschnitten wurde, steht samt Originallänge in einem eigenen Eintrag
+        if v["what"] == "Geladen"
+            && let Some(s) = db.data("sponsor", text(v, "key"))?.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        {
+            v["segments"] = s["segments"].clone();
+            for k in ["duration", "url"] {
+                if !s[k].is_null() {
+                    v[k] = s[k].clone();
+                }
+            }
+        }
+        let mut cats: BTreeMap<&str, f64> = BTreeMap::new();
+        for s in v["segments"].as_array().into_iter().flatten().filter(|s| s["action"] == "Remove") {
+            *cats.entry(text(s, "category")).or_default() += num(s, "end") - num(s, "start");
+        }
+        let cats = json!(cats);
+        (v["removed"], v["marked"], v["cats"]) = (json!(seconds(v, "Remove")), json!(seconds(v, "Mark")), cats);
+        v.as_object_mut().map(|v| (v.remove("segments"), v.remove("key")));
+    }
     for (id, d) in &mut devices {
         d["videos"] = json!(per_device.get(id).copied().unwrap_or(0));
     }
@@ -127,8 +149,8 @@ mod tests {
         let mut d = db();
         d.sync(
             &req("pc", 0, json!([
-                { "kind": "download", "key": "1", "updated": 1, "data": { "timestamp": now, "title": "A", "bytes": 100 } },
-                { "kind": "sponsor", "key": "1", "updated": 1, "data": { "segments": [seg(0.0, 10.0, "Remove"), seg(5.0, 15.0, "Remove"), seg(20.0, 25.0, "Mark")] } },
+                { "kind": "download", "key": "1", "updated": 1, "data": { "timestamp": now, "title": "A", "bytes": 100, "duration": 85 } },
+                { "kind": "sponsor", "key": "1", "updated": 1, "data": { "url": "https://x", "duration": 100, "segments": [seg(0.0, 10.0, "Remove"), seg(5.0, 15.0, "Remove"), seg(20.0, 25.0, "Mark")] } },
                 { "kind": "stream", "key": "1", "updated": 1, "data": { "timestamp": now - 2 * DAY, "watched": 60, "sponsorblock": true, "segments": [seg(0.0, 7.0, "Remove")] } },
                 { "kind": "video", "key": "x", "updated": 1, "data": { "watched": true } },
                 { "kind": "video", "key": "y", "updated": 1, "data": null },
@@ -142,5 +164,9 @@ mod tests {
         assert_eq!((o["downloads"].as_u64(), o["bytes"].as_f64(), o["seen"].as_u64()), (Some(4), Some(150.0), Some(1)));
         assert_eq!((o["days"][29].as_u64(), o["days"][27].as_u64()), (Some(1), Some(1)));
         assert_eq!(o["categories"][0][0], "sponsor");
+        let (a, b) = (&o["recent"][0], &o["recent"][1]);
+        assert_eq!((a["duration"].as_f64(), a["removed"].as_f64(), a["marked"].as_f64(), a["url"].as_str()), (Some(100.0), Some(15.0), Some(5.0), Some("https://x")));
+        assert_eq!((b["watched"].as_f64(), b["removed"].as_f64(), b["cats"]["sponsor"].as_f64()), (Some(60.0), Some(7.0), Some(7.0)));
+        assert!(a["segments"].is_null());
     }
 }

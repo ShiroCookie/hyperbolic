@@ -14,11 +14,11 @@ const list=(id,items,make,empty)=>$(id).replaceChildren(...(items.length?items.m
 const api=(path,method="GET",body)=>fetch(path,{method,body,headers:{Authorization:"Bearer "+key}});
 function show(on){$("app").hidden=!on;$("login").hidden=on;if(!on)$("key").focus()}
 function draw(o){
-  const tile=(k,v,h,c)=>{const d=el("div",null,"card "+(c||""));d.append(el("div",k,"k"),el("div",v,"v"),el("small",h));return d};
+  const tile=(k,v,h,c,saved)=>{const d=el("div",null,"card "+(c||""));d.append(el("div",k,"k"),el("div",v,"v"),el("small",h));if(saved)d.append(el("div",saved,"saved"));return d};
   $("tiles").replaceChildren(
     tile("Gesparte Zeit",dur(o.saved),`${dur(o.removed)} geschnitten, ${dur(o.skipped)} übersprungen, ${dur(o.marked)} markiert`,"hero"),
-    tile("Geladen",o.downloads.toLocaleString("de"),size(o.bytes)),
-    tile("Gestreamt",o.streams.toLocaleString("de"),`${dur(o.watched)} geschaut, ~${size(o.stream_bytes)}`),
+    tile("Geladen",o.downloads.toLocaleString("de"),size(o.bytes),"",o.removed&&dur(o.removed)+" geschnitten"),
+    tile("Gestreamt",o.streams.toLocaleString("de"),`${dur(o.watched)} geschaut, ~${size(o.stream_bytes)}`,"",o.skipped&&dur(o.skipped)+" übersprungen"),
     tile("Abos",o.subs.toLocaleString("de"),`${o.seen.toLocaleString("de")} Videos gesehen, ${o.later} gemerkt`));
   const max=Math.max(1,...o.days),day=i=>new Date((o.today-(29-i)*86400)*1e3).toLocaleDateString("de",{timeZone:"UTC",day:"2-digit",month:"2-digit"});
   $("from").textContent=day(0);
@@ -27,7 +27,9 @@ function draw(o){
   $("cats").replaceChildren(...(o.categories.length?o.categories.map(([c,s])=>{const r=el("div",null,"cat"),w=el("div"),b=el("i");b.style.width=s/top*100+"%";w.append(b);r.append(el("span",NAMES[c]||c),w,el("span",dur(s),"muted"));return r}):[el("p","Noch nichts übersprungen oder geschnitten.","muted")]));
   list("devices",o.devices,d=>{const l=el("li"),a=el("div",d.name||"Gerät");a.append(el("div",`${d.app} · ${d.videos} Videos`,"muted"));l.append(a,el("span",ago(d.seen),"muted"));return l},"Noch hat sich kein Gerät gemeldet.");
   list("started",o.started,v=>{const l=el("li"),a=el("div"),p=el("div",null,"prog"),b=el("i");b.style.width=Math.min(100,v.pos/(v.dur||1)*100)+"%";p.append(b);a.append(link(v.title,v.url),p);l.append(a,el("span",`${clock(v.pos)} von ${clock(v.dur)}`,"muted"));return l},"Nichts angefangen.");
-  list("recent",o.recent,v=>{const l=el("li"),a=el("div");a.append(link(v.title,v.url),el("div",[v.what,v.device,v.saved?dur(v.saved)+" gespart":""].filter(Boolean).join(" · "),"muted"));l.append(a,el("span",date(v.at),"muted"));return l},"Noch keine Videos.");
+  list("recent",o.recent,v=>{const l=el("li"),a=el("div");const st=v.what==="Gestreamt",cats=Object.entries(v.cats).sort((a,b)=>b[1]-a[1]).map(([c,s])=>`${NAMES[c]||c} ${dur(s)}`);
+    a.append(link(v.title,v.url),el("div",[v.what,v.device,v.duration&&(st?`${clock(Math.min(v.watched,v.duration))} von ${clock(v.duration)} geschaut`:`Laufzeit ${clock(v.duration)}`),v.bytes&&(st?"~":"")+size(v.bytes)].filter(Boolean).join(" · "),"muted"));
+    const saved=[v.removed&&`${dur(v.removed)} ${st?"übersprungen":"geschnitten"}${cats.length?` (${cats.join(", ")})`:""}`,v.marked&&`${dur(v.marked)} markiert`].filter(Boolean).join(" · ");if(saved)a.append(el("div",saved,"saved"));l.append(a,el("span",date(v.at),"muted"));return l},"Noch keine Videos.");
   $("state").textContent=`Server ${o.version} · Datenbank ${size(o.db_bytes)}`;
 }
 function signedOut(){key="";localStorage.removeItem("session");clearTimeout(timer);hidePair();show(false)}

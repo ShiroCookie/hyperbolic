@@ -95,6 +95,10 @@ impl Db {
         self.0.execute("UPDATE keys SET device = coalesce(device, ?2), seen = ?3 WHERE id = ?1", params![id, device, now]).map(drop)
     }
 
+    pub fn data(&self, kind: &str, key: &str) -> Result<Option<String>> {
+        self.0.query_row("SELECT data FROM records WHERE kind = ?1 AND key = ?2 AND data IS NOT NULL", params![kind, key], |r| r.get(0)).optional()
+    }
+
     pub fn keep_session(&self, hash: &str, until: i64, now: i64) -> Result<()> {
         self.0.execute("DELETE FROM sessions WHERE until <= ?1", [now])?;
         self.0.execute("INSERT INTO sessions VALUES (?1, ?2)", params![hash, until]).map(drop)
