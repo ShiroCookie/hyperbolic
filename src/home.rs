@@ -584,6 +584,8 @@ impl HyperApp {
             self.subs.set_title(&key, &now.title);
         }
         self.count_stream(&now);
+        // Pause: Vielleicht geht es gleich an einem anderen Gerät weiter
+        self.save_soon |= now.paused && self.now.as_ref().is_some_and(|o| !o.paused && o.file == now.file);
         // Nur neu zeichnen, wenn sich die Anzeige ändert (ganze Sekunde)
         let link = player::is_link(&now.file);
         let same = self.now.as_ref().is_some_and(|o| {

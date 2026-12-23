@@ -348,6 +348,8 @@ struct HyperApp {
     playing: BTreeMap<PathBuf, String>,
     /// Gemerkte Stelle noch nicht auf der Platte / wann zuletzt gespeichert
     progress_dirty: bool,
+    /// Pause oder nächstes Video: nicht auf den Speicherabstand warten
+    save_soon: bool,
     /// Wann mpv sich zuletzt gemeldet hat
     now_at: Option<Instant>,
     progress_saved: Instant,
@@ -542,6 +544,7 @@ impl HyperApp {
             played_rx,
             playing: BTreeMap::new(),
             progress_dirty: false,
+            save_soon: false,
             now_at: None,
             progress_saved: Instant::now(),
             server_error,
@@ -1019,7 +1022,7 @@ impl HyperApp {
             self.on_playback(ev, cx);
         }
         // Selten schreiben schont die SSD; beim Schließen von mpv oder Hyperbolic wird immer gespeichert
-        if self.progress_dirty && self.cfg.save_minutes > 0 && self.progress_saved.elapsed() > Duration::from_secs(self.cfg.save_minutes * 60) {
+        if self.progress_dirty && save_due(self.cfg.save_minutes, self.save_soon, self.progress_saved.elapsed()) {
             self.save_progress();
         }
         // Herunterfahren oder Abmelden: erst speichern, dann gehen
@@ -1270,6 +1273,7 @@ impl HyperApp {
             Playback::Left { file, finished } => {
                 self.playing.remove(&file);
                 self.progress_dirty = true;
+                self.save_soon = true;
                 if finished && self.cfg.delete_watched {
                     self.delete_files(&[file], cx);
                 }
@@ -1303,6 +1307,7 @@ impl HyperApp {
             self.stats.save();
         }
         self.progress_dirty = false;
+        self.save_soon = false;
         self.progress_saved = Instant::now();
     }
 
@@ -3694,7 +3699,7 @@ impl HyperApp {
             ))
             .child(Self::row(
                 "Fortschritt speichern",
-                Some("Stelle und Statistik beim Schauen. Seltener schont die SSD. Beim Schließen von mpv oder Hyperbolic wird immer gespeichert"),
+                Some("Stelle und Statistik beim Schauen. Seltener schont die SSD. Bei Pause und beim nächsten Video wird auch gespeichert, beim Schließen immer. Danach geht es gleich zum Sync-Server"),
                 h_flex().gap_1().children([(1, "1 Min."), (5, "5 Min."), (15, "15 Min."), (0, "Nur beim Schließen")].into_iter().map(|(m, label)| {
                     let b = Button::new(("save-min", m as usize)).small().label(label);
                     let b = if m == self.cfg.save_minutes { b.primary() } else { b.ghost() };
@@ -4206,6 +4211,11 @@ impl Render for HyperApp {
     }
 }
 
+/// `minutes`: Abstand aus den Einstellungen, 0 = nur beim Schließen
+fn save_due(minutes: u64, soon: bool, since: Duration) -> bool {
+    minutes > 0 && (soon || since > Duration::from_secs(minutes * 60))
+}
+
 /// Version und, bei Releases, der Stand des Quelltexts
 pub fn version() -> String {
     let build = option_env!("GITHUB_SHA").and_then(|s| s.get(..7)).map(|s| format!(" ({s})")).unwrap_or_default();
@@ -4260,8 +4270,16 @@ fn window_options(last_size: Option<gpui_kit::Size<Pixels>>, cx: &App) -> Window
 #[cfg(test)]
 mod tests {
     // Nicht super::*: gpui_kit bringt ein eigenes #[test] mit
-    use super::{media_key, space_shortage};
+    use super::{media_key, save_due, space_shortage};
     use std::path::PathBuf;
+    use std::time::Duration;
+
+    #[test]
+    fn saves_on_pause_unless_only_on_close() {
+        let s = Duration::from_secs;
+        assert!(save_due(5, true, s(1)) && save_due(5, false, s(301)));
+        assert!(!save_due(5, false, s(299)) && !save_due(0, true, s(9999)));
+    }
 
     #[test]
     fn space_counts_merge_copy_and_other_downloads() {
