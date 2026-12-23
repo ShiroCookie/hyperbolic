@@ -1,0 +1,22 @@
+[package]
+name = "hyperbolic-player"
+version = "0.1.0"
+edition = "2024"
+description = "Webplayer für Hyperbolic"
+license = "MIT"
+
+[dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+libc = "0.2"
+reqwest = { version = "0.13", features = ["stream"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "process"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1

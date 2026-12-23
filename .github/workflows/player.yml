@@ -1,0 +1,65 @@
+name: Player (Docker)
+
+# Baut ghcr.io/<Besitzer>/hyperbolic-player bei Änderungen und jede Woche neu, damit yt-dlp aktuell bleibt
+on:
+  push:
+    branches: [main]
+    paths: ["player/**", ".github/workflows/player.yml"]
+  schedule:
+    - cron: "23 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: player
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - name: Tests
+        run: cargo test --locked --manifest-path player/Cargo.toml
+      - name: Image bauen und kurz starten
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/hyperbolic-player"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          docker build -t "$IMAGE:latest" --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" player
+          docker run -d --name playertest -p 8082:8082 --read-only --tmpfs /tmp:size=64m,mode=1777 --cap-drop ALL --security-opt no-new-privileges --memory 512m --pids-limit 128 -e PLAYER_PASSWORD=nur-zum-testen "$IMAGE:latest"
+          sleep 2
+          curl -fsS http://localhost:8082/api/ping
+          docker exec playertest /hyperbolic-player --health
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8082/api/lists)" = 401
+          docker exec playertest id
+          # yt-dlp muss die JavaScript-Laufzeit und die Skripte dafür finden
+          docker exec playertest yt-dlp --js-runtimes quickjs -v 2>&1 | tee info.txt || true
+          grep -E "JS runtimes: quickjs" info.txt
+          grep -E "yt_dlp_ejs" info.txt
+          # Nur zur Information: YouTube sperrt Rechenzentren oft
+          curl -s -c cookies -H 'Content-Type: application/json' -d '{"password":"nur-zum-testen"}' http://localhost:8082/api/login
+          curl -s -m 100 -b cookies -H 'Content-Type: application/json' -d '{"url":"https://www.youtube.com/watch?v=aqz-KE-bpKQ"}' http://localhost:8082/api/open | cut -c1-400 || true
+          curl -s -m 20 -b cookies http://localhost:8082/v/aqz-KE-bpKQ/manifest.mpd | cut -c1-1500 || true
+          curl -s -m 20 -b cookies -o /dev/null -w '\nStream: %{http_code}, %{size_download} Byte, %{time_total} s\n' -H 'Range: bytes=0-2000000' http://localhost:8082/v/aqz-KE-bpKQ/140 || true
+          docker logs playertest
+          docker images "$IMAGE"
+      - name: Hochladen
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          V=$(grep -m1 '^version' player/Cargo.toml | cut -d'"' -f2)
+          docker tag "$IMAGE:latest" "$IMAGE:$V"
+          # ghcr.io meldet manchmal "unknown blob". Ein neuer Versuch nutzt die hochgeladenen Schichten weiter
+          for tag in "$V" latest; do
+            for i in 1 2 3 4; do
+              docker push "$IMAGE:$tag" && continue 2
+              sleep $((i * 10))
+            done
+            exit 1
+          done

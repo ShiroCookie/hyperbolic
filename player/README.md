@@ -1,0 +1,29 @@
+# Hyperbolic Player (Prototyp)
+
+YouTube im Browser ansehen, auf Rechnern ohne Hyperbolic. Der Browser spricht nur mit diesem Container:
+yt-dlp löst das Video auf, die Streams werden unverändert durchgereicht (H.264 und AV1), abgespielt wird
+mit [Shaka Player](https://github.com/shaka-project/shaka-player). SponsorBlock überspringt, und die Stelle geht über den
+[Sync-Server](../sync-server) an Hyperbolic und FerroDL.
+
+## Einrichten
+
+1. [`compose.yaml`](compose.yaml) in einen eigenen Ordner legen, `PLAYER_PASSWORD`, `SYNC_URL` und `SYNC_KEY` eintragen.
+2. `docker compose up -d`, dann `http://<Server>:8082` öffnen.
+
+`SYNC_URL` muss aus dem Container erreichbar sein, `localhost` geht also nicht.
+
+Über unsichere Netze nur verschlüsselt benutzen, mit Reverse-Proxy und HTTPS oder per SSH-Tunnel, danach `http://localhost:8082` öffnen:
+
+```bash
+ssh -N -L 8082:localhost:8082 benutzer@server
+```
+
+## Gut zu wissen
+
+- Tasten: Leertaste/K Pause, Pfeile 5 s, J/L 10 s, F Vollbild, M stumm.
+- Alles läuft durch den Server: 1080p braucht grob 2 bis 5 Mbit/s, 4K auch 10 bis 20.
+- Geht ein Video plötzlich nicht mehr, hat meist YouTube etwas geändert. Das Image wird jede Woche mit dem neuesten
+  yt-dlp gebaut: `docker compose pull && docker compose up -d`.
+- Noch nicht dabei: Abos, Livestreams, Untertitel, Statistik, Videos mit Anmeldung (Altersbeschränkung, Mitglieder).
+- `PLAYER_PASSWORD` und `SYNC_KEY` gehen auch als Datei: `PLAYER_PASSWORD_FILE`, `SYNC_KEY_FILE`.
+- Der Container hat den Zugangsschlüssel zum Sync-Server, kann dort also alles lesen und ändern. yt-dlp bekommt ihn nicht übergeben.

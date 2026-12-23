@@ -1,0 +1,250 @@
+//! Webseite, Anmeldung und Weiterreichen der Streams. Ohne Anmeldung gibt es nur die Seite selbst.
+
+use crate::sync::Sync;
+use crate::video::{Videos, youtube_id};
+use http_body_util::{BodyExt, Limited};
+use hyper::body::Incoming;
+use hyper::{Method, Request, Response, header, service::service_fn};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use reqwest::Body;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::io::Read;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+use tokio::net::TcpListener;
+
+const CONNECTIONS: usize = 128;
+/// Auch so lange darf eine offene Verbindung auf die nächste Anfrage warten
+const HEADER_TIME: Duration = Duration::from_secs(30);
+const MAX_BODY: usize = 4096;
+const SESSION: Duration = Duration::from_secs(7 * 24 * 3600);
+const COOKIE: &str = "hyperbolic_player";
+/// Nach so vielen falschen Passwörtern ist die Adresse eine Weile gesperrt
+const TRIES: u32 = 10;
+const LOCKED: Duration = Duration::from_secs(15 * 60);
+
+pub struct App {
+    password: [u8; 32],
+    videos: Videos,
+    sync: Arc<Sync>,
+    sessions: Mutex<HashMap<String, Instant>>,
+    tries: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn random() -> std::io::Result<String> {
+    let mut b = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    Ok(b.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn hash(s: &str) -> [u8; 32] {
+    Sha256::digest(s).into()
+}
+
+impl App {
+    pub fn new(password: String, videos: Videos, sync: Arc<Sync>) -> Self {
+        Self { password: hash(&password), videos, sync, sessions: Default::default(), tries: Default::default() }
+    }
+
+    fn signed_in(&self, cookies: &str) -> bool {
+        let Some(token) = cookies.split(';').find_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('=')) else { return false };
+        lock(&self.sessions).get(token).is_some_and(|t| t.elapsed() < SESSION)
+    }
+
+    /// Liefert die neue Sitzung oder den Fehler
+    fn login(&self, password: &str, ip: IpAddr) -> Result<String, (u16, &'static str)> {
+        let mut tries = lock(&self.tries);
+        tries.retain(|_, (_, t)| t.elapsed() < LOCKED);
+        if tries.get(&ip).is_some_and(|(n, _)| *n >= TRIES) {
+            return Err((429, "Zu viele Versuche. In 15 Minuten geht es wieder."));
+        }
+        // Verglichen werden Hashes, die Dauer verrät also nichts über das Passwort
+        if hash(password) != self.password {
+            let t = tries.entry(ip).or_insert((0, Instant::now()));
+            *t = (t.0 + 1, Instant::now());
+            println!("Falsches Passwort von {ip} ({}. Versuch)", t.0);
+            return Err((401, "Das Passwort stimmt nicht"));
+        }
+        tries.remove(&ip);
+        let token = random().map_err(|_| (500, "Keine Zufallszahlen"))?;
+        let mut sessions = lock(&self.sessions);
+        sessions.retain(|_, t| t.elapsed() < SESSION);
+        sessions.insert(token.clone(), Instant::now());
+        Ok(token)
+    }
+}
+
+fn reply(status: u16, kind: &str, body: impl Into<Body>) -> Response<Body> {
+    Response::builder().status(status).header(header::CONTENT_TYPE, kind).header(header::CACHE_CONTROL, "no-store").body(body.into()).expect("feste Kopfzeilen")
+}
+
+fn ok(v: Value) -> Response<Body> {
+    reply(200, "application/json", v.to_string())
+}
+
+fn error(status: u16, text: &str) -> Response<Body> {
+    reply(status, "application/json", json!({ "error": text }).to_string())
+}
+
+fn cookie(token: &str, age: u64, https: bool) -> String {
+    format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}{}", if https { "; Secure" } else { "" })
+}
+
+pub async fn serve(listener: TcpListener, app: Arc<App>) {
+    let slots = Arc::new(tokio::sync::Semaphore::new(CONNECTIONS));
+    loop {
+        let Ok(slot) = slots.clone().acquire_owned().await else { return };
+        let Ok((stream, peer)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            continue;
+        };
+        let app = app.clone();
+        tokio::spawn(async move {
+            let service = service_fn(move |req| {
+                let app = app.clone();
+                async move {
+                    let mut r = answer(&app, peer.ip(), req).await;
+                    let h = r.headers_mut();
+                    for (k, v) in [
+                        ("content-security-policy", "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; media-src 'self' blob:; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
+                        ("x-content-type-options", "nosniff"),
+                        ("referrer-policy", "no-referrer"),
+                        ("cross-origin-resource-policy", "same-origin"),
+                        ("cross-origin-opener-policy", "same-origin"),
+                        ("x-robots-tag", "noindex"),
+                    ] {
+                        h.insert(k, header::HeaderValue::from_static(v));
+                    }
+                    Ok::<_, Infallible>(r)
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new().timer(TokioTimer::new()).header_read_timeout(HEADER_TIME).max_buf_size(32 << 10).serve_connection(TokioIo::new(stream), service).await;
+            drop(slot);
+        });
+    }
+}
+
+async fn answer(app: &App, ip: IpAddr, req: Request<Incoming>) -> Response<Body> {
+    let (head, body) = req.into_parts();
+    let text = |name: header::HeaderName| head.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let https = head.headers.get("x-forwarded-proto").is_some_and(|v| v == "https");
+    let path = head.uri.path();
+    if head.method == Method::GET {
+        let file = match path {
+            "/" => Some(("text/html; charset=utf-8", include_str!("page.html"))),
+            "/page.js" => Some(("text/javascript; charset=utf-8", include_str!("page.js"))),
+            "/shaka-player.js" => Some(("text/javascript; charset=utf-8", include_str!("../vendor/shaka-player.js"))),
+            _ => None,
+        };
+        if let Some((kind, content)) = file {
+            return reply(200, kind, content);
+        }
+        if path == "/api/ping" {
+            return ok(json!({ "app": "hyperbolic-player", "version": env!("CARGO_PKG_VERSION") }));
+        }
+    }
+    let signed_in = app.signed_in(text(header::COOKIE));
+    if !signed_in && path != "/api/login" {
+        return error(401, "Bitte anmelden");
+    }
+    if head.method == Method::GET {
+        if path == "/api/lists" {
+            return ok(app.sync.lists());
+        }
+        let Some((id, file)) = path.strip_prefix("/v/").and_then(|p| p.split_once('/')) else { return error(404, "Gibt es nicht") };
+        let Some(id) = youtube_id(id) else { return error(404, "Gibt es nicht") };
+        if file == "manifest.mpd" {
+            return match app.videos.get(&id).await {
+                Ok(v) => reply(200, "application/dash+xml", v.manifest()),
+                Err(e) => error(502, &e),
+            };
+        }
+        let range = text(header::RANGE);
+        if !range.strip_prefix("bytes=").and_then(|r| r.split_once('-')).is_some_and(|(a, b)| a.parse::<u64>().is_ok() && b.parse::<u64>().is_ok()) {
+            return error(416, "Nur einzelne Bereiche");
+        }
+        return match app.videos.stream(&id, file, range).await {
+            Ok(r) => {
+                let mut b = Response::builder().status(206).header(header::CACHE_CONTROL, "no-store").header(header::CONTENT_TYPE, "application/octet-stream");
+                for h in [header::CONTENT_LENGTH, header::CONTENT_RANGE] {
+                    if let Some(v) = r.headers().get(&h) {
+                        b = b.header(h, v);
+                    }
+                }
+                b.body(r.into()).unwrap_or_else(|_| error(502, "Unlesbare Antwort"))
+            }
+            Err(e) => error(502, &e),
+        };
+    }
+    if head.method != Method::POST {
+        return error(405, "Geht nicht");
+    }
+    // Fremde Webseiten können JSON nicht ohne Rückfrage des Browsers schicken
+    if text(header::CONTENT_TYPE) != "application/json" {
+        return error(415, "Nur JSON");
+    }
+    let read = tokio::time::timeout(Duration::from_secs(10), Limited::new(body, MAX_BODY).collect()).await;
+    let Ok(Ok(body)) = read else { return error(400, "Anfrage unvollständig oder zu groß") };
+    let Ok(v) = serde_json::from_slice::<Value>(&body.to_bytes()) else { return error(400, "Kein JSON") };
+    let with_cookie = |c: String| {
+        let mut r = ok(json!({}));
+        r.headers_mut().insert(header::SET_COOKIE, c.parse().expect("nur ASCII"));
+        r
+    };
+    match path {
+        "/api/login" => match app.login(v["password"].as_str().unwrap_or_default(), ip) {
+            Ok(token) => with_cookie(cookie(&token, SESSION.as_secs(), https)),
+            Err((status, e)) => error(status, e),
+        },
+        "/api/logout" => {
+            lock(&app.sessions).retain(|t, _| !text(header::COOKIE).contains(t.as_str()));
+            with_cookie(cookie("", 0, https))
+        }
+        "/api/open" => {
+            let Some(id) = youtube_id(v["url"].as_str().unwrap_or_default()) else { return error(400, "Das ist kein Link zu einem YouTube-Video") };
+            // Gleichzeitig die neueste Stelle holen; ein lahmer Sync-Server hält das Video nicht auf
+            let (video, _) = tokio::join!(app.videos.get(&id), tokio::time::timeout(Duration::from_secs(5), app.sync.sync()));
+            match video {
+                Ok(o) => ok(json!({ "id": o.id, "title": o.title, "duration": o.duration, "position": app.sync.position(&id), "segments": o.segments })),
+                Err(e) => error(502, &e),
+            }
+        }
+        "/api/progress" => {
+            let (Some(id), Some(pos)) = (youtube_id(v["id"].as_str().unwrap_or_default()), v["pos"].as_f64()) else { return error(400, "Angaben fehlen") };
+            // Titel und Länge kennt der Server selbst
+            let Ok(o) = app.videos.get(&id).await else { return error(404, "Video ist nicht offen") };
+            if app.sync.progress(&id, &o.title, pos, o.duration) {
+                app.sync.sync().await;
+            }
+            ok(json!({}))
+        }
+        _ => error(404, "Gibt es nicht"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_and_lockout() {
+        let app = App::new("richtig-lang".into(), Videos::new(vec![]), Arc::new(Sync::new(None)));
+        let (a, b) = (IpAddr::from([1, 1, 1, 1]), IpAddr::from([2, 2, 2, 2]));
+        let token = app.login("richtig-lang", a).unwrap();
+        assert!(app.signed_in(&format!("x=1; {COOKIE}={token}")));
+        assert!(!app.signed_in("") && !app.signed_in(&format!("{COOKIE}=")) && !app.signed_in(&format!("{COOKIE}={}", &token[1..])));
+        for _ in 0..TRIES {
+            assert_eq!(app.login("falsch", a).unwrap_err().0, 401);
+        }
+        assert_eq!(app.login("richtig-lang", a).unwrap_err().0, 429);
+        assert!(app.login("richtig-lang", b).is_ok());
+    }
+}

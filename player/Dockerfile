@@ -1,0 +1,19 @@
+FROM rust:1-alpine AS build
+RUN apk add --no-cache build-base cmake perl
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY vendor ./vendor
+RUN cargo build --release --locked && chmod 555 target/release/hyperbolic-player
+
+FROM alpine:latest
+# quickjs: JavaScript-Laufzeit, die yt-dlp für YouTube braucht
+RUN apk add --no-cache ca-certificates python3 quickjs \
+ && python3 -m venv /opt/yt-dlp && /opt/yt-dlp/bin/pip install --no-cache-dir "yt-dlp[default]" \
+ && ln -s /opt/yt-dlp/bin/yt-dlp /usr/local/bin/yt-dlp
+COPY --from=build /src/target/release/hyperbolic-player /
+USER 1000:1000
+ENV HOME=/tmp XDG_CACHE_HOME=/tmp
+EXPOSE 8082
+HEALTHCHECK --interval=60s --timeout=5s CMD ["/hyperbolic-player", "--health"]
+ENTRYPOINT ["/hyperbolic-player"]

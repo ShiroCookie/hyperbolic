@@ -1,5 +1,6 @@
 /target
 /sync-server/target
+/player/target
 /sync-server/data
 /build
 *.AppImage
