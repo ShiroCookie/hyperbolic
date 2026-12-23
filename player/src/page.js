@@ -1,7 +1,7 @@
 'use strict';
 const $ = id => document.getElementById(id), video = $('video');
 const NAMES = { sponsor: 'Werbung', selfpromo: 'Eigenwerbung', interaction: 'Abo-Aufruf', intro: 'Intro', outro: 'Abspann', preview: 'Vorschau', music_offtopic: 'Ohne Musik', filler: 'Füller' };
-let player, current = null, opening = 0, sent = 0, toastTimer;
+let player, current = null, opening = 0, sent = 0, toastTimer, played = 0, lastTime = 0, skipped = new Set();
 
 const clock = s => { s = Math.floor(s); const h = Math.floor(s / 3600), p = n => String(n).padStart(2, '0'); return (h ? h + ':' + p(Math.floor(s / 60) % 60) : Math.floor(s / 60)) + ':' + p(s % 60); };
 
@@ -61,10 +61,24 @@ function card(v) {
     act('✓', v.watched ? 'Als ungesehen markieren' : 'Als gesehen markieren', !!v.watched, 'watched')));
 }
 
+const followed = id => data.subs.some(s => s.id === id);
+
+function follow() {
+  const b = $('follow'); b.hidden = !current || !current.channel_id || !data.sync;
+  if (!b.hidden) { const on = followed(current.channel_id); b.textContent = on ? '✓ ' + current.channel : current.channel + ' abonnieren'; b.disabled = on; }
+}
+
+async function subscribe(body) {
+  $('err').textContent = 'Kanal wird gesucht …';
+  try { const r = await api('subscribe', body); $('err').textContent = ''; await lists(); return r; } catch (e) { $('err').textContent = e.message; }
+}
+
 function draw() {
   document.querySelectorAll('[data-tab]').forEach(b => b.setAttribute('aria-pressed', b.dataset.tab === tab));
   const isNew = tab === 'new', c = $('channel').value;
-  $('channel').hidden = $('seenbox').hidden = !isNew;
+  $('channel').hidden = $('seenbox').hidden = !isNew; $('addsub').hidden = !isNew || !data.sync; $('unfollow').hidden = !isNew || !c;
+  if (!isNew) $('add').hidden = true;
+  follow();
   const items = data[tab].filter(v => !isNew || (!c || v.channel_id === c) && (!v.watched || $('seen').checked));
   $('grid').replaceChildren(...items.map(card));
   $('note').textContent = [
@@ -94,9 +108,9 @@ async function open(url) {
       player.addEventListener('adaptation', info); player.addEventListener('variantchanged', info);
     }
     $('player').hidden = false; $('title').textContent = v.title; document.title = v.title;
-    await player.load('v/' + v.id + '/manifest.mpd', v.position || null);
+    await player.load('v/' + v.id + (v.live ? '/live.m3u8' : '/manifest.mpd'), v.position || null);
     if (turn !== opening) return;
-    current = v; sent = v.position; qualities();
+    current = v; sent = lastTime = v.position; played = 0; skipped.clear(); qualities(); captions(); follow();
     video.playbackRate = Number($('speed').value);
     $('err').textContent = ''; $('url').value = '';
     if (v.position) toast('Weiter bei ' + clock(v.position));
@@ -105,6 +119,26 @@ async function open(url) {
   } catch (e) {
     if (turn === opening) $('err').textContent = e.code ? 'Wiedergabe: Fehler ' + e.code : e.message;
   }
+}
+
+function captions() {
+  video.querySelectorAll('track').forEach(t => t.remove());
+  $('subbox').hidden = !current.subtitles.length;
+  $('subtitles').replaceChildren(new Option('Aus', ''), ...current.subtitles.map(s => new Option(s.name, s.lang)));
+  // Die zuletzt gewählte Sprache, auch wenn sie diesmal nur automatisch oder nur richtig vorliegt
+  const base = l => l.replace(/^auto-/, '').replace(/-orig$/, ''), want = localStorage.subtitles;
+  const s = want && (current.subtitles.find(s => s.lang === want) || current.subtitles.find(s => base(s.lang) === base(want)));
+  $('subtitles').value = s ? s.lang : '';
+  caption();
+}
+
+function caption() {
+  video.querySelectorAll('track').forEach(t => t.remove());
+  const s = current && current.subtitles.find(s => s.lang === $('subtitles').value);
+  if (!s) return;
+  const t = el('track', { kind: 'subtitles', label: s.name, srclang: s.lang.replace('auto-', '').slice(0, 2), src: 'v/' + current.id + '/sub/' + encodeURIComponent(s.lang) });
+  t.onerror = () => toast('Untertitel lassen sich gerade nicht laden');
+  video.append(t); t.track.mode = 'showing';
 }
 
 function qualities() {
@@ -123,19 +157,25 @@ function choose() {
 
 function info() {
   const t = player.getVariantTracks().find(t => t.active);
-  if (t) $('info').textContent = t.height + 'p · ' + (t.videoCodec.startsWith('av01') ? 'AV1' : 'H.264');
+  if (t) $('info').textContent = t.height + 'p · ' + ((t.videoCodec || '').startsWith('av01') ? 'AV1' : 'H.264') + (current && current.live ? ' · Live' : '');
 }
 
 function save() {
-  if (!current || Math.abs(video.currentTime - sent) < 2) return;
+  if (!current || current.live || Math.abs(video.currentTime - sent) < 2 && played < 2) return;
   sent = video.currentTime;
-  api('progress', { id: current.id, pos: sent }).catch(() => {});
+  const report = { id: current.id, pos: sent, played, skipped: [...skipped] };
+  played = 0; skipped.clear();
+  api('progress', report).catch(() => {});
 }
 
 video.addEventListener('timeupdate', () => {
   if (!current || video.seeking) return;
-  const t = video.currentTime, s = current.segments.find(([from, to]) => t >= from && t < to - 0.3);
-  if (s && !video.paused) { video.currentTime = Math.min(s[1], video.duration); toast('Übersprungen: ' + (NAMES[s[2]] || s[2])); }
+  const t = video.currentTime, step = t - lastTime;
+  lastTime = t;
+  // Sprünge zählen nicht als geschaut, schnelleres Tempo schon
+  if (step > 0 && step < 2.5) played += step;
+  const i = current.segments.findIndex(([from, to]) => t >= from && t < to - 0.3), s = current.segments[i];
+  if (s && !video.paused) { skipped.add(i); video.currentTime = Math.min(s[1], video.duration); toast('Übersprungen: ' + (NAMES[s[2]] || s[2])); }
   if (Math.abs(t - sent) >= 15) save();
 });
 video.addEventListener('pause', save);
@@ -155,6 +195,14 @@ addEventListener('keydown', e => {
 
 document.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { tab = b.dataset.tab; draw(); });
 $('channel').onchange = $('seen').onchange = draw;
+$('subtitles').onchange = () => { localStorage.subtitles = $('subtitles').value; caption(); };
+$('addsub').onclick = () => { $('add').hidden = !$('add').hidden; if (!$('add').hidden) $('newsub').focus(); };
+$('add').onsubmit = async e => { e.preventDefault(); const r = await subscribe({ channel: $('newsub').value }); if (r) { $('newsub').value = ''; $('add').hidden = true; $('err').textContent = r.name + ' ist abonniert.'; } };
+$('follow').onclick = () => subscribe({ id: current.id });
+$('unfollow').onclick = async () => {
+  const s = data.subs.find(s => s.id === $('channel').value);
+  if (s && confirm(s.name + ' auf allen Geräten nicht mehr abonnieren?')) { try { await api('unsubscribe', { channel: s.id }); await lists(); } catch (e) { $('err').textContent = e.message; } }
+};
 $('open').onsubmit = e => { e.preventDefault(); open($('url').value); };
 $('quality').onchange = () => { localStorage.quality = $('quality').value; choose(); };
 $('speed').onchange = () => video.playbackRate = Number($('speed').value);

@@ -15,6 +15,22 @@ const KEEP: usize = 32;
 const MAX_AGE: Duration = Duration::from_secs(4 * 3600);
 const EXTRACT_TIME: Duration = Duration::from_secs(90);
 
+/// Livestream: eine HLS-Playlist je Qualität
+struct Live {
+    itag: String,
+    url: Url,
+    codecs: String,
+    bandwidth: u64,
+    size: (u64, u64, u64),
+}
+
+#[derive(Clone)]
+pub struct Subtitle {
+    pub lang: String,
+    pub name: String,
+    url: Url,
+}
+
 struct Track {
     itag: String,
     url: Url,
@@ -33,6 +49,10 @@ pub struct Video {
     pub segments: Vec<(f64, f64, String)>,
     agent: String,
     tracks: Vec<Track>,
+    live: Vec<Live>,
+    pub channel: String,
+    pub channel_id: String,
+    pub subtitles: Vec<Subtitle>,
     at: Instant,
 }
 
@@ -41,6 +61,8 @@ pub struct Videos {
     categories: Vec<String>,
     known: Mutex<HashMap<String, Arc<Video>>>,
     extracting: Semaphore,
+    /// Durchgereichte Bytes je Video, für die Statistik
+    bytes: Mutex<HashMap<String, u64>>,
 }
 
 /// Nur YouTube-IDs kommen weiter; ein eingefügter Link erreicht yt-dlp nie selbst
@@ -75,7 +97,11 @@ impl Videos {
     pub fn new(categories: Vec<String>) -> Self {
         let redirects = reqwest::redirect::Policy::custom(|a| if a.previous().len() < 5 && allowed(a.url()) { a.follow() } else { a.error("fremdes Ziel") });
         let client = Client::builder().redirect(redirects).connect_timeout(Duration::from_secs(10)).read_timeout(Duration::from_secs(20)).build().expect("HTTP-Client");
-        Self { client, categories, known: Default::default(), extracting: Semaphore::new(2) }
+        Self { client, categories, known: Default::default(), extracting: Semaphore::new(2), bytes: Default::default() }
+    }
+
+    pub fn sponsorblock_on(&self) -> bool {
+        !self.categories.is_empty()
     }
 
     fn cached(&self, id: &str) -> Option<Arc<Video>> {
@@ -109,14 +135,24 @@ impl Videos {
     }
 
     async fn build(&self, id: &str, json: Value, segments: Vec<(f64, f64, String)>) -> Result<Video, String> {
-        if matches!(json["live_status"].as_str(), Some("is_live" | "is_upcoming" | "post_live")) {
-            return Err("Livestreams gehen hier noch nicht".into());
+        if json["live_status"] == "is_upcoming" {
+            return Err("Der Livestream hat noch nicht angefangen".into());
         }
-        let duration = json["duration"].as_f64().filter(|d| *d > 0.0).ok_or("Länge unbekannt")?;
+        let text = |k: &str| json[k].as_str().unwrap_or_default().to_string();
         let agent = json["formats"].as_array().and_then(|f| f.iter().find_map(|f| f["http_headers"]["User-Agent"].as_str())).unwrap_or("Mozilla/5.0").to_string();
+        let mut video = Video { id: id.into(), title: json["title"].as_str().unwrap_or(id).into(), duration: 0.0, segments, agent, tracks: vec![], live: vec![], channel: text("channel"), channel_id: text("channel_id"), subtitles: subtitles(&json), at: Instant::now() };
+        if json["live_status"] == "is_live" {
+            video.live = live(&json);
+            // yt-dlp hängt bei Livestreams die Uhrzeit an den Titel
+            if let Some((t, _)) = video.title.rsplit_once(" 20").filter(|(_, d)| d.len() == 14 && d.bytes().all(|b| b.is_ascii_digit() || b" -:".contains(&b))) {
+                video.title = t.to_string();
+            }
+            return if video.live.is_empty() { Err("YouTube liefert für diesen Livestream gerade keine passenden Streams".into()) } else { Ok(video) };
+        }
+        video.duration = json["duration"].as_f64().filter(|d| *d > 0.0).ok_or("Länge unbekannt")?;
         let mut probes = tokio::task::JoinSet::new();
         for (i, t) in pick(&json).into_iter().enumerate() {
-            let request = self.client.get(t.url.clone()).header(header::USER_AGENT, &agent).header(header::RANGE, "bytes=0-65535").timeout(Duration::from_secs(20));
+            let request = self.client.get(t.url.clone()).header(header::USER_AGENT, &video.agent).header(header::RANGE, "bytes=0-65535").timeout(Duration::from_secs(20));
             probes.spawn(async move {
                 let bytes = request.send().await.ok()?.error_for_status().ok()?;
                 // Ohne Antwort auf den Bereich käme die ganze Datei
@@ -128,11 +164,11 @@ impl Videos {
         }
         let mut tracks: Vec<_> = probes.join_all().await.into_iter().flatten().collect();
         tracks.sort_by_key(|(i, _)| *i);
-        let tracks: Vec<Track> = tracks.into_iter().map(|(_, t)| t).collect();
-        if !tracks.iter().any(|t| t.video.is_some()) || !tracks.iter().any(|t| t.video.is_none()) {
+        video.tracks = tracks.into_iter().map(|(_, t)| t).collect();
+        if !video.tracks.iter().any(|t| t.video.is_some()) || !video.tracks.iter().any(|t| t.video.is_none()) {
             return Err("YouTube liefert für dieses Video gerade keine passenden Streams".into());
         }
-        Ok(Video { id: id.into(), title: json["title"].as_str().unwrap_or(id).into(), duration, segments, agent, tracks, at: Instant::now() })
+        Ok(video)
     }
 
     /// Fragt nur mit den ersten vier Zeichen des Hashs, SponsorBlock erfährt das Video also nicht
@@ -147,6 +183,47 @@ impl Videos {
         json.and_then(|b| serde_json::from_slice(&b).ok()).map(|j| segments(&j, id)).unwrap_or_default()
     }
 
+    fn count(&self, id: &str, r: &reqwest::Response) {
+        *self.bytes.lock().unwrap_or_else(|e| e.into_inner()).entry(id.into()).or_default() += r.content_length().unwrap_or(0);
+    }
+
+    /// Seit dem letzten Aufruf durchgereicht
+    pub fn take_bytes(&self, id: &str) -> u64 {
+        self.bytes.lock().unwrap_or_else(|e| e.into_inner()).remove(id).unwrap_or(0)
+    }
+
+    /// Playlist eines Livestreams; die Abschnitte darin zeigen danach auf den Player
+    pub async fn live_playlist(&self, id: &str, itag: &str) -> Result<String, String> {
+        let mut v = self.get(id).await?;
+        for last in [false, true] {
+            let l = v.live.iter().find(|l| l.itag == itag).ok_or("Diese Qualität gibt es nicht mehr")?;
+            let r = self.client.get(l.url.clone()).header(header::USER_AGENT, &v.agent).timeout(Duration::from_secs(20)).send().await.map_err(|e| e.without_url().to_string())?;
+            if r.status().is_success() {
+                let base = r.url().clone();
+                return Ok(rewrite(&r.text().await.map_err(|e| e.without_url().to_string())?, &base));
+            }
+            if last || v.at.elapsed() < Duration::from_secs(30) {
+                return Err(format!("YouTube antwortet mit {}", r.status()));
+            }
+            v = self.load(id, Some(&v)).await?;
+        }
+        unreachable!()
+    }
+
+    /// Abschnitt eines Livestreams. Die Adresse kommt vom Browser, erlaubt sind nur YouTubes Videoserver.
+    pub async fn live_segment(&self, id: &str, url: &str) -> Result<reqwest::Response, String> {
+        let url = Url::parse(url).ok().filter(allowed).ok_or("Fremde Adresse")?;
+        let r = self.client.get(url).send().await.and_then(|r| r.error_for_status()).map_err(|e| e.without_url().to_string())?;
+        self.count(id, &r);
+        Ok(r)
+    }
+
+    pub async fn subtitle(&self, id: &str, lang: &str) -> Result<reqwest::Response, String> {
+        let v = self.get(id).await?;
+        let s = v.subtitles.iter().find(|s| s.lang == lang).ok_or("Diese Untertitel gibt es nicht")?;
+        self.client.get(s.url.clone()).header(header::USER_AGENT, &v.agent).timeout(Duration::from_secs(20)).send().await.and_then(|r| r.error_for_status()).map_err(|e| e.without_url().to_string())
+    }
+
     pub async fn thumbnail(&self, id: &str) -> Option<reqwest::Response> {
         let r = self.client.get(format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg")).timeout(Duration::from_secs(15)).send().await.ok()?;
         (r.status() == StatusCode::OK).then_some(r)
@@ -159,6 +236,7 @@ impl Videos {
             let t = v.tracks.iter().find(|t| t.itag == itag).ok_or("Diese Qualität gibt es nicht mehr")?;
             let r = self.client.get(t.url.clone()).header(header::USER_AGENT, &v.agent).header(header::RANGE, range).send().await.map_err(|e| e.without_url().to_string())?;
             if r.status() == StatusCode::PARTIAL_CONTENT {
+                self.count(id, &r);
                 return Ok(r);
             }
             // Ein gerade erst aufgelöstes Video noch einmal aufzulösen, hilft nicht
@@ -181,10 +259,49 @@ fn segments(json: &Value, id: &str) -> Vec<(f64, f64, String)> {
 }
 
 async fn extract(id: &str) -> Result<Value, String> {
+    ytdlp(id, &["--no-playlist"], &format!("https://www.youtube.com/watch?v={id}")).await
+}
+
+/// Kanal zu einem Link: (Kanal-ID, Name, Link)
+pub async fn channel(input: &str) -> Result<(String, String, String), String> {
+    if let Some(id) = youtube_id(input) {
+        let j = extract(&id).await?;
+        let (c, name) = (j["channel_id"].as_str().and_then(crate::feeds::channel_id).ok_or("Kein Kanal gefunden")?, j["channel"].as_str().unwrap_or("Kanal"));
+        return Ok((c.into(), name.into(), format!("https://www.youtube.com/channel/{c}/videos")));
+    }
+    let url = format!("https://www.youtube.com/{}/videos", channel_path(input).ok_or("Das ist kein YouTube-Kanal. Möglich sind @name, ein Link zum Kanal oder zu einem seiner Videos.")?);
+    let j = ytdlp(input, &["--flat-playlist", "--playlist-end", "1"], &url).await?;
+    let c = j["channel_id"].as_str().and_then(crate::feeds::channel_id).ok_or("Kein Kanal gefunden")?;
+    Ok((c.into(), j["channel"].as_str().unwrap_or(c).into(), url))
+}
+
+/// `@name`, `channel/UC…`, `c/name` oder `user/name`, neu zusammengesetzt aus geprüften Teilen
+fn channel_path(input: &str) -> Option<String> {
+    let input = input.trim();
+    let name = |s: &str| (!s.is_empty() && s.len() <= 200 && s.chars().all(|c| c.is_alphanumeric() || "-_.%·".contains(c)) && !s.contains("..")).then(|| s.to_string());
+    if let Some(id) = crate::feeds::channel_id(input) {
+        return Some(format!("channel/{id}"));
+    }
+    let path = if input.starts_with('@') {
+        input
+    } else {
+        let (host, path) = input.trim_start_matches("https://").trim_start_matches("http://").split_once('/')?;
+        ["youtube.com", "www.youtube.com", "m.youtube.com"].contains(&host).then_some(path)?
+    };
+    let mut parts = path.split(['/', '?', '#']);
+    match parts.next()? {
+        handle if handle.starts_with('@') => Some(format!("@{}", name(&handle[1..])?)),
+        "channel" => Some(format!("channel/{}", crate::feeds::channel_id(parts.next()?)?)),
+        kind @ ("c" | "user") => Some(format!("{kind}/{}", name(parts.next()?)?)),
+        _ => None,
+    }
+}
+
+async fn ytdlp(what: &str, options: &[&str], url: &str) -> Result<Value, String> {
     let program = std::env::var("YTDLP").unwrap_or_else(|_| "yt-dlp".into());
     let run = tokio::process::Command::new(program)
-        .args(["--ignore-config", "--js-runtimes", "quickjs", "--no-playlist", "--no-warnings", "-J", "--"])
-        .arg(format!("https://www.youtube.com/watch?v={id}"))
+        .args(["--ignore-config", "--js-runtimes", "quickjs", "--no-warnings", "-J"])
+        .args(options).arg("--").arg(url)
         // Schlüssel und Passwort gehen yt-dlp nichts an
         .env_remove("SYNC_KEY").env_remove("PLAYER_PASSWORD")
         .stdin(std::process::Stdio::null()).kill_on_drop(true).output();
@@ -192,7 +309,7 @@ async fn extract(id: &str) -> Result<Value, String> {
     if !out.status.success() {
         let text = String::from_utf8_lossy(&out.stderr);
         let line = text.lines().rev().find(|l| l.starts_with("ERROR")).unwrap_or("unbekannter Fehler").to_string();
-        println!("{id}: {line}");
+        println!("{what}: {line}");
         if line.contains("not a bot") {
             return Err("YouTube hält den Server gerade für einen Bot und verlangt eine Anmeldung. Meist hilft es, später noch einmal zu versuchen.".into());
         }
@@ -238,6 +355,71 @@ fn pick(json: &Value) -> Vec<Track> {
     out.into_iter().map(|(_, (_, t))| t).chain(audio.map(|(_, t)| t)).collect()
 }
 
+fn live(json: &Value) -> Vec<Live> {
+    let mut best: HashMap<u64, Live> = HashMap::new();
+    for f in json["formats"].as_array().into_iter().flatten() {
+        let text = |k: &str| f[k].as_str().unwrap_or("none");
+        let num = |k: &str| f[k].as_f64().unwrap_or(0.0).round() as u64;
+        let (v, a, itag) = (text("vcodec"), text("acodec"), text("format_id"));
+        let Some(url) = Url::parse(text("url")).ok().filter(allowed) else { continue };
+        let plain = |s: &str, extra: &str| s.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c));
+        if !text("protocol").starts_with("m3u8") || v == "none" || a == "none" || !plain(itag, "-") || !plain(v, ".") || !plain(a, ".") {
+            continue;
+        }
+        let bandwidth = (f["tbr"].as_f64().unwrap_or(1.0) * 1000.0).max(1.0) as u64;
+        if best.get(&num("height")).is_none_or(|b| bandwidth > b.bandwidth) {
+            best.insert(num("height"), Live { itag: itag.into(), url, codecs: format!("{v},{a}"), bandwidth, size: (num("width"), num("height"), num("fps").max(1)) });
+        }
+    }
+    let mut out: Vec<_> = best.into_values().collect();
+    out.sort_by_key(|l| l.size.1);
+    out
+}
+
+/// Adressen in einer HLS-Playlist auf den Player umbiegen
+fn rewrite(playlist: &str, base: &Url) -> String {
+    let ours = |u: &str| base.join(u).ok().filter(allowed).map(|u| {
+        let q: String = u.as_str().bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+        format!("../segment?u={q}")
+    }).unwrap_or_default();
+    playlist.lines().map(|l| {
+        let l = l.trim();
+        if l.is_empty() {
+            String::new()
+        } else if !l.starts_with('#') {
+            ours(l)
+        } else if let Some((a, (u, b))) = l.split_once("URI=\"").and_then(|(a, r)| Some((a, r.split_once('"')?))) {
+            format!("{a}URI=\"{}\"{b}", ours(u))
+        } else {
+            l.to_string()
+        }
+    }).collect::<Vec<_>>().join("\n") + "\n"
+}
+
+/// Alle echten Untertitel, automatische nur im Original, auf Deutsch und Englisch
+fn subtitles(json: &Value) -> Vec<Subtitle> {
+    let mut out: Vec<Subtitle> = vec![];
+    let track = |lang: &str, formats: &Value, auto: bool| {
+        let f = formats.as_array()?.iter().find(|f| f["ext"] == "vtt")?;
+        let url = Url::parse(f["url"].as_str()?).ok()?;
+        let local = cfg!(debug_assertions) && url.host_str() == Some("127.0.0.1");
+        if !local && !(url.scheme() == "https" && url.host_str() == Some("www.youtube.com") && url.path() == "/api/timedtext") || !lang.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
+            return None;
+        }
+        let name = f["name"].as_str().unwrap_or(lang);
+        Some(Subtitle { lang: if auto { format!("auto-{lang}") } else { lang.into() }, name: if auto { format!("{name} (automatisch)") } else { name.into() }, url })
+    };
+    out.extend(json["subtitles"].as_object().into_iter().flatten().filter_map(|(l, f)| track(l, f, false)));
+    let auto = json["automatic_captions"].as_object();
+    for (l, f) in auto.into_iter().flatten().filter(|(l, _)| l.ends_with("-orig") || ["de", "en"].contains(&l.as_str())) {
+        // Was es schon richtig oder im Original gibt, nicht noch einmal
+        if !out.iter().any(|s| s.lang == *l) && !auto.is_some_and(|a| a.contains_key(&format!("{l}-orig"))) {
+            out.extend(track(l, f, true));
+        }
+    }
+    out
+}
+
 /// Sucht den sidx-Block am Dateianfang
 fn find_index(b: &[u8]) -> Option<(u64, u64)> {
     let mut at = 0usize;
@@ -255,6 +437,18 @@ fn find_index(b: &[u8]) -> Option<(u64, u64)> {
 }
 
 impl Video {
+    pub fn is_live(&self) -> bool {
+        !self.live.is_empty()
+    }
+
+    pub fn live_manifest(&self) -> String {
+        let mut m = String::from("#EXTM3U\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+        for l in &self.live {
+            let _ = writeln!(m, "#EXT-X-STREAM-INF:BANDWIDTH={},CODECS=\"{}\",RESOLUTION={}x{},FRAME-RATE={}\nlive/{}.m3u8", l.bandwidth, l.codecs, l.size.0, l.size.1, l.size.2, l.itag);
+        }
+        m
+    }
+
     pub fn manifest(&self) -> String {
         let mut m = format!("<?xml version=\"1.0\"?>\n<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" profiles=\"urn:mpeg:dash:profile:isoff-on-demand:2011\" minBufferTime=\"PT2S\" mediaPresentationDuration=\"PT{}S\"><Period>", self.duration);
         let groups: [(&str, &dyn Fn(&Track) -> bool); 3] = [
@@ -311,6 +505,29 @@ mod tests {
             a("139", 10, 48.0), a("140-0", -1, 129.0), a("140-1", 10, 129.0), a("140-drc", 10, 130.0),
             json!({ "format_id": "18", "url": u, "protocol": "https", "ext": "mp4", "vcodec": "avc1.42001E", "acodec": "mp4a.40.2", "height": 360 })] });
         assert_eq!(pick(&j).iter().map(|t| t.itag.as_str()).collect::<Vec<_>>(), ["298", "398", "140-1"]);
+    }
+
+    #[test]
+    fn live_playlist_points_to_us() {
+        let base = Url::parse("https://manifest.googlevideo.com/api/x/index.m3u8").unwrap();
+        let out = rewrite("#EXTM3U\n#EXT-X-MAP:URI=\"init?a=1&b\",X=1\n#EXTINF:5.0,\nhttps://rr1.googlevideo.com/seg/1.ts\nhttps://evil.de/2.ts\n", &base);
+        assert_eq!(out.lines().collect::<Vec<_>>(), ["#EXTM3U", "#EXT-X-MAP:URI=\"../segment?u=https%3A%2F%2Fmanifest.googlevideo.com%2Fapi%2Fx%2Finit%3Fa%3D1%26b\",X=1", "#EXTINF:5.0,", "../segment?u=https%3A%2F%2Frr1.googlevideo.com%2Fseg%2F1.ts", ""]);
+    }
+
+    #[test]
+    fn channels_from_links() {
+        for (i, o) in [("@Fireship", Some("@Fireship")), ("https://www.youtube.com/@Fireship/videos?x=1", Some("@Fireship")), ("youtube.com/c/Name", Some("c/Name")), ("https://m.youtube.com/channel/UCsBjURrPoezykLs9EqgamOA", Some("channel/UCsBjURrPoezykLs9EqgamOA")), ("UCsBjURrPoezykLs9EqgamOA", Some("channel/UCsBjURrPoezykLs9EqgamOA")),
+            ("@", None), ("@a b", None), ("@..", None), ("https://evil.de/@x", None), ("--exec", None), ("https://www.youtube.com/feed/subscriptions", None)] {
+            assert_eq!(channel_path(i).as_deref(), o, "{i}");
+        }
+    }
+
+    #[test]
+    fn chooses_subtitles() {
+        let t = |n: &str| json!([{ "ext": "json3", "url": "x" }, { "ext": "vtt", "name": n, "url": "https://www.youtube.com/api/timedtext?v=x" }]);
+        let j = json!({ "subtitles": { "de": t("Deutsch"), "live_chat": [{ "ext": "json" }], "fr": [{ "ext": "vtt", "url": "https://evil.de/api/timedtext" }] },
+            "automatic_captions": { "en-orig": t("English (Original)"), "en": t("English"), "de": t("German"), "ja": t("Japanese") } });
+        assert_eq!(subtitles(&j).iter().map(|s| s.lang.as_str()).collect::<Vec<_>>(), ["de", "auto-en-orig"]);
     }
 
     #[test]

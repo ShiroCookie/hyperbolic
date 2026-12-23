@@ -25,6 +25,9 @@ ssh -N -L 8082:localhost:8082 benutzer@server
 - Geht ein Video plötzlich nicht mehr, hat meist YouTube etwas geändert. Das Image wird jede Woche mit dem neuesten
   yt-dlp gebaut: `docker compose pull && docker compose up -d`.
 - Abos kommen aus dem Sync-Server, je Kanal die 15 neuesten Videos ohne Shorts. „Ausblenden“-Wörter je Abo gelten, die allgemeinen aus Hyperbolic nicht.
-- Noch nicht dabei: Abos hinzufügen, Livestreams, Untertitel, Statistik, Videos mit Anmeldung (Altersbeschränkung, Mitglieder).
+- Abos hinzufügen und beenden gilt für alle abgeglichenen Geräte.
+- Untertitel: alle vom Kanal, automatische im Original, auf Deutsch und Englisch.
+- Geschaute Zeit, Datenmenge und Übersprungenes zählen als Stream in der Statistik des Sync-Servers mit, Livestreams nicht.
+- Geht nicht: Videos mit Anmeldung (Altersbeschränkung, Mitglieder).
 - `PLAYER_PASSWORD` und `SYNC_KEY` gehen auch als Datei: `PLAYER_PASSWORD_FILE`, `SYNC_KEY_FILE`.
 - Der Container hat den Zugangsschlüssel zum Sync-Server, kann dort also alles lesen und ändern. yt-dlp bekommt ihn nicht übergeben.

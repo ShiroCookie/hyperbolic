@@ -1,13 +1,13 @@
 //! Webseite, Anmeldung und Weiterreichen der Streams. Ohne Anmeldung gibt es nur die Seite selbst.
 
 use crate::feeds::Feeds;
-use crate::sync::Sync;
+use crate::sync::{Played, Sync};
 use crate::video::{Videos, youtube_id};
 use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response, header, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use reqwest::Body;
+use reqwest::{Body, Url};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -96,6 +96,11 @@ fn error(status: u16, text: &str) -> Response<Body> {
     reply(status, "application/json", json!({ "error": text }).to_string())
 }
 
+/// YouTubes Livestreams kommen als `…/file/seg.ts`
+fn segment_type(url: &str) -> &'static str {
+    if url.contains(".m4s") || url.contains(".mp4") { "video/mp4" } else { "video/mp2t" }
+}
+
 fn cookie(token: &str, age: u64, https: bool) -> String {
     format!("{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}{}", if https { "; Secure" } else { "" })
 }
@@ -157,6 +162,10 @@ async fn answer(app: &App, ip: IpAddr, req: Request<Incoming>) -> Response<Body>
     if !signed_in && path != "/api/login" {
         return error(401, "Bitte anmelden");
     }
+    if head.method == Method::HEAD && path.starts_with("/v/") && path.ends_with("/segment") {
+        // Shaka fragt vor dem ersten Abschnitt nach dem Dateityp
+        return reply(200, segment_type(head.uri.query().unwrap_or_default()), "");
+    }
     if head.method == Method::GET {
         if path == "/api/lists" {
             let (subs, unknown) = app.sync.subs();
@@ -183,6 +192,29 @@ async fn answer(app: &App, ip: IpAddr, req: Request<Incoming>) -> Response<Body>
         }
         let Some((id, file)) = path.strip_prefix("/v/").and_then(|p| p.split_once('/')) else { return error(404, "Gibt es nicht") };
         let Some(id) = youtube_id(id) else { return error(404, "Gibt es nicht") };
+        let text_reply = |kind: &str, r: Result<String, String>| match r {
+            Ok(t) => reply(200, kind, t),
+            Err(e) => error(502, &e),
+        };
+        let stream_reply = |kind: &str, r: Result<reqwest::Response, String>| match r {
+            Ok(r) => reply(200, kind, r),
+            Err(e) => error(502, &e),
+        };
+        const HLS: &str = "application/vnd.apple.mpegurl";
+        if file == "live.m3u8" {
+            return text_reply(HLS, app.videos.get(&id).await.map(|v| v.live_manifest()));
+        }
+        if let Some(itag) = file.strip_prefix("live/").and_then(|f| f.strip_suffix(".m3u8")) {
+            return text_reply(HLS, app.videos.live_playlist(&id, itag).await);
+        }
+        if file == "segment" {
+            let query = Url::parse(&format!("http://x/?{}", head.uri.query().unwrap_or_default())).ok();
+            let Some(u) = query.and_then(|q| q.query_pairs().find(|(k, _)| k == "u").map(|(_, v)| v.into_owned())) else { return error(400, "Adresse fehlt") };
+            return stream_reply(segment_type(&u), app.videos.live_segment(&id, &u).await);
+        }
+        if let Some(lang) = file.strip_prefix("sub/") {
+            return stream_reply("text/vtt; charset=utf-8", app.videos.subtitle(&id, lang).await);
+        }
         if file == "manifest.mpd" {
             return match app.videos.get(&id).await {
                 Ok(v) => reply(200, "application/dash+xml", v.manifest()),
@@ -235,9 +267,39 @@ async fn answer(app: &App, ip: IpAddr, req: Request<Incoming>) -> Response<Body>
             // Gleichzeitig die neueste Stelle holen; ein lahmer Sync-Server hält das Video nicht auf
             let (video, _) = tokio::join!(app.videos.get(&id), tokio::time::timeout(Duration::from_secs(5), app.sync.sync()));
             match video {
-                Ok(o) => ok(json!({ "id": o.id, "title": o.title, "duration": o.duration, "position": app.sync.position(&id), "segments": o.segments })),
+                Ok(o) => ok(json!({ "id": o.id, "title": o.title, "duration": o.duration, "position": app.sync.position(&id), "segments": o.segments, "live": o.is_live(), "channel": o.channel, "channel_id": o.channel_id,
+                    "subtitles": o.subtitles.iter().map(|s| json!({ "lang": s.lang, "name": s.name })).collect::<Vec<_>>() })),
                 Err(e) => error(502, &e),
             }
+        }
+        "/api/subscribe" | "/api/unsubscribe" => {
+            if !app.sync.enabled() {
+                return error(400, "Dafür braucht der Player den Sync-Server");
+            }
+            let input: String = v["channel"].as_str().unwrap_or_default().chars().take(300).collect();
+            let mut name = String::new();
+            if path == "/api/unsubscribe" {
+                app.sync.unsubscribe(&input);
+            } else {
+                // Beim laufenden Video ist der Kanal schon bekannt
+                let known = match v["id"].as_str().and_then(youtube_id) {
+                    Some(id) => app.videos.get(&id).await.ok().filter(|o| crate::feeds::channel_id(&o.channel_id).is_some()).map(|o| (o.channel_id.clone(), o.channel.clone(), format!("https://www.youtube.com/channel/{}/videos", o.channel_id))),
+                    None => None,
+                };
+                let found = match known {
+                    Some(k) => Ok(k),
+                    None => crate::video::channel(&input).await,
+                };
+                let (id, n, url) = match found {
+                    Ok(f) => f,
+                    Err(e) => return error(502, &e),
+                };
+                app.sync.subscribe(&id, &n, &url);
+                name = n;
+            }
+            let sync = app.sync.clone();
+            tokio::spawn(async move { sync.sync().await });
+            ok(json!({ "name": name }))
         }
         "/api/mark" => {
             let text = |k: &str| v[k].as_str().unwrap_or_default().chars().take(300).collect::<String>();
@@ -256,7 +318,12 @@ async fn answer(app: &App, ip: IpAddr, req: Request<Incoming>) -> Response<Body>
             let (Some(id), Some(pos)) = (youtube_id(v["id"].as_str().unwrap_or_default()), v["pos"].as_f64()) else { return error(400, "Angaben fehlen") };
             // Titel und Länge kennt der Server selbst
             let Ok(o) = app.videos.get(&id).await else { return error(404, "Video ist nicht offen") };
-            if app.sync.progress(&id, &o.title, pos, o.duration) {
+            // Livestreams haben keine Stelle und keine Länge, sie zählen nirgends mit
+            if !o.is_live() {
+                let skipped = v["skipped"].as_array().into_iter().flatten().filter_map(|i| o.segments.get(i.as_u64()? as usize).cloned()).collect();
+                let played = Played { seconds: v["played"].as_f64().unwrap_or(0.0).clamp(0.0, 3600.0), skipped, bytes: app.videos.take_bytes(&id) };
+                app.sync.count(&id, &o.title, o.duration, &played, app.videos.sponsorblock_on());
+                app.sync.progress(&id, &o.title, pos, o.duration);
                 app.sync.sync().await;
             }
             ok(json!({}))

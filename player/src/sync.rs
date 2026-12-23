@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// Wie in Hyperbolic: ab hier gilt ein Video als gesehen, davor merkt es sich nichts
 const WATCHED_AT: f64 = 0.9;
 const MIN_POS: f64 = 10.0;
+const DEVICE: &str = "hyperbolic-player";
 const INTERVAL: Duration = Duration::from_secs(60);
 
 struct Entry {
@@ -25,6 +26,15 @@ struct State {
     /// (Art, Schlüssel); nur Arten, die der Player braucht
     entries: HashMap<(String, String), Entry>,
     error: Option<String>,
+    /// Statistik-Schlüssel je Video
+    streams: HashMap<String, String>,
+}
+
+/// Was seit der letzten Meldung geschaut wurde
+pub struct Played {
+    pub seconds: f64,
+    pub skipped: Vec<(f64, f64, String)>,
+    pub bytes: u64,
 }
 
 pub struct Sync {
@@ -46,7 +56,17 @@ pub fn link(id: &str) -> String {
 impl State {
     fn merge(&mut self, reply: &Value) {
         for c in reply["changes"].as_array().into_iter().flatten() {
-            let (Some(kind @ ("video" | "later" | "sub")), Some(key), Some(updated)) = (c["kind"].as_str(), c["key"].as_str(), c["updated"].as_i64()) else { continue };
+            let (Some(kind @ ("video" | "later" | "sub" | "stream")), Some(key), Some(updated)) = (c["kind"].as_str(), c["key"].as_str(), c["updated"].as_i64()) else { continue };
+            if kind == "stream" {
+                // Statistik anderer Geräte geht den Player nichts an
+                if c["device"] != DEVICE {
+                    continue;
+                }
+                self.streams.retain(|_, k| k != key);
+                if let Some(id) = c["data"]["id"].as_str() {
+                    self.streams.insert(id.into(), key.into());
+                }
+            }
             let id = (kind.to_string(), key.to_string());
             // Eine eigene, noch nicht gesendete und neuere Änderung bleibt
             if self.entries.get(&id).is_none_or(|e| !e.unsent || e.updated <= updated) {
@@ -69,8 +89,48 @@ impl State {
         true
     }
 
+    /// Wie in Hyperbolic: ein Eintrag je Video, beim Weiterschauen wächst er
+    fn count(&mut self, id: &str, title: &str, dur: f64, played: &Played, sponsorblock: bool, now: i64) {
+        let (video, secs) = (link(id), now / 1000);
+        let key = self.streams.entry(video.clone()).or_insert_with(|| format!("{secs}/{video}")).clone();
+        let mut d = self.entries.get(&("stream".into(), key.clone())).map(|e| e.data.clone()).filter(Value::is_object)
+            .unwrap_or_else(|| json!({ "created": secs, "id": video, "url": video, "segments": [], "watched": 0.0, "bytes": 0 }));
+        let mut segments = d["segments"].as_array().cloned().unwrap_or_default();
+        for (start, end, category) in &played.skipped {
+            if !segments.iter().any(|s| s["category"] == *category && s["end"] == *end) {
+                segments.push(json!({ "category": category, "start": start, "end": end, "action": "Remove" }));
+            }
+        }
+        d["segments"] = segments.into();
+        d["title"] = title.into();
+        d["duration"] = dur.into();
+        d["timestamp"] = secs.into();
+        d["sponsorblock"] = (sponsorblock || d["sponsorblock"] == true).into();
+        d["watched"] = (d["watched"].as_f64().unwrap_or(0.0) + played.seconds).into();
+        d["bytes"] = (d["bytes"].as_f64().unwrap_or(0.0) + played.bytes as f64).into();
+        self.put_key("stream", key, d, now);
+    }
+
+    fn subscribe(&mut self, channel: &str, name: &str, url: &str, now: i64) {
+        if !self.subs().0.iter().any(|s| s.channel == channel) {
+            self.put_key("sub", channel.into(), json!({ "url": url, "name": name, "channel_id": channel, "hide_words": "" }), now);
+        }
+    }
+
+    fn unsubscribe(&mut self, channel: &str, now: i64) {
+        // Der Schlüssel kann auch der Link sein
+        let keys: Vec<String> = self.entries.iter().filter(|(k, e)| k.0 == "sub" && !e.data.is_null() && (k.1 == channel || e.data["channel_id"] == channel)).map(|(k, _)| k.1.clone()).collect();
+        for k in keys {
+            self.put_key("sub", k, Value::Null, now);
+        }
+    }
+
     fn put(&mut self, kind: &str, id: &str, data: Value, now: i64) {
-        let key = (kind.to_string(), link(id));
+        self.put_key(kind, link(id), data, now);
+    }
+
+    fn put_key(&mut self, kind: &str, key: String, data: Value, now: i64) {
+        let key = (kind.to_string(), key);
         let updated = now.max(self.entries.get(&key).map_or(0, |e| e.updated + 1));
         self.entries.insert(key, Entry { updated, data, unsent: true });
     }
@@ -160,7 +220,7 @@ impl Sync {
                 // Erst holen, dann schicken
                 let sent: Vec<_> = s.entries.iter().filter(|(_, e)| s.joined && e.unsent).take(500).map(|(k, e)| (k.clone(), e.updated)).collect();
                 let changes: Vec<_> = sent.iter().map(|(k, u)| json!({ "kind": k.0, "key": k.1, "updated": u, "data": s.entries[k].data })).collect();
-                (json!({ "device": "hyperbolic-player", "name": "Webplayer", "app": concat!("Hyperbolic Player ", env!("CARGO_PKG_VERSION")), "since": s.since, "changes": changes }), sent)
+                (json!({ "device": DEVICE, "name": "Webplayer", "app": concat!("Hyperbolic Player ", env!("CARGO_PKG_VERSION")), "since": s.since, "changes": changes }), sent)
             };
             let r = self.client.post(format!("{url}/api/sync")).bearer_auth(key).body(request.to_string()).send().await.map_err(|_| "Sync-Server nicht erreichbar (oder Schlüssel falsch, wenn er still ist)")?;
             if !r.status().is_success() {
@@ -172,6 +232,8 @@ impl Sync {
             if reply["reset"] == true {
                 // Neue, leere Datenbank: noch einmal von vorn beitreten
                 (s.since, s.joined) = (0, false);
+                // Der neue Server braucht alles, was hier bekannt ist
+                s.entries.values_mut().for_each(|e| e.unsent = true);
                 continue;
             }
             for (k, updated) in sent {
@@ -195,6 +257,20 @@ impl Sync {
     /// Stelle merken; `true` = es gibt etwas zu schicken
     pub fn progress(&self, id: &str, title: &str, pos: f64, dur: f64) -> bool {
         self.enabled() && self.state().progress(id, title, pos, dur, now_ms())
+    }
+
+    pub fn count(&self, id: &str, title: &str, dur: f64, played: &Played, sponsorblock: bool) {
+        if self.enabled() && (played.seconds >= 1.0 || !played.skipped.is_empty()) {
+            self.state().count(id, title, dur, played, sponsorblock, now_ms());
+        }
+    }
+
+    pub fn subscribe(&self, channel: &str, name: &str, url: &str) {
+        self.state().subscribe(channel, name, url, now_ms());
+    }
+
+    pub fn unsubscribe(&self, channel: &str) {
+        self.state().unsubscribe(channel, now_ms());
     }
 
     pub fn set_watched(&self, id: &str, title: &str, watched: bool) {
@@ -262,6 +338,36 @@ mod tests {
         assert!(s.entries[&("later".to_string(), link(ID))].data.is_null() && s.watched().contains(ID));
         s.set_watched(ID, "T", false, 7);
         assert!(s.watched().is_empty() && s.progress(ID, "T", 50.0, 900.0, 8));
+    }
+
+    #[test]
+    fn statistics_grow_and_survive_a_restart() {
+        let played = |seconds, end| Played { seconds, skipped: vec![(10.0, end, "sponsor".into())], bytes: 1000 };
+        let mut s = State::default();
+        s.count(ID, "T", 900.0, &played(30.0, 20.0), true, 5_000_000);
+        s.count(ID, "T", 900.0, &played(12.0, 20.0), true, 9_000_000);
+        let (k, e) = s.entries.iter().next().unwrap();
+        assert_eq!((s.entries.len(), k.1.as_str(), e.data["watched"].as_f64(), e.data["bytes"].as_f64(), e.data["segments"].as_array().unwrap().len()), (1, format!("5000/{}", link(ID)).as_str(), Some(42.0), Some(2000.0), 1));
+        // Nach dem Neustart kommt der eigene Eintrag vom Server zurück, der fremde wird nicht angefasst
+        let mut new = State::default();
+        new.merge(&json!({ "changes": [{ "kind": "stream", "key": k.1, "updated": 1, "device": DEVICE, "data": e.data }, { "kind": "stream", "key": format!("7/{}", link(ID)), "updated": 1, "device": "pc", "data": e.data }] }));
+        new.count(ID, "T", 900.0, &played(8.0, 50.0), true, 10_000_000);
+        assert_eq!(new.entries.len(), 1);
+        let d = &new.entries.values().next().unwrap().data;
+        assert_eq!((d["watched"].as_f64(), d["created"].as_i64(), d["segments"].as_array().unwrap().len()), (Some(50.0), Some(5000), 2));
+    }
+
+    #[test]
+    fn subscribe_and_unsubscribe() {
+        let mut s = State::default();
+        let c = "UC1234567890123456789012";
+        s.merge(&json!({ "changes": [{ "kind": "sub", "key": "https://www.youtube.com/@a/videos", "updated": 1, "data": { "name": "a", "channel_id": c } }] }));
+        s.subscribe(c, "a", "x", 2);
+        assert_eq!(s.entries.len(), 1, "schon abonniert");
+        s.unsubscribe(c, 3);
+        assert!(s.subs().0.is_empty());
+        s.subscribe(c, "a", "x", 4);
+        assert_eq!(s.subs().0.len(), 1);
     }
 
     #[test]
