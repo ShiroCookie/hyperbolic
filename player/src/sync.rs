@@ -220,7 +220,7 @@ impl Sync {
                 // Erst holen, dann schicken
                 let sent: Vec<_> = s.entries.iter().filter(|(_, e)| s.joined && e.unsent).take(500).map(|(k, e)| (k.clone(), e.updated)).collect();
                 let changes: Vec<_> = sent.iter().map(|(k, u)| json!({ "kind": k.0, "key": k.1, "updated": u, "data": s.entries[k].data })).collect();
-                (json!({ "device": DEVICE, "name": "Webplayer", "app": concat!("Hyperbolic Player ", env!("CARGO_PKG_VERSION")), "since": s.since, "changes": changes }), sent)
+                (json!({ "device": DEVICE, "name": "Webplayer", "app": format!("Hyperbolic Player {}", crate::version()), "since": s.since, "changes": changes }), sent)
             };
             let r = self.client.post(format!("{url}/api/sync")).bearer_auth(key).body(request.to_string()).send().await.map_err(|_| "Sync-Server nicht erreichbar (oder Schlüssel falsch, wenn er still ist)")?;
             if !r.status().is_success() {

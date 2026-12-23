@@ -28,7 +28,8 @@ jobs:
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/hyperbolic-sync"
           echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
-          docker build -t "$IMAGE:latest" --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" sync-server
+          BUILD="${GITHUB_SHA::7}, $(TZ=Europe/Berlin date +%d.%m.%Y)"
+          docker build --build-arg "BUILD=$BUILD" -t "$IMAGE:latest" --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" sync-server
           docker run -d --name synctest -p 8080:8080 -p 8081:8081 --read-only --cap-drop ALL --security-opt no-new-privileges -e SILENT=true -v sync-test:/data "$IMAGE:latest"
           sleep 2
           curl -fsS http://localhost:8081/api/ping

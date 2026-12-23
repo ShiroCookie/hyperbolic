@@ -12,7 +12,7 @@ Zeit und JSON-Inhalt. Je Eintrag gewinnt die neueste Änderung.
 {
   "device": "3f6c…",
   "name": "Pixel",
-  "app": "FerroDL 0.6.0",
+  "app": "FerroDL 0.6.0 (4e09d8a)",
   "since": 41,
   "changes": [
     { "kind": "video", "key": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",

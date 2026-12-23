@@ -30,7 +30,7 @@ a{color:inherit;text-decoration-color:var(--muted);text-underline-offset:3px}
 .cat{display:grid;grid-template-columns:120px 1fr 92px;gap:12px;align-items:center;padding:5px 0}.cat i{display:block;height:10px;background:var(--bar);border-radius:0 4px 4px 0;min-width:2px}.cat span:last-child{text-align:right}
 .prog{height:4px;background:var(--line);border-radius:2px;margin-top:6px}.prog i{display:block;height:100%;background:var(--bar);border-radius:2px}
 #login{max-width:380px;margin:14vh auto;display:grid;gap:12px}#err{color:var(--bad);min-height:1.5em;margin:0}
-#pairbox{margin-bottom:14px}#pairbox div{display:flex;gap:8px;margin-top:8px}.saved{font-size:13px;color:#16803c}@media(prefers-color-scheme:dark){.saved{color:#5fd38a}}#qr{margin:14px 0}#qr canvas{display:block;width:min(260px,100%);image-rendering:pixelated;border-radius:8px}#qr figcaption{margin-top:6px}#link,#plain,#keyname{flex:1;min-width:0}#pairbox .gap{margin-top:20px}#newkey{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}#keyname{min-width:160px}#pairbox li div{display:block;margin:0}#pairbox p{margin:14px 0 0}
+#pairbox{margin-bottom:14px}#pairbox div{display:flex;gap:8px;margin-top:8px}#devices button+button{margin-left:6px}#filter{margin:0 0 14px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}#devices button{margin-top:6px;padding:3px 9px;font-size:13px}.saved{font-size:13px;color:#16803c}@media(prefers-color-scheme:dark){.saved{color:#5fd38a}}#qr{margin:14px 0}#qr canvas{display:block;width:min(260px,100%);image-rendering:pixelated;border-radius:8px}#qr figcaption{margin-top:6px}#link,#plain,#keyname{flex:1;min-width:0}#pairbox .gap{margin-top:20px}#newkey{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}#keyname{min-width:160px}#pairbox li div{display:block;margin:0}#pairbox p{margin:14px 0 0}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -55,11 +55,12 @@ a{color:inherit;text-decoration-color:var(--muted);text-underline-offset:3px}
     <label for="plain" class="muted">Nur der Schlüssel, zum Beispiel für SYNC_KEY</label>
     <div><input id="plain" readonly></div>
     <h2 class="gap">Eigener Schlüssel je Gerät</h2>
-    <p class="muted">Alle Schlüssel öffnen denselben Datenbestand, jeder lässt sich einzeln sperren. Ein neuer erscheint oben und wird nur dieses eine Mal gezeigt.</p>
+    <p class="muted">Alle Schlüssel öffnen denselben Datenbestand, jeder lässt sich einzeln sperren (und ist damit gelöscht). Ein neuer erscheint oben und wird nur dieses eine Mal gezeigt.</p>
     <form id="newkey"><input id="keyname" placeholder="Name, z. B. Handy" maxlength="60" required aria-label="Name"><label class="muted"><input type="checkbox" id="limited"> eingeschränkt (für den Webplayer)</label><button class="main">Erzeugen</button></form>
     <ul id="keys"></ul>
     <p class="muted" id="renewbox">Hauptschlüssel verloren? Eigene Schlüssel bleiben gültig. <button id="renew">Neuen Schlüssel erzeugen</button> <span id="renewed" role="status"></span></p>
   </section>
+  <p id="filter" hidden><b></b><button id="nofilter">Alle Geräte zeigen</button></p>
   <section class="grid" id="tiles"></section>
   <section class="grid two">
     <div class="card"><h2>Videos pro Tag, letzte 30 Tage</h2><div class="days" id="days"></div><div class="axis"><small id="from"></small><small id="tip" aria-live="polite"></small><small>heute</small></div></div>

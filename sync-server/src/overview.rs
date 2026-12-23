@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
 const DAY: i64 = 86_400;
+/// Sammelt, was von Geräten stammt, die nicht mehr in der Liste stehen
+const GONE: &str = "removed";
 
 fn num(v: &Value, k: &str) -> f64 {
     v[k].as_f64().unwrap_or(0.0)
@@ -27,8 +29,27 @@ fn seconds(data: &Value, action: &str) -> f64 {
     total
 }
 
-/// `tz`: Minuten, die zur UTC-Zeit dazukommen
-pub fn build(db: &Db, tz: i64, now_ms: i64) -> Result<Value> {
+/// Was auf einem Gerät passiert ist
+#[derive(Default)]
+struct Stats {
+    downloads: u64,
+    streams: u64,
+    bytes: f64,
+    stream_bytes: f64,
+    watched: f64,
+    removed: f64,
+    skipped: f64,
+    marked: f64,
+}
+
+/// Version und, im Image, der Stand des Quelltexts
+fn version() -> String {
+    let build = std::env::var("BUILD").ok().filter(|b| !b.is_empty()).map(|b| format!(" ({b})")).unwrap_or_default();
+    format!("{}{build}", env!("CARGO_PKG_VERSION"))
+}
+
+/// `tz`: Minuten, die zur UTC-Zeit dazukommen. `only`: Statistik nur dieses Geräts; Abos, Gesehenes und Gemerktes gelten für alle.
+pub fn build(db: &Db, tz: i64, only: Option<&str>, now_ms: i64) -> Result<Value> {
     let mut devices: Vec<(String, Value)> = db
         .0
         .prepare("SELECT id, name, app, seen FROM devices ORDER BY seen DESC")?
@@ -36,10 +57,9 @@ pub fn build(db: &Db, tz: i64, now_ms: i64) -> Result<Value> {
         .collect::<Result<_>>()?;
     let names: HashMap<String, String> = devices.iter().map(|(id, d)| (id.clone(), text(d, "name").to_string())).collect();
 
-    let (mut removed, mut skipped, mut marked, mut watched, mut bytes, mut stream_bytes) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    let (mut downloads, mut streams, mut subs, mut seen, mut later) = (0u64, 0u64, 0, 0, 0);
+    let (mut subs, mut seen, mut later) = (0, 0, 0);
     let mut cats: BTreeMap<String, f64> = BTreeMap::new();
-    let mut per_device: HashMap<String, u64> = HashMap::new();
+    let mut per_device: HashMap<String, Stats> = HashMap::new();
     let today = (now_ms / 1000 + tz * 60).div_euclid(DAY);
     let mut days = vec![0u64; 30];
     let (mut recent, mut started) = (vec![], vec![]);
@@ -47,30 +67,38 @@ pub fn build(db: &Db, tz: i64, now_ms: i64) -> Result<Value> {
     let mut q = db.0.prepare("SELECT kind, device, data, key FROM records WHERE data IS NOT NULL")?;
     let mut rows = q.query([])?;
     while let Some(r) = rows.next()? {
-        let (kind, device): (String, String) = (r.get(0)?, r.get(1)?);
+        let (kind, mut device): (String, String) = (r.get(0)?, r.get(1)?);
+        if !names.contains_key(&device) {
+            device = GONE.into();
+        }
         let Ok(d) = serde_json::from_str::<Value>(&r.get::<_, String>(2)?) else { continue };
         let at = num(&d, "timestamp") as i64;
+        let shown = only.is_none_or(|o| o == device);
         let key: String = r.get(3)?;
         let mut video = |what: &str| {
-            *per_device.entry(device.clone()).or_default() += 1;
+            if !shown {
+                return;
+            }
             if let Ok(back) = usize::try_from(today - (at + tz * 60).div_euclid(DAY))
                 && back < days.len()
             {
                 days[29 - back] += 1;
             }
-            recent.push(json!({ "at": at, "title": text(&d, "title"), "url": text(&d, "url"), "what": what, "device": names.get(&device), "key": key,
+            recent.push(json!({ "at": at, "title": text(&d, "title"), "url": text(&d, "url"), "what": what, "device": names.get(&device).map_or("Gelöschtes Gerät", |n| n.as_str()), "key": key,
                 "duration": num(&d, "duration"), "watched": num(&d, "watched"), "bytes": num(&d, "bytes"), "segments": if d["sponsorblock"] == true { d["segments"].clone() } else { json!([]) } }));
         };
         match kind.as_str() {
             "download" => {
-                downloads += 1;
-                bytes += num(&d, "bytes");
+                let s = per_device.entry(device.clone()).or_default();
+                s.downloads += 1;
+                s.bytes += num(&d, "bytes");
                 video("Geladen");
             }
             "stream" => {
-                streams += 1;
-                watched += num(&d, "watched");
-                stream_bytes += num(&d, "bytes");
+                let s = per_device.entry(device.clone()).or_default();
+                s.streams += 1;
+                s.watched += num(&d, "watched");
+                s.stream_bytes += num(&d, "bytes");
                 video("Gestreamt");
             }
             "video" if d["watched"] == true => seen += 1,
@@ -79,20 +107,21 @@ pub fn build(db: &Db, tz: i64, now_ms: i64) -> Result<Value> {
             "later" => later += 1,
             // Geräte, die nur Summen führen
             "totals" => {
-                downloads += num(&d, "videos") as u64;
-                bytes += num(&d, "bytes");
-                removed += num(&d, "saved");
-                *per_device.entry(device.clone()).or_default() += num(&d, "videos") as u64;
-                for (c, s) in d["by_category"].as_object().into_iter().flatten() {
+                let s = per_device.entry(device.clone()).or_default();
+                s.downloads += num(&d, "videos") as u64;
+                s.bytes += num(&d, "bytes");
+                s.removed += num(&d, "saved");
+                for (c, s) in d["by_category"].as_object().into_iter().flatten().filter(|_| shown) {
                     *cats.entry(c.clone()).or_default() += s.as_f64().unwrap_or(0.0);
                 }
             }
             _ => {}
         }
         if kind == "sponsor" || (kind == "stream" && d["sponsorblock"] == true) {
-            *if kind == "stream" { &mut skipped } else { &mut removed } += seconds(&d, "Remove");
-            marked += seconds(&d, "Mark");
-            for s in d["segments"].as_array().into_iter().flatten() {
+            let s = per_device.entry(device.clone()).or_default();
+            *if kind == "stream" { &mut s.skipped } else { &mut s.removed } += seconds(&d, "Remove");
+            s.marked += seconds(&d, "Mark");
+            for s in d["segments"].as_array().into_iter().flatten().filter(|_| shown) {
                 *cats.entry(text(s, "category").to_string()).or_default() += num(s, "end") - num(s, "start");
             }
         }
@@ -121,16 +150,26 @@ pub fn build(db: &Db, tz: i64, now_ms: i64) -> Result<Value> {
         (v["removed"], v["marked"], v["cats"]) = (json!(seconds(v, "Remove")), json!(seconds(v, "Mark")), cats);
         v.as_object_mut().map(|v| (v.remove("segments"), v.remove("key")));
     }
-    for (id, d) in &mut devices {
-        d["videos"] = json!(per_device.get(id).copied().unwrap_or(0));
+    if per_device.contains_key(GONE) {
+        devices.push((GONE.into(), json!({ "name": "Gelöschte Geräte", "app": "", "seen": 0, "gone": true })));
     }
+    for (id, d) in &mut devices {
+        let none = Stats::default();
+        let s = per_device.get(id).unwrap_or(&none);
+        (d["id"], d["downloads"], d["streams"], d["bytes"], d["stream_bytes"]) = (json!(id), json!(s.downloads), json!(s.streams), json!(s.bytes), json!(s.stream_bytes));
+        (d["watched"], d["removed"], d["skipped"], d["marked"]) = (json!(s.watched), json!(s.removed), json!(s.skipped), json!(s.marked));
+    }
+    let all = || per_device.iter().filter(|(id, _)| only.is_none_or(|o| o == *id)).map(|(_, s)| s);
+    let sum = |f: fn(&Stats) -> f64| all().map(f).sum::<f64>();
+    let count = |f: fn(&Stats) -> u64| all().map(f).sum::<u64>();
+    let (removed, skipped, marked) = (sum(|s| s.removed), sum(|s| s.skipped), sum(|s| s.marked));
     let mut cats: Vec<_> = cats.into_iter().collect();
     cats.sort_by(|a, b| b.1.total_cmp(&a.1));
     let size: i64 = db.0.query_row("SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()", [], |r| r.get(0))?;
     Ok(json!({
-        "version": env!("CARGO_PKG_VERSION"), "db_bytes": size,
+        "version": version(), "db_bytes": size,
         "saved": removed + skipped + marked, "removed": removed, "skipped": skipped, "marked": marked,
-        "watched": watched, "downloads": downloads, "streams": streams, "bytes": bytes, "stream_bytes": stream_bytes,
+        "watched": sum(|s| s.watched), "downloads": count(|s| s.downloads), "streams": count(|s| s.streams), "bytes": sum(|s| s.bytes), "stream_bytes": sum(|s| s.stream_bytes),
         "subs": subs, "seen": seen, "later": later,
         "categories": cats, "days": days, "today": today * DAY,
         "devices": devices.into_iter().map(|d| d.1).collect::<Vec<_>>(), "recent": recent, "started": started,
@@ -159,7 +198,7 @@ mod tests {
         )
         .unwrap();
         d.sync(&req("handy", 0, json!([{ "kind": "totals", "key": "handy", "updated": 1, "data": { "videos": 3, "bytes": 50, "saved": 8, "by_category": { "intro": 8 } } }])), now * 1000).unwrap();
-        let o = build(&d, 60, now * 1000).unwrap();
+        let o = build(&d, 60, None, now * 1000).unwrap();
         assert_eq!((o["removed"].as_f64(), o["skipped"].as_f64(), o["marked"].as_f64(), o["saved"].as_f64()), (Some(23.0), Some(7.0), Some(5.0), Some(35.0)));
         assert_eq!((o["downloads"].as_u64(), o["bytes"].as_f64(), o["seen"].as_u64()), (Some(4), Some(150.0), Some(1)));
         assert_eq!((o["days"][29].as_u64(), o["days"][27].as_u64()), (Some(1), Some(1)));
@@ -168,5 +207,13 @@ mod tests {
         assert_eq!((a["duration"].as_f64(), a["removed"].as_f64(), a["marked"].as_f64(), a["url"].as_str()), (Some(100.0), Some(15.0), Some(5.0), Some("https://x")));
         assert_eq!((b["watched"].as_f64(), b["removed"].as_f64(), b["cats"]["sponsor"].as_f64()), (Some(60.0), Some(7.0), Some(7.0)));
         assert!(a["segments"].is_null());
+        // Je Gerät, und gefiltert
+        let handy = o["devices"].as_array().unwrap().iter().find(|d| d["id"] == "handy").unwrap();
+        assert_eq!((handy["downloads"].as_u64(), handy["removed"].as_f64(), handy["streams"].as_u64()), (Some(3), Some(8.0), Some(0)));
+        let h = build(&d, 60, Some("handy"), now * 1000).unwrap();
+        assert_eq!((h["downloads"].as_u64(), h["saved"].as_f64(), h["seen"].as_u64(), h["recent"].as_array().unwrap().len()), (Some(3), Some(8.0), Some(1), 0));
+        assert_eq!((h["categories"].as_array().unwrap().len(), h["days"][29].as_u64(), h["devices"].as_array().unwrap().len()), (1, Some(0), 2));
+        let p = build(&d, 60, Some("pc"), now * 1000).unwrap();
+        assert_eq!((p["downloads"].as_u64(), p["saved"].as_f64(), p["recent"].as_array().unwrap().len()), (Some(1), Some(27.0), 2));
     }
 }

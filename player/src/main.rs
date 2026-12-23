@@ -24,6 +24,17 @@ fn setting(name: &str) -> Option<String> {
     v.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
+/// Version und, im Image, der Stand des Quelltexts und von yt-dlp. Das Image wird auch ohne neue Version wöchentlich neu gebaut.
+pub fn version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| {
+        let build = std::env::var("BUILD").unwrap_or_default();
+        let ytdlp = std::fs::read_to_string("/yt-dlp-version").map(|v| format!("yt-dlp {}", v.trim())).unwrap_or_default();
+        let more = [build, ytdlp].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
+        if more.is_empty() { env!("CARGO_PKG_VERSION").into() } else { format!("{} ({more})", env!("CARGO_PKG_VERSION")) }
+    })
+}
+
 /// Als PID 1 im Container gibt es sonst keine Reaktion auf "docker stop"
 extern "C" fn stop(_: libc::c_int) {
     unsafe { libc::_exit(0) }
@@ -60,7 +71,7 @@ fn main() {
     rt.block_on(async {
         let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await.unwrap_or_else(|e| fail(&format!("Port {port} nicht nutzbar"), &e));
         let sync = Arc::new(sync::Sync::new(account));
-        println!("Hyperbolic Player {} auf Port {port}, Abgleich {}", env!("CARGO_PKG_VERSION"), if sync.enabled() { "an" } else { "aus" });
+        println!("Hyperbolic Player {} auf Port {port}, Abgleich {}", version(), if sync.enabled() { "an" } else { "aus" });
         tokio::spawn(sync.clone().run());
         web::serve(listener, Arc::new(web::App::new(password, setting("DATA_DIR").unwrap_or_else(|| "/data".into()).into(), video::Videos::new(categories), sync))).await
     })

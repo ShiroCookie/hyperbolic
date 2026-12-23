@@ -239,6 +239,7 @@ async fn answer(app: &Arc<App>, ip: IpAddr, req: Request<Incoming>) -> Response<
             let mut l = app.sync.lists();
             l["new"] = new.into();
             l["loading"] = loading.into();
+            l["version"] = crate::version().into();
             l["skip"] = json!(app.videos.categories);
             l["unknown"] = unknown.into();
             l["subs"] = subs.iter().map(|s| json!({ "id": s.channel, "name": s.name })).collect();

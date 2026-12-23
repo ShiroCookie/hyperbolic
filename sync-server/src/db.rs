@@ -113,6 +113,11 @@ impl Db {
         self.0.execute("DELETE FROM sessions WHERE ?1 IS NULL OR hash = ?1", [hash]).map(drop)
     }
 
+    /// Nur aus der Liste. Seine Einträge bleiben, die Webseite führt sie unter „Gelöschte Geräte“.
+    pub fn remove_device(&self, id: &str) -> Result<bool> {
+        self.0.execute("DELETE FROM devices WHERE id = ?1", [id]).map(|n| n > 0)
+    }
+
     /// Von welchem Gerät stammt ein Eintrag?
     pub fn owner(&self, kind: &str, key: &str) -> Result<Option<String>> {
         self.0.query_row("SELECT device FROM records WHERE kind = ?1 AND key = ?2", params![kind, key], |r| r.get(0)).optional()

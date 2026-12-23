@@ -41,6 +41,9 @@ docker compose exec hyperbolic-sync /hyperbolic-sync --new-password
 einzeln sperrbar. *Eingeschränkte* Schlüssel sind für den [Webplayer](../player) gedacht: Sie gelten nur für ein Gerät, sehen keine Downloads
 und können die Statistik anderer Geräte nicht ändern. Gerät verloren? Dann nur dessen Schlüssel sperren.
 
+Unter *Geräte* stehen Version, Build und Statistik jedes Geräts. *Entfernen* nimmt eines aus der Liste, seine Zahlen bleiben unter
+„Gelöschte Geräte“ erhalten.
+
 Hat das Gerät den Hauptschlüssel benutzt, dort einen neuen erzeugen und alle Geräte mit dem Hauptschlüssel neu koppeln.
 
 Aktualisieren:

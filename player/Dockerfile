@@ -11,11 +11,12 @@ FROM alpine:latest
 # das kleine QuickJS springt ein, falls Deno scheitert (zum Beispiel am Speicher)
 RUN apk add --no-cache ca-certificates python3 deno quickjs \
  && python3 -m venv /opt/yt-dlp && /opt/yt-dlp/bin/pip install --no-cache-dir "yt-dlp[default]" \
- && ln -s /opt/yt-dlp/bin/yt-dlp /usr/local/bin/yt-dlp
+ && ln -s /opt/yt-dlp/bin/yt-dlp /usr/local/bin/yt-dlp && yt-dlp --version > /yt-dlp-version
 RUN mkdir /data && chown 1000:1000 /data
 COPY --from=build /src/target/release/hyperbolic-player /
 USER 1000:1000
-ENV HOME=/tmp XDG_CACHE_HOME=/tmp
+ARG BUILD=""
+ENV BUILD=$BUILD HOME=/tmp XDG_CACHE_HOME=/tmp
 EXPOSE 8082
 HEALTHCHECK --interval=60s --timeout=5s CMD ["/hyperbolic-player", "--health"]
 ENTRYPOINT ["/hyperbolic-player"]

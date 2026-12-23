@@ -36,6 +36,7 @@ async function lists() {
   if (l.loading) reloadTimer = setTimeout(() => lists().catch(() => {}), 3000);
   const same = JSON.stringify(l); if (same === lastLists) return; lastLists = same;
   data = { ...l, found: data.found || [] };
+  $('version').textContent = 'Hyperbolic Player ' + l.version;
   if (!localStorage.skip) { skip = new Set(l.skip); sponsorblock(); }
   const chosen = $('channel').value;
   $('channel').replaceChildren(new Option('Alle Kanäle', ''), ...l.subs.map(s => new Option(s.name, s.id)));

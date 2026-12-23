@@ -148,6 +148,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+impl Head {
+    fn value(&self, name: &str) -> Option<&str> {
+        self.query.split('&').find_map(|p| p.strip_prefix(name)?.strip_prefix('='))
+    }
+}
+
 impl App {
     pub fn new(db: Db, key: String, key_fixed: bool, password: Option<String>, sync_url: String, web_url: String) -> Self {
         let keys = db.keys().unwrap_or_else(|e| { eprintln!("Geräteschlüssel nicht lesbar: {e}"); vec![] });
@@ -253,10 +259,17 @@ impl App {
                     })())
                 }
                 (&Method::GET, "/api/overview") => {
-                    let tz = h.query.strip_prefix("tz=").and_then(|v| v.parse::<i64>().ok()).filter(|t| t.abs() <= 24 * 60).unwrap_or(0);
-                    Reply::db(overview::build(&lock(&self.db), tz, now_ms()))
+                    let tz = h.value("tz").and_then(|v| v.parse::<i64>().ok()).filter(|t| t.abs() <= 24 * 60).unwrap_or(0);
+                    Reply::db(overview::build(&lock(&self.db), tz, h.value("device"), now_ms()))
                 }
                 (&Method::GET, "/api/export") => Reply::db(lock(&self.db).since(0, i64::MAX).map(|(records, _)| json!({ "app": "hyperbolic-sync", "format": 1, "records": records }))),
+                (&Method::DELETE, "/api/devices") => match h.value("id") {
+                    Some(id) => {
+                        println!("Gerät entfernt, von {}", h.ip);
+                        Reply::db(lock(&self.db).remove_device(id).map(|known| json!({ "removed": known })))
+                    }
+                    None => Reply::error(400, "Welches Gerät?"),
+                },
                 (&Method::GET, "/api/keys") => Reply::db(Self::list_keys(&lock(&self.db))),
                 (&Method::POST, "/api/keys") => self.add_key(h, body),
                 (&Method::DELETE, "/api/keys") => self.remove_key(h),
@@ -549,6 +562,32 @@ mod tests {
         let h = Head { method: Method::DELETE, path: "/api/keys".into(), query: format!("id={id}"), bearer: t.clone(), ip: [10, 0, 0, 1].into() };
         assert_eq!(a.handle(Side::Web, &h, b"").status, 200);
         assert_eq!((sync(&phone, "handy", json!([])).0, sync(&player, "player", json!([])).0, sync(KEY, "pc", json!([])).0), (401, 200, 200));
+    }
+
+    #[test]
+    fn removed_devices_keep_their_statistics() {
+        let a = app();
+        let t = login(&a);
+        for (device, key) in [("alt", "1"), ("neu", "2")] {
+            let c = json!([{ "kind": "download", "key": key, "updated": 5, "data": { "timestamp": 1, "bytes": 10 } }]);
+            call(&a, Side::Sync, Method::POST, "/api/sync", KEY, json!({ "device": device, "name": device, "changes": c }));
+        }
+        let web = |method: Method, path: &str, query: &str, bearer: &str| {
+            let h = Head { method, path: path.into(), query: query.into(), bearer: bearer.into(), ip: [10, 0, 0, 1].into() };
+            let r = a.handle(Side::Web, &h, b"");
+            (r.status, serde_json::from_str::<Value>(&r.body).unwrap_or_default())
+        };
+        assert_eq!((web(Method::DELETE, "/api/devices", "id=alt", KEY).0, web(Method::DELETE, "/api/devices", "", &t).0), (401, 400));
+        assert_eq!(web(Method::GET, "/api/overview", "", &t).1["devices"].as_array().unwrap().len(), 2, "ohne gelöschte kein Sammeleintrag");
+        assert_eq!(web(Method::DELETE, "/api/devices", "id=alt", &t).0, 200);
+        let o = web(Method::GET, "/api/overview", "", &t).1;
+        let d = o["devices"].as_array().unwrap();
+        assert_eq!((o["downloads"].as_u64(), d.len(), d[1]["gone"].as_bool(), d[1]["downloads"].as_u64()), (Some(2), 2, Some(true), Some(1)));
+        let o = web(Method::GET, "/api/overview", "tz=0&device=removed", &t).1;
+        assert_eq!((o["downloads"].as_u64(), o["recent"].as_array().unwrap().len(), o["recent"][0]["device"].as_str()), (Some(1), 1, Some("Gelöschtes Gerät")));
+        // Meldet es sich wieder, gehören ihm die Zahlen wieder
+        call(&a, Side::Sync, Method::POST, "/api/sync", KEY, json!({ "device": "alt", "name": "alt" }));
+        assert!(!web(Method::GET, "/api/overview", "", &t).1["devices"].as_array().unwrap().iter().any(|d| d["gone"] == true));
     }
 
     #[test]
