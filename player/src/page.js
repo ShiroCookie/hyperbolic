@@ -47,10 +47,22 @@ async function mark(v, what, on) {
   try { await api('mark', { id: v.id, title: v.title || '', channel: v.channel || '', what, on }); await lists(); } catch (e) { $('err').textContent = e.message; }
 }
 
+// Vorladen: einmal je Video, Fehler zeigt erst das Öffnen
+const prepared = new Set();
+function prepare(v) {
+  if (!v || prepared.has(v.id) || current && current.id === v.id) return;
+  prepared.add(v.id); setTimeout(() => prepared.delete(v.id), 36e5);
+  api('prepare', { url: v.url || v.id }).catch(() => {});
+}
+function hover(b, what) {
+  let t; b.addEventListener('pointerenter', () => t = setTimeout(() => prepare(what()), 300)); b.addEventListener('pointerleave', () => clearTimeout(t));
+}
+
 function card(v) {
   const isLater = data.later.some(l => l.id === v.id);
   const img = el('img', { src: 't/' + v.id, alt: '', loading: 'lazy' });
   const play = el('button', { type: 'button', onclick: () => { queue = tab === 'found' ? [] : shown(); open(v.url || v.id); } }, img);
+  hover(play, () => v);
   const pos = data.started.find(s => s.id === v.id);
   if (pos && pos.dur > 0) play.append(el('progress', { max: pos.dur, value: pos.pos }));
   play.append(el('b', { textContent: v.title || v.id }));
@@ -272,6 +284,7 @@ video.addEventListener('timeupdate', () => {
   if (step > 0 && step < 2.5) played += step;
   const i = current.segments.findIndex(([from, to, c]) => skips(c) && t >= from && t < to - 0.3), s = current.segments[i];
   if (s && !video.paused) { skipped.add(i); video.currentTime = Math.min(s[1], video.duration); toast('Übersprungen: ' + (NAMES[s[2]] || s[2])); }
+  if ($('auto').checked && current.duration - t < 60) prepare(nextVideo());
   where();
   if (Math.abs(t - sent) >= 15) save();
 });
@@ -307,7 +320,7 @@ $('open').onsubmit = e => {
   // Alles, was wie ein Link aussieht, ist einer; der Rest wird gesucht
   if (/^https?:|^(www\.|m\.)?youtu/i.test(q) || /^(?=.*[\d_-])[\w-]{11}$/.test(q)) { queue = []; open(q); } else search(q);
 };
-$('next').onclick = $('now').onclick = goNext; $('stay').onclick = cancelNext;
+hover($('next'), nextVideo); $('next').onclick = $('now').onclick = goNext; $('stay').onclick = cancelNext;
 $('auto').checked = localStorage.auto === '1'; $('auto').onchange = () => localStorage.auto = $('auto').checked ? '1' : '';
 const wide = on => { document.querySelector('main').classList.toggle('wide', on); $('wide').setAttribute('aria-pressed', on); localStorage.wide = on ? '1' : ''; };
 wide(localStorage.wide === '1'); $('wide').onclick = () => wide(localStorage.wide !== '1');

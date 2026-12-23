@@ -151,7 +151,7 @@ pub async fn serve(listener: TcpListener, app: Arc<App>) {
     }
 }
 
-async fn answer(app: &App, ip: IpAddr, req: Request<Incoming>) -> Response<Body> {
+async fn answer(app: &Arc<App>, ip: IpAddr, req: Request<Incoming>) -> Response<Body> {
     let (head, body) = req.into_parts();
     let text = |name: header::HeaderName| head.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default();
     let https = head.headers.get("x-forwarded-proto").is_some_and(|v| v == "https");
@@ -274,6 +274,13 @@ async fn answer(app: &App, ip: IpAddr, req: Request<Incoming>) -> Response<Body>
         "/api/logout" => {
             lock(&app.sessions).retain(|t, _| v["all"] != true && !text(header::COOKIE).contains(t.as_str()));
             with_cookie(cookie("", 0, https))
+        }
+        "/api/prepare" => {
+            if let Some(id) = youtube_id(v["url"].as_str().unwrap_or_default()) {
+                let app = app.clone();
+                tokio::spawn(async move { app.videos.prepare(&id).await });
+            }
+            ok(json!({}))
         }
         "/api/search" => match v["q"].as_str().unwrap_or_default().trim() {
             "" => error(400, "Wonach?"),

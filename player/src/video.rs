@@ -65,6 +65,8 @@ pub struct Videos {
     pub categories: Vec<String>,
     known: Mutex<HashMap<String, Arc<Video>>>,
     extracting: Semaphore,
+    /// Je Video nur eine Abfrage: Wer klickt, während es vorgeladen wird, wartet darauf
+    busy: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Durchgereichte Bytes je Video, für die Statistik
     bytes: Mutex<HashMap<String, u64>>,
 }
@@ -101,7 +103,7 @@ impl Videos {
     pub fn new(categories: Vec<String>) -> Self {
         let redirects = reqwest::redirect::Policy::custom(|a| if a.previous().len() < 5 && allowed(a.url()) { a.follow() } else { a.error("fremdes Ziel") });
         let client = Client::builder().redirect(redirects).connect_timeout(Duration::from_secs(10)).read_timeout(Duration::from_secs(20)).build().expect("HTTP-Client");
-        Self { client, categories, known: Default::default(), extracting: Semaphore::new(2), bytes: Default::default() }
+        Self { client, categories, known: Default::default(), extracting: Semaphore::new(2), busy: Default::default(), bytes: Default::default() }
     }
 
     fn cached(&self, id: &str) -> Option<Arc<Video>> {
@@ -112,19 +114,35 @@ impl Videos {
         self.load(id, None).await
     }
 
+    /// Vorladen, damit es beim Klick schon bereitliegt. Nur wenn sonst nichts läuft: Klicks haben Vorrang.
+    pub async fn prepare(&self, id: &str) {
+        if self.extracting.available_permits() == 2 {
+            let _ = self.get(id).await;
+        }
+    }
+
     /// `stale`: dieser Stand funktioniert nicht mehr
     async fn load(&self, id: &str, stale: Option<&Arc<Video>>) -> Result<Arc<Video>, String> {
         let usable = |v: &Arc<Video>| stale.is_none_or(|s| !Arc::ptr_eq(s, v));
         if let Some(v) = self.cached(id).filter(usable) {
             return Ok(v);
         }
+        let own = {
+            let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+            busy.retain(|_, l| Arc::strong_count(l) > 1);
+            busy.entry(id.into()).or_default().clone()
+        };
+        let _own = own.lock().await;
         let _turn = self.extracting.acquire().await.map_err(|e| e.to_string())?;
         // Währenddessen kann es eine andere Anfrage erledigt haben
         if let Some(v) = self.cached(id).filter(usable) {
             return Ok(v);
         }
+        let start = Instant::now();
         let (json, segments) = tokio::join!(extract(id), self.sponsorblock(id));
+        let asked = start.elapsed().as_secs_f32();
         let v = Arc::new(self.build(id, json?, segments).await?);
+        println!("Video bereit nach {:.1} s, davon yt-dlp {asked:.1} s", start.elapsed().as_secs_f32());
         let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
         if known.len() >= KEEP && !known.contains_key(id) {
             let oldest = known.values().min_by_key(|v| v.at).map(|v| v.id.clone());
@@ -313,7 +331,7 @@ fn channel_path(input: &str) -> Option<String> {
 async fn ytdlp(what: &str, options: &[&str], url: &str) -> Result<Value, String> {
     let program = std::env::var("YTDLP").unwrap_or_else(|_| "yt-dlp".into());
     let run = tokio::process::Command::new(program)
-        .args(["--ignore-config", "--js-runtimes", "quickjs", "--no-warnings", "-J"])
+        .args(["--ignore-config", "--js-runtimes", "deno", "--js-runtimes", "quickjs", "--no-warnings", "-J"])
         .args(options).arg("--").arg(url)
         // Schlüssel und Passwort gehen yt-dlp nichts an
         .env_remove("SYNC_KEY").env_remove("PLAYER_PASSWORD")

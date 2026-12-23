@@ -31,7 +31,7 @@ jobs:
           IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/hyperbolic-player"
           echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
           docker build -t "$IMAGE:latest" --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" player
-          docker run -d --name playertest -p 8082:8082 --read-only --tmpfs /tmp:size=64m,mode=1777 --cap-drop ALL --security-opt no-new-privileges --memory 512m --pids-limit 128 -e PLAYER_PASSWORD=nur-zum-testen "$IMAGE:latest"
+          docker run -d --name playertest -p 8082:8082 --read-only --tmpfs /tmp:size=64m,mode=1777 --cap-drop ALL --security-opt no-new-privileges --memory 1g --pids-limit 128 -e PLAYER_PASSWORD=nur-zum-testen "$IMAGE:latest"
           sleep 2
           curl -fsS http://localhost:8082/api/ping
           docker exec playertest /hyperbolic-player --health
@@ -40,9 +40,26 @@ jobs:
           # Andere Prozesse desselben Benutzers (yt-dlp) dürfen Passwort und Schlüssel nicht lesen können
           if docker exec playertest cat /proc/1/environ > /dev/null; then echo "Umgebung lesbar"; exit 1; fi
           # yt-dlp muss die JavaScript-Laufzeit und die Skripte dafür finden
-          docker exec playertest yt-dlp --js-runtimes quickjs -v 2>&1 | tee info.txt || true
-          grep -E "JS runtimes: quickjs" info.txt
+          docker exec playertest yt-dlp --js-runtimes deno --js-runtimes quickjs -v 2>&1 | tee info.txt || true
+          grep -E "JS runtimes: deno-[0-9.]+, quickjs" info.txt
+          if grep -E "JS runtimes:.*unsupported" info.txt; then exit 1; fi
+          # Deno muss auch mit den engen Rechten des Containers laufen
+          test "$(echo 'console.log(6*7)' | docker exec -i playertest deno run --no-prompt --no-remote --no-npm -)" = 42
           grep -E "yt_dlp_ejs" info.txt
+          # Nur zur Information: Wie lange braucht das Rätsel in YouTubes Player-Skript?
+          docker exec -i playertest /opt/yt-dlp/bin/python - <<'PY' || true
+          import json, re, subprocess, time, urllib.request
+          from yt_dlp_ejs.yt import solver
+          get = lambda u: urllib.request.urlopen(u, timeout=20).read().decode()
+          v = re.search(r'player\\?/([0-9a-f]{8})', get('https://www.youtube.com/iframe_api')).group(1)
+          data = {'type': 'player', 'player': get(f'https://www.youtube.com/s/player/{v}/player_ias.vflset/en_US/base.js'), 'requests': [{'type': 'n', 'challenges': ['ZdZIqFPQK-Ty8wId']}]}
+          glue = 'function require(n) { return (lib?.lib ?? lib)[n] }\nif (typeof structuredClone !== "function") { function structuredClone(x) { return JSON.parse(JSON.stringify(x)) } }'
+          open('/tmp/in.js', 'w').write('\n'.join([solver.lib(), glue, solver.core(), f'console.log(JSON.stringify(jsc.default({json.dumps(data)})))']))
+          for name, cmd in (('deno', ['deno', 'run', '--no-prompt', '--no-remote', '--no-npm', '-']), ('quickjs', ['qjs', '--script', '/tmp/in.js'])):
+              t = time.time()
+              r = subprocess.run(cmd, stdin=open('/tmp/in.js'), capture_output=True, text=True, timeout=60)
+              print(f'{name}: {time.time() - t:.1f} s', (r.stdout or r.stderr)[:120])
+          PY
           # Nur zur Information: YouTube sperrt Rechenzentren oft
           curl -s -c cookies -H 'Content-Type: application/json' -d '{"password":"nur-zum-testen"}' http://localhost:8082/api/login
           curl -s -m 100 -b cookies -H 'Content-Type: application/json' -d '{"url":"https://www.youtube.com/watch?v=aqz-KE-bpKQ"}' http://localhost:8082/api/open | cut -c1-400 || true

@@ -20,7 +20,7 @@ services:
     tmpfs: ["/tmp:size=64m,mode=1777"]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    mem_limit: 512m
+    mem_limit: 1g # Deno braucht beim Öffnen kurz etwa 400 MB
     pids_limit: 128
     cpus: 2
     logging:

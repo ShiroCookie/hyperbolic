@@ -7,8 +7,9 @@ COPY vendor ./vendor
 RUN cargo build --release --locked && chmod 555 target/release/hyperbolic-player
 
 FROM alpine:latest
-# quickjs: JavaScript-Laufzeit, die yt-dlp für YouTube braucht
-RUN apk add --no-cache ca-certificates python3 quickjs \
+# yt-dlp braucht für YouTube eine JavaScript-Laufzeit. Deno ist dabei etwa viermal so schnell wie QuickJS,
+# das kleine QuickJS springt ein, falls Deno scheitert (zum Beispiel am Speicher)
+RUN apk add --no-cache ca-certificates python3 deno quickjs \
  && python3 -m venv /opt/yt-dlp && /opt/yt-dlp/bin/pip install --no-cache-dir "yt-dlp[default]" \
  && ln -s /opt/yt-dlp/bin/yt-dlp /usr/local/bin/yt-dlp
 COPY --from=build /src/target/release/hyperbolic-player /
