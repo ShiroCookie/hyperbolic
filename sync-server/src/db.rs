@@ -59,6 +59,7 @@ impl Db {
                  limited INTEGER NOT NULL,
                  device TEXT,               -- eingeschränkte Schlüssel gelten nur für das erste Gerät, das sie benutzt
                  created INTEGER NOT NULL, seen INTEGER);
+             CREATE TABLE IF NOT EXISTS sessions (hash TEXT PRIMARY KEY, until INTEGER NOT NULL) WITHOUT ROWID; -- „Angemeldet bleiben“
              CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
         Ok(Self(c))
@@ -92,6 +93,20 @@ impl Db {
 
     pub fn use_key(&self, id: i64, device: &str, now: i64) -> Result<()> {
         self.0.execute("UPDATE keys SET device = coalesce(device, ?2), seen = ?3 WHERE id = ?1", params![id, device, now]).map(drop)
+    }
+
+    pub fn keep_session(&self, hash: &str, until: i64, now: i64) -> Result<()> {
+        self.0.execute("DELETE FROM sessions WHERE until <= ?1", [now])?;
+        self.0.execute("INSERT INTO sessions VALUES (?1, ?2)", params![hash, until]).map(drop)
+    }
+
+    pub fn kept_session(&self, hash: &str, now: i64) -> Result<bool> {
+        self.0.query_row("SELECT count(*) FROM sessions WHERE hash = ?1 AND until > ?2", params![hash, now], |r| r.get::<_, i64>(0)).map(|n| n > 0)
+    }
+
+    /// `None`: alle
+    pub fn end_sessions(&self, hash: Option<&str>) -> Result<()> {
+        self.0.execute("DELETE FROM sessions WHERE ?1 IS NULL OR hash = ?1", [hash]).map(drop)
     }
 
     /// Von welchem Gerät stammt ein Eintrag?

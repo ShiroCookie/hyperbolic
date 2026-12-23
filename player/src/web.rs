@@ -14,8 +14,9 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io::Read;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::net::TcpListener;
 
 const CONNECTIONS: usize = 128;
@@ -25,6 +26,8 @@ const MAX_BODY: usize = 4096;
 const SESSION: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Ohne Bedienung endet die Anmeldung früher
 const IDLE: Duration = Duration::from_secs(12 * 3600);
+/// „Angemeldet bleiben“, 90 Tage
+const REMEMBER: u64 = 90 * 24 * 3600;
 const COOKIE: &str = "hyperbolic_player";
 /// Nach so vielen falschen Passwörtern ist die Adresse eine Weile gesperrt
 const TRIES: u32 = 10;
@@ -37,6 +40,9 @@ pub struct App {
     feeds: Arc<Feeds>,
     /// Anmeldung und letzte Benutzung
     sessions: Mutex<HashMap<String, (Instant, Instant)>>,
+    /// Gemerkte Anmeldungen: Hash und Ablauf (Unixzeit). Als einzige auch auf der Platte.
+    kept: Mutex<HashMap<String, u64>>,
+    kept_file: PathBuf,
     tries: Mutex<HashMap<IpAddr, (u32, Instant)>>,
 }
 
@@ -50,18 +56,31 @@ fn random() -> std::io::Result<String> {
     Ok(b.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+fn unix() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn token(cookies: &str) -> Option<&str> {
+    cookies.split(';').find_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('='))
+}
+
 fn hash(s: &str) -> [u8; 32] {
     Sha256::digest(s).into()
 }
 
 impl App {
-    pub fn new(password: String, videos: Videos, sync: Arc<Sync>) -> Self {
-        Self { password: hash(&password), videos, sync, feeds: Arc::new(Feeds::new()), sessions: Default::default(), tries: Default::default() }
+    pub fn new(password: String, data: PathBuf, videos: Videos, sync: Arc<Sync>) -> Self {
+        let kept_file = data.join("sessions.json");
+        let kept = std::fs::read(&kept_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Self { kept: Mutex::new(kept), kept_file, password: hash(&password), videos, sync, feeds: Arc::new(Feeds::new()), sessions: Default::default(), tries: Default::default() }
     }
 
     /// `used`: zählt als Bedienung, anders als das regelmäßige Nachladen der Listen
     fn signed_in(&self, cookies: &str, used: bool, now: Instant) -> bool {
-        let Some(token) = cookies.split(';').find_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('=')) else { return false };
+        let Some(token) = token(cookies) else { return false };
+        if lock(&self.kept).get(&self.kept_hash(token)).is_some_and(|until| *until > unix()) {
+            return true;
+        }
         match lock(&self.sessions).get_mut(token) {
             Some((start, last)) if now.duration_since(*start) < SESSION && now.duration_since(*last) < IDLE => {
                 if used {
@@ -73,8 +92,34 @@ impl App {
         }
     }
 
+    /// Das Passwort steckt mit drin: Ein neues beendet alle gemerkten Anmeldungen, und mit der Datei allein kommt niemand hinein
+    fn kept_hash(&self, token: &str) -> String {
+        format!("{:x}", Sha256::new().chain_update(token).chain_update(self.password).finalize())
+    }
+
+    fn change_kept(&self, change: impl FnOnce(&mut HashMap<String, u64>)) {
+        let mut kept = lock(&self.kept);
+        let before = kept.clone();
+        kept.retain(|_, until| *until > unix());
+        change(&mut kept);
+        if *kept == before {
+            return;
+        }
+        let new = self.kept_file.with_extension("new");
+        if let Err(e) = std::fs::write(&new, json!(*kept).to_string()).and_then(|()| std::fs::rename(&new, &self.kept_file)) {
+            println!("Gemerkte Anmeldungen gelten nur bis zum Neustart, {} ist nicht beschreibbar: {e}", self.kept_file.display());
+        }
+    }
+
+    fn logout(&self, cookies: &str, all: bool) {
+        let own = token(cookies).unwrap_or_default();
+        lock(&self.sessions).retain(|t, _| !all && t != own);
+        let own = self.kept_hash(own);
+        self.change_kept(|k| k.retain(|h, _| !all && *h != own));
+    }
+
     /// Liefert die neue Sitzung oder den Fehler
-    fn login(&self, password: &str, ip: IpAddr) -> Result<String, (u16, &'static str)> {
+    fn login(&self, password: &str, remember: bool, ip: IpAddr) -> Result<String, (u16, &'static str)> {
         let mut tries = lock(&self.tries);
         tries.retain(|_, (_, t)| t.elapsed() < LOCKED);
         if tries.get(&ip).is_some_and(|(n, _)| *n >= TRIES) {
@@ -89,6 +134,12 @@ impl App {
         }
         tries.remove(&ip);
         let token = random().map_err(|_| (500, "Keine Zufallszahlen"))?;
+        if remember {
+            self.change_kept(|k| {
+                k.insert(self.kept_hash(&token), unix() + REMEMBER);
+            });
+            return Ok(token);
+        }
         let mut sessions = lock(&self.sessions);
         sessions.retain(|_, (start, last)| start.elapsed() < SESSION && last.elapsed() < IDLE);
         sessions.insert(token.clone(), (Instant::now(), Instant::now()));
@@ -267,12 +318,12 @@ async fn answer(app: &Arc<App>, ip: IpAddr, req: Request<Incoming>) -> Response<
         r
     };
     match path {
-        "/api/login" => match app.login(v["password"].as_str().unwrap_or_default(), ip) {
-            Ok(token) => with_cookie(cookie(&token, SESSION.as_secs(), https)),
+        "/api/login" => match app.login(v["password"].as_str().unwrap_or_default(), v["remember"] == true, ip) {
+            Ok(token) => with_cookie(cookie(&token, if v["remember"] == true { REMEMBER } else { SESSION.as_secs() }, https)),
             Err((status, e)) => error(status, e),
         },
         "/api/logout" => {
-            lock(&app.sessions).retain(|t, _| v["all"] != true && !text(header::COOKIE).contains(t.as_str()));
+            app.logout(text(header::COOKIE), v["all"] == true);
             with_cookie(cookie("", 0, https))
         }
         "/api/prepare" => {
@@ -364,10 +415,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remembered_sessions_survive_restarts() {
+        let dir = std::env::temp_dir().join(format!("hyperbolic-player-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = |password: &str| App::new(password.into(), dir.clone(), Videos::new(vec![]), Arc::new(Sync::new(None)));
+        let valid = |app: &App, t: &str| app.signed_in(&format!("{COOKIE}={t}"), true, Instant::now());
+        let app = start("richtig-lang");
+        let ip = IpAddr::from([1, 1, 1, 1]);
+        let login = |app: &App, remember| app.login("richtig-lang", remember, ip).unwrap();
+        let (a, b, short) = (login(&app, true), login(&app, true), login(&app, false));
+        assert!(!std::fs::read_to_string(dir.join("sessions.json")).unwrap().contains(&a));
+        let app = start("richtig-lang");
+        assert!(valid(&app, &a) && valid(&app, &b) && !valid(&app, &short) && !valid(&app, ""));
+        assert!(!valid(&start("ein-neues-passwort"), &a));
+        app.logout(&format!("{COOKIE}={a}"), false);
+        let app = start("richtig-lang");
+        assert!(!valid(&app, &a) && valid(&app, &b));
+        app.logout("", true);
+        assert!(!valid(&start("richtig-lang"), &b));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn login_and_lockout() {
-        let app = App::new("richtig-lang".into(), Videos::new(vec![]), Arc::new(Sync::new(None)));
+        let app = App::new("richtig-lang".into(), "/gibt/es/nicht".into(), Videos::new(vec![]), Arc::new(Sync::new(None)));
         let (a, b) = (IpAddr::from([1, 1, 1, 1]), IpAddr::from([2, 2, 2, 2]));
-        let token = app.login("richtig-lang", a).unwrap();
+        let token = app.login("richtig-lang", false, a).unwrap();
         let now = Instant::now();
         let cookie = format!("x=1; {COOKIE}={token}");
         assert!(app.signed_in(&cookie, true, now));
@@ -382,9 +455,9 @@ mod tests {
         }
         assert!(!app.signed_in(&cookie, true, now + SESSION));
         for _ in 0..TRIES {
-            assert_eq!(app.login("falsch", a).unwrap_err().0, 401);
+            assert_eq!(app.login("falsch", false, a).unwrap_err().0, 401);
         }
-        assert_eq!(app.login("richtig-lang", a).unwrap_err().0, 429);
-        assert!(app.login("richtig-lang", b).is_ok());
+        assert_eq!(app.login("richtig-lang", false, a).unwrap_err().0, 429);
+        assert!(app.login("richtig-lang", false, b).is_ok());
     }
 }

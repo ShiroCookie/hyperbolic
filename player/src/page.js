@@ -341,7 +341,7 @@ $('logoutall').onclick = () => logout(true); $('logout').onclick = () => logout(
 async function logout(all) { save(); current = null; cancelNext(); await api('logout', { all }).catch(() => {}); if (player) await player.unload(); $('player').hidden = true; show(false); }
 $('login').onsubmit = async e => {
   e.preventDefault(); $('loginerr').textContent = '';
-  try { await api('login', { password: $('password').value }); $('password').value = ''; await lists(); } catch (x) { $('loginerr').textContent = x.message; }
+  try { await api('login', { password: $('password').value, remember: $('remember').checked }); $('password').value = ''; await lists(); } catch (x) { $('loginerr').textContent = x.message; }
 };
 lists().catch(e => { if ($('login').hidden) { show(true); $('err').textContent = e.message; } });
 setInterval(() => { if (!$('app').hidden && !document.hidden) lists().catch(() => {}); }, 60000);

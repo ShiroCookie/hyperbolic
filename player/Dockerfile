@@ -12,6 +12,7 @@ FROM alpine:latest
 RUN apk add --no-cache ca-certificates python3 deno quickjs \
  && python3 -m venv /opt/yt-dlp && /opt/yt-dlp/bin/pip install --no-cache-dir "yt-dlp[default]" \
  && ln -s /opt/yt-dlp/bin/yt-dlp /usr/local/bin/yt-dlp
+RUN mkdir /data && chown 1000:1000 /data
 COPY --from=build /src/target/release/hyperbolic-player /
 USER 1000:1000
 ENV HOME=/tmp XDG_CACHE_HOME=/tmp

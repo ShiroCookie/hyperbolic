@@ -137,7 +137,7 @@ zusätzlich als `download` oder `sponsor` kommen.
 ## Kopplungs-Link
 
 `<Adresse>/#key=<Zugangsschlüssel, URL-kodiert>`, zum Beispiel `http://192.168.1.10:8080/#key=abc%2B1`.
-Clients trennen am `#key=`; ein Pfad davor (Reverse-Proxy) gehört zur Adresse. Hyperbolic zeigt den Link
+Clients trennen am `#key=`; ein Pfad davor (Reverse-Proxy) gehört zur Adresse. Hyperbolic und die Webseite des Servers zeigen den Link
 als QR-Code. Im Browser geöffnet zeigt der Sync-Port eine Hilfsseite, von der sich der Link kopieren lässt
 (nicht im stillen Betrieb).
 

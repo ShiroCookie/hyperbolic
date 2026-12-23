@@ -14,6 +14,7 @@ const KEEP: usize = 32;
 /// Die Adressen von YouTube gelten rund sechs Stunden
 const MAX_AGE: Duration = Duration::from_secs(4 * 3600);
 pub const CATEGORIES: [&str; 9] = ["sponsor", "selfpromo", "interaction", "intro", "outro", "preview", "hook", "music_offtopic", "filler"];
+const NOTHING: &str = "YouTube liefert für dieses Video gerade keine passenden Streams";
 const EXTRACT_TIME: Duration = Duration::from_secs(90);
 
 /// Livestream: eine HLS-Playlist je Qualität
@@ -140,8 +141,17 @@ impl Videos {
         }
         let start = Instant::now();
         let (json, segments) = tokio::join!(extract(id), self.sponsorblock(id));
-        let asked = start.elapsed().as_secs_f32();
-        let v = Arc::new(self.build(id, json?, segments).await?);
+        let mut asked = start.elapsed().as_secs_f32();
+        let mut built = self.build(id, json?, segments.clone()).await;
+        if matches!(&built, Err(e) if e.starts_with(NOTHING)) {
+            // Manchmal lehnt YouTube frische Adressen ab, eine zweite Abfrage bringt dann neue
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let again = Instant::now();
+            let json = extract(id).await?;
+            asked += again.elapsed().as_secs_f32();
+            built = self.build(id, json, segments).await;
+        }
+        let v = Arc::new(built?);
         println!("Video bereit nach {:.1} s, davon yt-dlp {asked:.1} s", start.elapsed().as_secs_f32());
         let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
         if known.len() >= KEEP && !known.contains_key(id) {
@@ -169,22 +179,38 @@ impl Videos {
         }
         video.duration = json["duration"].as_f64().filter(|d| *d > 0.0).ok_or("Länge unbekannt")?;
         let mut probes = tokio::task::JoinSet::new();
-        for (i, t) in pick(&json).into_iter().enumerate() {
+        let picked = pick(&json);
+        let asked = picked.len();
+        for (i, t) in picked.into_iter().enumerate() {
             let request = self.client.get(t.url.clone()).header(header::USER_AGENT, &video.agent).header(header::RANGE, "bytes=0-65535").timeout(Duration::from_secs(20));
             probes.spawn(async move {
-                let bytes = request.send().await.ok()?.error_for_status().ok()?;
+                let bytes = request.send().await.map_err(|e| if e.is_timeout() { "keine Antwort" } else { "keine Verbindung" }.to_string())?;
                 // Ohne Antwort auf den Bereich käme die ganze Datei
                 if bytes.status() != StatusCode::PARTIAL_CONTENT {
-                    return None;
+                    return Err(format!("Antwort {}", bytes.status().as_u16()));
                 }
-                Some((i, Track { index: find_index(&bytes.bytes().await.ok()?)?, ..t }))
+                let index = find_index(&bytes.bytes().await.map_err(|_| "abgebrochen")?).ok_or("kein Verzeichnis der Abschnitte")?;
+                Ok((i, Track { index, ..t }))
             });
         }
-        let mut tracks: Vec<_> = probes.join_all().await.into_iter().flatten().collect();
+        let (mut tracks, mut refused) = (vec![], vec![]);
+        for r in probes.join_all().await {
+            match r {
+                Ok(t) => tracks.push(t),
+                Err(e) => refused.push(e),
+            }
+        }
+        refused.sort();
+        refused.dedup();
         tracks.sort_by_key(|(i, _)| *i);
         video.tracks = tracks.into_iter().map(|(_, t)| t).collect();
         if !video.tracks.iter().any(|t| t.video.is_some()) || !video.tracks.iter().any(|t| t.video.is_none()) {
-            return Err("YouTube liefert für dieses Video gerade keine passenden Streams".into());
+            let why = nothing(&json, asked, &refused);
+            println!("{id}: {why}");
+            for w in json["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                println!("  {w}");
+            }
+            return Err(why);
         }
         Ok(video)
     }
@@ -331,7 +357,7 @@ fn channel_path(input: &str) -> Option<String> {
 async fn ytdlp(what: &str, options: &[&str], url: &str) -> Result<Value, String> {
     let program = std::env::var("YTDLP").unwrap_or_else(|_| "yt-dlp".into());
     let run = tokio::process::Command::new(program)
-        .args(["--ignore-config", "--js-runtimes", "deno", "--js-runtimes", "quickjs", "--no-warnings", "-J"])
+        .args(["--ignore-config", "--js-runtimes", "deno", "--js-runtimes", "quickjs", "-J"])
         .args(options).arg("--").arg(url)
         // Schlüssel und Passwort gehen yt-dlp nichts an
         .env_remove("SYNC_KEY").env_remove("PLAYER_PASSWORD")
@@ -346,7 +372,12 @@ async fn ytdlp(what: &str, options: &[&str], url: &str) -> Result<Value, String>
         }
         return Err(line.chars().take(300).collect());
     }
-    serde_json::from_slice(&out.stdout).map_err(|_| "yt-dlp lieferte nichts Lesbares".into())
+    let mut json: Value = serde_json::from_slice(&out.stdout).map_err(|_| "yt-dlp lieferte nichts Lesbares")?;
+    // Warnungen sind nur wichtig, wenn danach nichts Brauchbares da ist
+    if json.is_object() {
+        json["warnings"] = String::from_utf8_lossy(&out.stderr).lines().filter(|l| l.starts_with("WARNING")).map(|l| l.chars().take(300).collect::<String>()).collect();
+    }
+    Ok(json)
 }
 
 /// H.264 und AV1 je Höhe einmal, dazu die beste Tonspur in der Originalsprache.
@@ -384,6 +415,24 @@ fn pick(json: &Value) -> Vec<Track> {
     let mut out: Vec<_> = best.into_iter().collect();
     out.sort_by_key(|(slot, _)| *slot);
     out.into_iter().map(|(_, (_, t))| t).chain(audio.map(|(_, t)| t)).collect()
+}
+
+/// Warum es nicht geht, in einem Satz
+fn nothing(json: &Value, asked: usize, refused: &[String]) -> String {
+    let mut kinds: Vec<_> = json["formats"].as_array().into_iter().flatten().filter(|f| f["vcodec"] != "none" || f["acodec"] != "none")
+        .map(|f| format!("{}/{}", f["protocol"].as_str().unwrap_or("?"), f["ext"].as_str().unwrap_or("?"))).collect();
+    kinds.sort();
+    kinds.dedup();
+    let what = if json["live_status"] == "post_live" {
+        "der Livestream ist gerade erst vorbei und wird noch umgewandelt".into()
+    } else if asked > 0 && !refused.is_empty() {
+        format!("{asked} gefunden, beim Abruf: {}", refused.join(", "))
+    } else if kinds.is_empty() {
+        "keine Formate".into()
+    } else {
+        format!("nur {}", kinds.join(", "))
+    };
+    format!("{NOTHING} ({what})")
 }
 
 fn chapters(json: &Value) -> Vec<(f64, String)> {

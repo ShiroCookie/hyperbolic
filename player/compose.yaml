@@ -15,7 +15,9 @@ services:
       SYNC_KEY: ""
       # Voreinstellung, im Player je Browser änderbar. Möglich auch hook, intro, outro, preview, music_offtopic, filler; "off" = nichts
       SPONSORBLOCK: "sponsor,selfpromo,interaction"
-    # Der Player speichert nichts
+    # Hier liegen nur gemerkte Anmeldungen ("angemeldet bleiben"), als Hash. Eigener Ordner statt Volume:
+    # ./data:/data, vorher: mkdir data && sudo chown 1000:1000 data
+    volumes: ["sessions:/data"]
     read_only: true
     tmpfs: ["/tmp:size=64m,mode=1777"]
     cap_drop: [ALL]
@@ -26,3 +28,5 @@ services:
     logging:
       driver: json-file
       options: { max-size: "5m", max-file: "2" }
+volumes:
+  sessions:

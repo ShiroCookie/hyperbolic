@@ -27,7 +27,7 @@ Der Schlüssel öffnet die Webseite nicht, und auf dem Sync-Port gibt es keine V
    docker compose logs hyperbolic-sync
    ```
 
-2. Die **Webseite** öffnen (z. B. `http://192.168.1.10:8081`) und anmelden. Unter *App koppeln* steht ein Link mit Adresse und Zugangsschlüssel.
+2. Die **Webseite** öffnen (z. B. `http://192.168.1.10:8081`) und anmelden. Unter *App koppeln* steht ein Link mit Adresse und Zugangsschlüssel, auch als QR-Code.
 3. In **Hyperbolic** den Link unter *Einstellungen → Sync* als Server einfügen und *Verbinden*.
 4. **Weitere Geräte:** *Einstellungen → Sync → Gerät koppeln* zeigt denselben Link als QR-Code.
 

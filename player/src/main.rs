@@ -1,5 +1,5 @@
 //! Webplayer für Hyperbolic: löst YouTube-Videos mit yt-dlp auf, reicht die Streams an den Browser
-//! durch und gleicht die Stelle mit dem Sync-Server ab. Speichert selbst nichts.
+//! durch und gleicht die Stelle mit dem Sync-Server ab. Speichert selbst nur gemerkte Anmeldungen.
 
 mod feeds;
 mod sync;
@@ -62,7 +62,7 @@ fn main() {
         let sync = Arc::new(sync::Sync::new(account));
         println!("Hyperbolic Player {} auf Port {port}, Abgleich {}", env!("CARGO_PKG_VERSION"), if sync.enabled() { "an" } else { "aus" });
         tokio::spawn(sync.clone().run());
-        web::serve(listener, Arc::new(web::App::new(password, video::Videos::new(categories), sync))).await
+        web::serve(listener, Arc::new(web::App::new(password, setting("DATA_DIR").unwrap_or_else(|| "/data".into()).into(), video::Videos::new(categories), sync))).await
     })
 }
 

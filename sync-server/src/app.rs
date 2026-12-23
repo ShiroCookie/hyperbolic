@@ -4,6 +4,7 @@
 use crate::{db::{Db, DeviceKey}, overview};
 use hyper::Method;
 use serde::Deserialize;
+use qrcodegen::{QrCode, QrCodeEcc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -24,6 +25,8 @@ const SESSION: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Falsche Schlüssel höchstens so oft melden, sonst füllt ein Angriff das Protokoll
 const LOG_EVERY: Duration = Duration::from_secs(60);
 
+/// „Angemeldet bleiben“, 90 Tage
+const REMEMBER: i64 = 90 * 86_400_000;
 /// So viele eigene Schlüssel höchstens
 const MAX_KEYS: usize = 50;
 /// Was ein eingeschränkter Schlüssel lesen und schreiben darf
@@ -127,6 +130,14 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && std::hint::black_box(a.bytes().zip(b.bytes()).fold(0, |x, (a, b)| x | (a ^ b))) == 0
 }
 
+/// Zeilen aus 0 und 1. Den Link baut die Seite, sie kennt die Adresse des Servers.
+fn qr(body: &[u8]) -> Reply {
+    match std::str::from_utf8(body).ok().and_then(|t| QrCode::encode_text(t, QrCodeEcc::Medium).ok()) {
+        Some(q) => Reply::json((0..q.size()).map(|y| (0..q.size()).map(|x| if q.get_module(x, y) { '1' } else { '0' }).collect::<String>()).collect()),
+        None => Reply::error(400, "Zu lang für einen QR-Code"),
+    }
+}
+
 /// Die Schlüssel sind 256 Bit Zufall, ein einfacher Hash reicht also
 fn hash(key: &str) -> String {
     format!("{:x}", Sha256::digest(key))
@@ -201,7 +212,7 @@ impl App {
     pub fn body_limit(&self, side: Side, h: &Head) -> usize {
         match (side, &h.method, h.path.as_str()) {
             (Side::Sync, &Method::POST, "/api/sync") if self.access(&h.bearer).is_some() => MAX_SYNC,
-            (Side::Web, &Method::POST, "/api/keys") if self.session(&h.bearer, Instant::now()) => MAX_LOGIN,
+            (Side::Web, &Method::POST, "/api/keys" | "/api/qr") if self.session(&h.bearer, Instant::now()) => MAX_LOGIN,
             (Side::Web, &Method::POST, "/api/login") => MAX_LOGIN,
             _ => 0,
         }
@@ -232,8 +243,14 @@ impl App {
                 (_, p) if !p.starts_with("/api/") => Reply::error(404, "Nicht gefunden"),
                 _ if !self.session(&h.bearer, Instant::now()) => Reply::error(401, "Nicht angemeldet"),
                 (&Method::POST, "/api/logout") => {
-                    lock(&self.sessions).remove(&h.bearer);
-                    Reply::json(json!({}))
+                    let all = h.query == "all";
+                    lock(&self.sessions).retain(|t, _| !all && *t != h.bearer);
+                    let db = lock(&self.db);
+                    Reply::db((|| {
+                        let own = self.kept_hash(&db, &h.bearer)?;
+                        db.end_sessions((!all).then_some(own.as_str()))?;
+                        Ok(json!({}))
+                    })())
                 }
                 (&Method::GET, "/api/overview") => {
                     let tz = h.query.strip_prefix("tz=").and_then(|v| v.parse::<i64>().ok()).filter(|t| t.abs() <= 24 * 60).unwrap_or(0);
@@ -243,6 +260,7 @@ impl App {
                 (&Method::GET, "/api/keys") => Reply::db(Self::list_keys(&lock(&self.db))),
                 (&Method::POST, "/api/keys") => self.add_key(h, body),
                 (&Method::DELETE, "/api/keys") => self.remove_key(h),
+                (&Method::POST, "/api/qr") => qr(body),
                 (&Method::GET, "/api/key") => self.show_key(),
                 (&Method::POST, "/api/key") if self.key_fixed => Reply::error(409, "Der Schlüssel ist über SYNC_KEY vorgegeben"),
                 (&Method::POST, "/api/key") => match lock(&self.db).renew("key") {
@@ -282,7 +300,8 @@ impl App {
             }
             *t = (t.0 + 1, now);
         }
-        let given = serde_json::from_slice::<Value>(body).ok().and_then(|v| Some(v["password"].as_str()?.trim().to_string())).unwrap_or_default();
+        let v: Value = serde_json::from_slice(body).unwrap_or_default();
+        let given = v["password"].as_str().unwrap_or_default().trim().to_string();
         let db = lock(&self.db);
         let password = match self.password.clone().map_or_else(|| db.own("password"), Ok) {
             Ok(p) => p,
@@ -297,20 +316,32 @@ impl App {
             Err(e) => return Reply::db(Err(e)),
         };
         lock(&self.tries).remove(&ip);
+        if v["remember"] == true {
+            let kept = self.kept_hash(&db, &token).and_then(|h| db.keep_session(&h, now_ms() + REMEMBER, now_ms()));
+            return Reply::db(kept.map(|()| json!({ "token": token })));
+        }
         let mut sessions = lock(&self.sessions);
         sessions.retain(|_, end| *end > now);
         sessions.insert(token.clone(), now + SESSION);
         Reply::json(json!({ "token": token }))
     }
 
+    /// Gespeichert wird nur der Hash. Das Passwort steckt mit drin: Ein neues beendet alle gemerkten Anmeldungen.
+    fn kept_hash(&self, db: &Db, token: &str) -> rusqlite::Result<String> {
+        let password = self.password.clone().map_or_else(|| db.own("password"), Ok)?;
+        Ok(hash(&format!("{token} {password}")))
+    }
+
     fn session(&self, token: &str, now: Instant) -> bool {
-        match lock(&self.sessions).get_mut(token) {
-            Some(end) if *end > now => {
-                *end = now + SESSION;
-                true
-            }
-            _ => false,
+        if let Some(end) = lock(&self.sessions).get_mut(token).filter(|end| **end > now) {
+            *end = now + SESSION;
+            return true;
         }
+        if token.len() != 64 {
+            return false;
+        }
+        let db = lock(&self.db);
+        self.kept_hash(&db, token).and_then(|h| db.kept_session(&h, now_ms())).unwrap_or(false)
     }
 
     /// Eingeschränkte Schlüssel: nur ein Gerät, nur bestimmte Arten, fremde Statistik bleibt unberührt
@@ -402,7 +433,7 @@ mod tests {
         let token = login(&a);
         let sync = json!({ "device": "a" });
         // Der Sync-Port kennt keine Verwaltung, egal womit
-        for path in ["/api/overview", "/api/export", "/api/key", "/api/login", "/api/logout"] {
+        for path in ["/api/overview", "/api/export", "/api/key", "/api/qr", "/api/login", "/api/logout"] {
             for m in [Method::GET, Method::POST] {
                 for b in [KEY, PASSWORD, &token] {
                     assert_eq!(call(&a, Side::Sync, m.clone(), path, b, json!({ "password": PASSWORD })).0, 404, "{path}");
@@ -453,6 +484,28 @@ mod tests {
         assert!(a.session(&t, now) && !a.session("", now) && !a.session(&t, now + SESSION * 2));
         assert_eq!(call(&a, Side::Web, Method::POST, "/api/logout", &t, json!(null)).0, 200);
         assert_eq!(call(&a, Side::Web, Method::GET, "/api/overview", &t, json!(null)).0, 401);
+    }
+
+    #[test]
+    fn remembered_sessions_survive_restarts() {
+        let a = app();
+        let keep = |a: &App| call(a, Side::Web, Method::POST, "/api/login", "", json!({ "password": PASSWORD, "remember": true })).1["token"].as_str().unwrap().to_string();
+        let (t, other, short) = (keep(&a), keep(&a), login(&a));
+        // Neustart: Nur die Datenbank bleibt
+        lock(&a.sessions).clear();
+        let mut a = a;
+        let now = Instant::now();
+        assert!(a.session(&t, now) && a.session(&other, now) && !a.session(&short, now) && !a.session(&"0".repeat(64), now));
+        assert!(!lock(&a.db).kept_session(&t, 0).unwrap(), "nur als Hash gespeichert");
+        assert_eq!(call(&a, Side::Web, Method::POST, "/api/logout", &t, json!(null)).0, 200);
+        assert!(!a.session(&t, now) && a.session(&other, now));
+        a.password = Some("ein-neues-passwort".into());
+        assert!(!a.session(&other, now), "neues Passwort beendet alle");
+        a.password = Some(PASSWORD.into());
+        let (t, short) = (keep(&a), login(&a));
+        let h = Head { method: Method::POST, path: "/api/logout".into(), query: "all".into(), bearer: t.clone(), ip: [10, 0, 0, 1].into() };
+        assert_eq!(a.handle(Side::Web, &h, b"").status, 200);
+        assert!(![t, other, short].iter().any(|t| a.session(t, now)));
     }
 
     #[test]

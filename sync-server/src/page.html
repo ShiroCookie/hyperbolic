@@ -30,7 +30,7 @@ a{color:inherit;text-decoration-color:var(--muted);text-underline-offset:3px}
 .cat{display:grid;grid-template-columns:120px 1fr 92px;gap:12px;align-items:center;padding:5px 0}.cat i{display:block;height:10px;background:var(--bar);border-radius:0 4px 4px 0;min-width:2px}.cat span:last-child{text-align:right}
 .prog{height:4px;background:var(--line);border-radius:2px;margin-top:6px}.prog i{display:block;height:100%;background:var(--bar);border-radius:2px}
 #login{max-width:380px;margin:14vh auto;display:grid;gap:12px}#err{color:var(--bad);min-height:1.5em;margin:0}
-#pairbox{margin-bottom:14px}#pairbox div{display:flex;gap:8px;margin-top:8px}#link,#plain,#keyname{flex:1;min-width:0}#pairbox .gap{margin-top:20px}#newkey{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}#keyname{min-width:160px}#pairbox li div{display:block;margin:0}#pairbox p{margin:14px 0 0}
+#pairbox{margin-bottom:14px}#pairbox div{display:flex;gap:8px;margin-top:8px}#qr{margin:14px 0}#qr canvas{display:block;width:min(260px,100%);image-rendering:pixelated;border-radius:8px}#qr figcaption{margin-top:6px}#link,#plain,#keyname{flex:1;min-width:0}#pairbox .gap{margin-top:20px}#newkey{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:10px 0}#keyname{min-width:160px}#pairbox li div{display:block;margin:0}#pairbox p{margin:14px 0 0}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -40,16 +40,18 @@ a{color:inherit;text-decoration-color:var(--muted);text-underline-offset:3px}
   <h1>Hyperbolic Sync</h1>
   <label for="key" class="muted">Passwort (steht beim ersten Start im Server-Protokoll oder in deiner compose.yaml)</label>
   <input id="key" type="password" autocomplete="current-password" required>
+  <label class="muted"><input type="checkbox" id="remember"> Auf diesem Gerät 90 Tage angemeldet bleiben</label>
   <button class="main">Anmelden</button>
   <p id="err" role="alert"></p>
 </form>
 <div id="app" hidden>
-  <header><h1>Hyperbolic Sync</h1><small id="state"></small><button id="pair">App koppeln</button><button id="export">Daten herunterladen</button><button id="logout">Abmelden</button></header>
+  <header><h1>Hyperbolic Sync</h1><small id="state"></small><button id="pair">App koppeln</button><button id="export">Daten herunterladen</button><button id="logout">Abmelden</button><button id="logoutall" title="Auch auf allen anderen Geräten">Überall abmelden</button></header>
   <section class="card" id="pairbox" hidden>
     <h2>App koppeln</h2>
     <p id="shown" role="status"></p>
     <label for="link" class="muted">Diesen Link in der App oder in Hyperbolic als Serveradresse einfügen. Er enthält den Zugangsschlüssel der Geräte.</label>
     <div><input id="link" readonly><button id="copy" class="main">Kopieren</button></div>
+    <figure id="qr" hidden><canvas role="img" aria-label="QR-Code mit dem Link"></canvas><figcaption class="muted">Mit der App einlesen. Wer den Code sieht, hat den Schlüssel.</figcaption></figure>
     <label for="plain" class="muted">Nur der Schlüssel, zum Beispiel für SYNC_KEY</label>
     <div><input id="plain" readonly></div>
     <h2 class="gap">Eigener Schlüssel je Gerät</h2>

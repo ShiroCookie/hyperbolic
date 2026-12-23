@@ -24,6 +24,7 @@ ssh -N -L 8082:localhost:8082 benutzer@server
 - SponsorBlock: im Player ganz oder je Kategorie schaltbar, jeder Browser merkt es sich. `SPONSORBLOCK` ist nur die Voreinstellung. Auf der Leiste unter dem Video ist Grün, was übersprungen wird, und Gelb, was nur markiert ist.
 - Öffnen geht schneller, wenn du kurz auf ein Video zeigst: Der Player fragt es dann schon ab. Vor dem automatischen Weiter geschieht das von selbst.
 - Die Anmeldung endet nach 12 Stunden ohne Bedienung, spätestens nach einer Woche. „Überall abmelden“ beendet alle.
+  Mit *angemeldet bleiben* gilt sie auf diesem Gerät 90 Tage, auch über Neustarts, solange `/data` ein Volume ist. Ein neues Passwort beendet auch diese.
 - „Vorausladen“ bestimmt, wie viel der Browser im RAM vorhält. Firefox hört bei etwa 100 MB auf; mehr erlaubt `media.mediasource.eviction_threshold.video` in `about:config` (in Byte).
 - Alles läuft durch den Server: 1080p braucht grob 2 bis 5 Mbit/s, 4K auch 10 bis 20.
 - Geht ein Video plötzlich nicht mehr, hat meist YouTube etwas geändert. Das Image wird jede Woche mit dem neuesten

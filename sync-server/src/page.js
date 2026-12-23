@@ -44,23 +44,29 @@ async function load(){
 }
 $("login").onsubmit=async e=>{
   e.preventDefault();$("err").textContent="";
-  const body=JSON.stringify({password:$("key").value});$("key").value="";
+  const body=JSON.stringify({password:$("key").value,remember:$("remember").checked});$("key").value="";
   try{
     const r=await fetch("/api/login",{method:"POST",body}),o=await r.json();
     if(!r.ok){$("err").textContent=o.error;return}
     key=o.token;localStorage.setItem("session",key);load();
   }catch{$("err").textContent="Server nicht erreichbar"}
 };
+$("logoutall").onclick=()=>{api("/api/logout?all","POST").catch(()=>{});signedOut()};
 $("logout").onclick=()=>{api("/api/logout","POST").catch(()=>{});signedOut()};
 // ":8080" = gleicher Rechner, Sync-Port; sonst die öffentliche Adresse
-function hidePair(){$("pairbox").hidden=true;$("link").value=$("plain").value=""}
+function hidePair(){$("pairbox").hidden=true;$("link").value=$("plain").value="";$("qr").hidden=true;$("qr").querySelector("canvas").width=0}
 function drawKeys(keys){list("keys",keys,k=>{const l=el("li"),a=el("div",k.name),b=el("button","Sperren");a.append(el("div",[k.limited?"eingeschränkt":"voller Zugriff",k.seen?"zuletzt "+ago(k.seen):"noch nie benutzt"].join(" · "),"muted"));b.onclick=async()=>{if(!confirm(`„${k.name}“ sperren? Das Gerät kann dann nicht mehr abgleichen.`))return;const r=await api("/api/keys?id="+k.id,"DELETE");if(r.status===401)return signedOut();if(r.ok)drawKeys(await r.json())};l.append(a,b);return l},"Noch keine, alle Geräte benutzen den Hauptschlüssel.")}
 $("newkey").onsubmit=async e=>{
   e.preventDefault();const r=await api("/api/keys","POST",JSON.stringify({name:$("keyname").value,limited:$("limited").checked}));
   if(r.status===401)return signedOut();const o=await r.json();if(o.error){$("renewed").textContent=o.error;return}
-  const name=$("keyname").value;$("keyname").value="";$("limited").checked=false;drawKey({...o,fixed:$("renewbox").hidden});drawKeys(o.keys);$("shown").textContent=`Schlüssel für „${name}“, jetzt kopieren:`;$("link").select();
+  const name=$("keyname").value;$("keyname").value="";$("limited").checked=false;drawKey({...o,fixed:$("renewbox").hidden});drawKeys(o.keys);$("shown").textContent=`Schlüssel für „${name}“, jetzt kopieren oder einlesen:`;$("link").select();
 };
-function drawKey(o){$("shown").textContent="Hauptschlüssel";$("plain").value=o.key;$("link").value=(o.url[0]===":"?"http://"+location.hostname+o.url:o.url)+"/#key="+encodeURIComponent(o.key);$("renewbox").hidden=o.fixed;$("pairbox").hidden=false}
+function drawKey(o){$("shown").textContent="Hauptschlüssel";$("plain").value=o.key;$("link").value=(o.url[0]===":"?"http://"+location.hostname+o.url:o.url)+"/#key="+encodeURIComponent(o.key);$("renewbox").hidden=o.fixed;$("pairbox").hidden=false;drawQr($("link").value)}
+async function drawQr(text){
+  $("qr").hidden=true;const r=await api("/api/qr","POST",text);if(!r.ok||$("link").value!==text)return;
+  // Schwarz auf Weiß mit vier Feldern Rand, auch im dunklen Design, sonst lesen es Kameras nicht
+  const rows=await r.json(),c=$("qr").querySelector("canvas"),n=c.width=c.height=(rows.length+8)*4,x=c.getContext("2d");x.fillStyle="#fff";x.fillRect(0,0,n,n);x.fillStyle="#000";
+  rows.forEach((row,j)=>[...row].forEach((m,i)=>m==="1"&&x.fillRect((i+4)*4,(j+4)*4,4,4)));$("qr").hidden=false}
 $("pair").onclick=async()=>{
   $("renewed").textContent="";
   if(!$("pairbox").hidden){hidePair();return}
