@@ -99,11 +99,12 @@ async function open(url) {
       player = new shaka.Player();
       await player.attach(video);
       player.configure({
-        streaming: { bufferingGoal: 120, bufferBehind: 120, rebufferingGoal: 1 },
+        streaming: { rebufferingGoal: 1 },
         // Auf schwachen Rechnern lieber den Codec, den die Hardware kann
         preferredDecodingAttributes: ['smooth', 'powerEfficient'],
         abr: { defaultBandwidthEstimate: 2e7 },
       });
+      buffer();
       player.addEventListener('error', e => $('err').textContent = 'Wiedergabe: Fehler ' + e.detail.code);
       player.addEventListener('adaptation', info); player.addEventListener('variantchanged', info);
     }
@@ -153,6 +154,21 @@ function choose() {
   player.configure('abr.enabled', !h);
   const t = h && player.getVariantTracks().find(t => t.height === h);
   if (t && !t.active) player.selectVariantTrack(t, true, 2);
+}
+
+// Voll wird der Speicher des Browsers trotzdem irgendwann, dann hört Shaka von selbst auf
+function buffer() {
+  const min = Number($('buffer').value);
+  player.configure('streaming.bufferingGoal', min * 60);
+  player.configure('streaming.bufferBehind', min > 5 ? 60 : 120);
+}
+
+function ahead() {
+  if (!current) return;
+  const b = video.buffered, t = video.currentTime;
+  let end = t;
+  for (let i = 0; i < b.length; i++) if (b.start(i) <= t + 0.1 && b.end(i) > t) end = b.end(i);
+  $('ahead').textContent = clock(end - t) + ' vorausgeladen';
 }
 
 function info() {
@@ -205,6 +221,9 @@ $('unfollow').onclick = async () => {
 };
 $('open').onsubmit = e => { e.preventDefault(); open($('url').value); };
 $('quality').onchange = () => { localStorage.quality = $('quality').value; choose(); };
+if ([...$('buffer').options].some(o => o.value === localStorage.buffer)) $('buffer').value = localStorage.buffer;
+$('buffer').onchange = () => { localStorage.buffer = $('buffer').value; if (player) buffer(); };
+setInterval(ahead, 1000);
 $('speed').onchange = () => video.playbackRate = Number($('speed').value);
 $('logout').onclick = async () => { save(); current = null; await api('logout', {}).catch(() => {}); if (player) await player.unload(); $('player').hidden = true; show(false); };
 $('login').onsubmit = async e => {

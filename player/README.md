@@ -21,6 +21,7 @@ ssh -N -L 8082:localhost:8082 benutzer@server
 ## Gut zu wissen
 
 - Tasten: Leertaste/K Pause, Pfeile 5 s, J/L 10 s, F Vollbild, M stumm.
+- „Vorausladen“ bestimmt, wie viel der Browser im RAM vorhält. Firefox hört bei etwa 100 MB auf; mehr erlaubt `media.mediasource.eviction_threshold.video` in `about:config` (in Byte).
 - Alles läuft durch den Server: 1080p braucht grob 2 bis 5 Mbit/s, 4K auch 10 bis 20.
 - Geht ein Video plötzlich nicht mehr, hat meist YouTube etwas geändert. Das Image wird jede Woche mit dem neuesten
   yt-dlp gebaut: `docker compose pull && docker compose up -d`.
