@@ -1598,7 +1598,7 @@ impl HyperApp {
                 .min_w(px(240.))
                 .gap_3()
                 .text_sm()
-                .child("Mit der Kamera des Handys scannen. Den Link dann in der App einfügen.")
+                .child("In FerroDL scannen: Einstellungen → Sync mit Hyperbolic → „QR-Code scannen“.")
                 .child(div().text_color(muted).child("Der Code enthält den Zugangsschlüssel. Zeig ihn nur deinen eigenen Geräten."))
                 .when(local, |d| d.child(div().text_color(cx.theme().danger).child("Die Adresse gilt nur auf diesem PC. Trag für andere Geräte die Adresse im Heimnetz ein.")))
                 .child(h_flex().child(Button::new("pair-copy").icon(IconName::Copy).label("Link kopieren").on_click(cx.listener(move |this, _, _, cx| {
@@ -3991,7 +3991,7 @@ impl HyperApp {
                 .gap_8()
                 .child(ytdlp)
                 .child(speed)
-                .child(div().text_xs().text_color(muted).child(format!("Hyperbolic {}  ·  Einstellungen: {}", env!("CARGO_PKG_VERSION"), Config::path().display()))),
+                .child(div().text_xs().text_color(muted).child(format!("Hyperbolic {}  ·  Einstellungen: {}", version(), Config::path().display()))),
         };
         v_flex()
             .size_full()
@@ -4204,6 +4204,12 @@ impl Render for HyperApp {
                     .children(self.render_now(cx)),
             )
     }
+}
+
+/// Version und, bei Releases, der Stand des Quelltexts
+pub fn version() -> String {
+    let build = option_env!("GITHUB_SHA").and_then(|s| s.get(..7)).map(|s| format!(" ({s})")).unwrap_or_default();
+    format!("{}{build}", env!("CARGO_PKG_VERSION"))
 }
 
 fn main() {

@@ -382,7 +382,7 @@ impl Sync {
         Request {
             device: self.device.clone(),
             name: self.name.clone(),
-            app: concat!("Hyperbolic ", env!("CARGO_PKG_VERSION")).into(),
+            app: format!("Hyperbolic {}", crate::version()),
             since: self.since,
             changes: changes.into_iter().take(BATCH).collect(),
             url: self.url.clone(),

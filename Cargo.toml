@@ -1,6 +1,6 @@
 [package]
 name = "hyperbolic"
-version = "0.13.3"
+version = "0.13.4"
 edition = "2024"
 description = "Schlanker yt-dlp-Frontend (Parabolic-ähnlich) in Rust/GPUI"
 license = "MIT"
