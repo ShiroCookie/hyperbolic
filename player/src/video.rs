@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Semaphore;
 
 /// So viele aufgelöste Videos bleiben im Speicher (je wenige KB)
@@ -162,13 +162,19 @@ impl Videos {
         Ok(v)
     }
 
-    async fn build(&self, id: &str, json: Value, segments: Vec<(f64, f64, String)>) -> Result<Video, String> {
+    async fn build(&self, id: &str, mut json: Value, segments: Vec<(f64, f64, String)>) -> Result<Video, String> {
         if json["live_status"] == "is_upcoming" {
             return Err("Der Livestream hat noch nicht angefangen".into());
         }
         let text = |k: &str| json[k].as_str().unwrap_or_default().to_string();
         let agent = json["formats"].as_array().and_then(|f| f.iter().find_map(|f| f["http_headers"]["User-Agent"].as_str())).unwrap_or("Mozilla/5.0").to_string();
         let mut video = Video { id: id.into(), title: json["title"].as_str().unwrap_or(id).into(), duration: 0.0, segments, agent, tracks: vec![], live: vec![], channel: text("channel"), channel_id: text("channel_id"), subtitles: subtitles(&json), chapters: chapters(&json), at: Instant::now() };
+        prefer_ready(&mut json, SystemTime::now());
+        let pause = wait(&json, SystemTime::now());
+        if !pause.is_zero() {
+            println!("YouTube gibt das Video erst in {:.0} s frei (Länge der Werbung)", pause.as_secs_f32());
+            tokio::time::sleep(pause).await;
+        }
         if json["live_status"] == "is_live" {
             video.live = live(&json);
             // yt-dlp hängt bei Livestreams die Uhrzeit an den Titel
@@ -182,9 +188,19 @@ impl Videos {
         let picked = pick(&json);
         let asked = picked.len();
         for (i, t) in picked.into_iter().enumerate() {
-            let request = self.client.get(t.url.clone()).header(header::USER_AGENT, &video.agent).header(header::RANGE, "bytes=0-65535").timeout(Duration::from_secs(20));
+            let request = || self.client.get(t.url.clone()).header(header::USER_AGENT, &video.agent).header(header::RANGE, "bytes=0-65535").timeout(Duration::from_secs(20));
+            let requests = [request(), request(), request()];
             probes.spawn(async move {
-                let bytes = request.send().await.map_err(|e| if e.is_timeout() { "keine Antwort" } else { "keine Verbindung" }.to_string())?;
+                let mut answer = Err("keine Antwort".to_string());
+                for (n, r) in requests.into_iter().enumerate() {
+                    // 403 heißt oft nur: noch nicht freigegeben
+                    tokio::time::sleep(Duration::from_secs(2 * n as u64)).await;
+                    answer = r.send().await.map_err(|e| if e.is_timeout() { "keine Antwort" } else { "keine Verbindung" }.to_string());
+                    if !matches!(&answer, Ok(a) if a.status() == StatusCode::FORBIDDEN) {
+                        break;
+                    }
+                }
+                let bytes = answer?;
                 // Ohne Antwort auf den Bereich käme die ganze Datei
                 if bytes.status() != StatusCode::PARTIAL_CONTENT {
                     return Err(format!("Antwort {}", bytes.status().as_u16()));
@@ -417,6 +433,28 @@ fn pick(json: &Value) -> Vec<Track> {
     out.into_iter().map(|(_, (_, t))| t).chain(audio.map(|(_, t)| t)).collect()
 }
 
+/// YouTube gibt frische Adressen erst frei, wenn die Werbung davor vorbei wäre, vorher kommt 403. yt-dlp nennt den Zeitpunkt.
+fn wait(json: &Value, now: SystemTime) -> Duration {
+    let from = json["formats"].as_array().into_iter().flatten().filter_map(|f| f["available_at"].as_f64()).fold(0.0, f64::max);
+    let now = now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+    Duration::from_secs_f64((from - now).clamp(0.0, 60.0))
+}
+
+/// Was noch gesperrt ist, weglassen, wenn es dasselbe auch sofort gibt
+fn prefer_ready(json: &mut Value, now: SystemTime) {
+    let Some(all) = json["formats"].as_array() else { return };
+    let ready: Vec<Value> = all.iter().filter(|f| wait(&serde_json::json!({ "formats": [f] }), now).is_zero()).cloned().collect();
+    let ready = serde_json::json!({ "formats": ready });
+    let best = |j: &Value| {
+        let t = pick(j);
+        t.iter().any(|t| t.video.is_none()).then(|| t.iter().filter_map(|t| Some(t.video?.1)).max()).flatten()
+    };
+    let same = if json["live_status"] == "is_live" { !live(&ready).is_empty() } else { best(&ready).is_some() && best(&ready) >= best(json) };
+    if same {
+        json["formats"] = ready["formats"].clone();
+    }
+}
+
 /// Warum es nicht geht, in einem Satz
 fn nothing(json: &Value, asked: usize, refused: &[String]) -> String {
     let mut kinds: Vec<_> = json["formats"].as_array().into_iter().flatten().filter(|f| f["vcodec"] != "none" || f["acodec"] != "none")
@@ -604,6 +642,24 @@ mod tests {
             ("@", None), ("@a b", None), ("@..", None), ("https://evil.de/@x", None), ("--exec", None), ("https://www.youtube.com/feed/subscriptions", None)] {
             assert_eq!(channel_path(i).as_deref(), o, "{i}");
         }
+    }
+
+    #[test]
+    fn waits_until_available() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        let w = |a: Value| wait(&json!({ "formats": a }), now).as_secs();
+        assert_eq!(w(json!([{ "available_at": 1003 }, { "available_at": 1006 }, {}, { "available_at": null }])), 6);
+        assert_eq!((w(json!([{ "available_at": 990 }])), w(json!([])), w(json!([{ "available_at": 9e9 }]))), (0, 0, 60));
+        let f = |id: &str, height: u64, at: u64| json!({ "format_id": id, "url": "https://rr1.googlevideo.com/v", "protocol": "https", "ext": if height > 0 { "mp4" } else { "m4a" },
+            "vcodec": if height > 0 { "avc1.4d401f" } else { "none" }, "acodec": if height > 0 { "none" } else { "mp4a.40.2" }, "height": height, "width": height, "available_at": at });
+        let left = |formats: Value| {
+            let mut j = json!({ "formats": formats });
+            prefer_ready(&mut j, now);
+            wait(&j, now).as_secs()
+        };
+        assert_eq!(left(json!([f("1", 720, 1009), f("2", 720, 0), f("3", 0, 0)])), 0, "gleich gut und sofort da");
+        assert_eq!(left(json!([f("1", 1080, 1009), f("2", 720, 0), f("3", 0, 0)])), 9, "bessere Qualität ist das Warten wert");
+        assert_eq!(left(json!([f("1", 720, 1009), f("2", 720, 0), f("3", 0, 1009)])), 9, "Ton fehlt sonst");
     }
 
     #[test]
