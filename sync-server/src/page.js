@@ -11,7 +11,7 @@ const date=t=>new Date(t*1e3).toLocaleString("de",{day:"2-digit",month:"2-digit"
 const ago=t=>{const m=Math.round((Date.now()/1e3-t)/60);return m<1?"gerade eben":m<60?`vor ${m} Min.`:m<1440?`vor ${Math.round(m/60)} Std.`:`vor ${Math.round(m/1440)} Tag(en)`};
 const link=(title,url)=>{if(!/^https?:\/\//.test(url||""))return el("span",title||"Ohne Titel");const a=el("a",title||url);a.href=url;a.target="_blank";a.rel="noreferrer noopener";return a};
 const list=(id,items,make,empty)=>$(id).replaceChildren(...(items.length?items.map(make):[el("li",empty,"muted")]));
-const api=(path,method="GET")=>fetch(path,{method,headers:{Authorization:"Bearer "+key}});
+const api=(path,method="GET",body)=>fetch(path,{method,body,headers:{Authorization:"Bearer "+key}});
 function show(on){$("app").hidden=!on;$("login").hidden=on;if(!on)$("key").focus()}
 function draw(o){
   const tile=(k,v,h,c)=>{const d=el("div",null,"card "+(c||""));d.append(el("div",k,"k"),el("div",v,"v"),el("small",h));return d};
@@ -30,7 +30,7 @@ function draw(o){
   list("recent",o.recent,v=>{const l=el("li"),a=el("div");a.append(link(v.title,v.url),el("div",[v.what,v.device,v.saved?dur(v.saved)+" gespart":""].filter(Boolean).join(" · "),"muted"));l.append(a,el("span",date(v.at),"muted"));return l},"Noch keine Videos.");
   $("state").textContent=`Server ${o.version} · Datenbank ${size(o.db_bytes)}`;
 }
-function signedOut(){key="";localStorage.removeItem("session");clearTimeout(timer);$("pairbox").hidden=true;$("link").value="";show(false)}
+function signedOut(){key="";localStorage.removeItem("session");clearTimeout(timer);hidePair();show(false)}
 async function load(){
   clearTimeout(timer);
   if(!key)return show(false);
@@ -53,14 +53,22 @@ $("login").onsubmit=async e=>{
 };
 $("logout").onclick=()=>{api("/api/logout","POST").catch(()=>{});signedOut()};
 // ":8080" = gleicher Rechner, Sync-Port; sonst die öffentliche Adresse
-function drawKey(o){$("link").value=(o.url[0]===":"?"http://"+location.hostname+o.url:o.url)+"/#key="+encodeURIComponent(o.key);$("renewbox").hidden=o.fixed;$("pairbox").hidden=false}
+function hidePair(){$("pairbox").hidden=true;$("link").value=$("plain").value=""}
+function drawKeys(keys){list("keys",keys,k=>{const l=el("li"),a=el("div",k.name),b=el("button","Sperren");a.append(el("div",[k.limited?"eingeschränkt":"voller Zugriff",k.seen?"zuletzt "+ago(k.seen):"noch nie benutzt"].join(" · "),"muted"));b.onclick=async()=>{if(!confirm(`„${k.name}“ sperren? Das Gerät kann dann nicht mehr abgleichen.`))return;const r=await api("/api/keys?id="+k.id,"DELETE");if(r.status===401)return signedOut();if(r.ok)drawKeys(await r.json())};l.append(a,b);return l},"Noch keine, alle Geräte benutzen den Hauptschlüssel.")}
+$("newkey").onsubmit=async e=>{
+  e.preventDefault();const r=await api("/api/keys","POST",JSON.stringify({name:$("keyname").value,limited:$("limited").checked}));
+  if(r.status===401)return signedOut();const o=await r.json();if(o.error){$("renewed").textContent=o.error;return}
+  const name=$("keyname").value;$("keyname").value="";$("limited").checked=false;drawKey({...o,fixed:$("renewbox").hidden});drawKeys(o.keys);$("shown").textContent=`Schlüssel für „${name}“, jetzt kopieren:`;$("link").select();
+};
+function drawKey(o){$("shown").textContent="Hauptschlüssel";$("plain").value=o.key;$("link").value=(o.url[0]===":"?"http://"+location.hostname+o.url:o.url)+"/#key="+encodeURIComponent(o.key);$("renewbox").hidden=o.fixed;$("pairbox").hidden=false}
 $("pair").onclick=async()=>{
   $("renewed").textContent="";
-  if(!$("pairbox").hidden){$("pairbox").hidden=true;$("link").value="";return}
+  if(!$("pairbox").hidden){hidePair();return}
   const r=await api("/api/key");if(r.status===401)return signedOut();if(r.ok)drawKey(await r.json());
+  const k=await api("/api/keys");if(k.ok)drawKeys(await k.json());
 };
 $("renew").onclick=async()=>{
-  if(!confirm("Alle Geräte müssen danach neu gekoppelt werden. Neuen Schlüssel erzeugen?"))return;
+  if(!confirm("Alle Geräte mit dem Hauptschlüssel müssen danach neu gekoppelt werden. Neuen Schlüssel erzeugen?"))return;
   const r=await api("/api/key","POST");if(r.status===401)return signedOut();
   if(r.ok)drawKey(await r.json());$("renewed").textContent=r.ok?"Neuer Schlüssel gilt ab sofort.":"Hat nicht geklappt.";
 };

@@ -224,6 +224,11 @@ impl Sync {
             };
             let r = self.client.post(format!("{url}/api/sync")).bearer_auth(key).body(request.to_string()).send().await.map_err(|_| "Sync-Server nicht erreichbar (oder Schlüssel falsch, wenn er still ist)")?;
             if !r.status().is_success() {
+                if r.status() == 403 {
+                    // Eingeschränkter Schlüssel; der Server sagt, was nicht geht
+                    let why = r.bytes().await.ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).and_then(|v| Some(v["error"].as_str()?.to_string()));
+                    return Err(why.unwrap_or("Der Schlüssel darf das nicht".into()));
+                }
                 return Err(if r.status() == 401 { "Der Zugangsschlüssel stimmt nicht".into() } else { format!("Sync-Server antwortet mit {}", r.status()) });
             }
             let reply: Value = r.bytes().await.ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or("Sync-Server antwortet unverständlich")?;

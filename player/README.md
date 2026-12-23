@@ -20,7 +20,9 @@ ssh -N -L 8082:localhost:8082 benutzer@server
 
 ## Gut zu wissen
 
-- Tasten: Leertaste/K Pause, Pfeile 5 s, J/L 10 s, F Vollbild, M stumm.
+- Tasten: Leertaste/K Pause, Pfeile 5 s, J/L 10 s, N nächstes, T Kinomodus, F Vollbild, M stumm.
+- SponsorBlock: im Player ganz oder je Kategorie schaltbar, jeder Browser merkt es sich. `SPONSORBLOCK` ist nur die Voreinstellung. Auf der Leiste unter dem Video ist Grün, was übersprungen wird, und Gelb, was nur markiert ist.
+- Die Anmeldung endet nach 12 Stunden ohne Bedienung, spätestens nach einer Woche. „Überall abmelden“ beendet alle.
 - „Vorausladen“ bestimmt, wie viel der Browser im RAM vorhält. Firefox hört bei etwa 100 MB auf; mehr erlaubt `media.mediasource.eviction_threshold.video` in `about:config` (in Byte).
 - Alles läuft durch den Server: 1080p braucht grob 2 bis 5 Mbit/s, 4K auch 10 bis 20.
 - Geht ein Video plötzlich nicht mehr, hat meist YouTube etwas geändert. Das Image wird jede Woche mit dem neuesten
@@ -31,4 +33,7 @@ ssh -N -L 8082:localhost:8082 benutzer@server
 - Geschaute Zeit, Datenmenge und Übersprungenes zählen als Stream in der Statistik des Sync-Servers mit, Livestreams nicht.
 - Geht nicht: Videos mit Anmeldung (Altersbeschränkung, Mitglieder).
 - `PLAYER_PASSWORD` und `SYNC_KEY` gehen auch als Datei: `PLAYER_PASSWORD_FILE`, `SYNC_KEY_FILE`.
-- Der Container hat den Zugangsschlüssel zum Sync-Server, kann dort also alles lesen und ändern. yt-dlp bekommt ihn nicht übergeben.
+- `SYNC_KEY`: am besten ein eigener, *eingeschränkter* Schlüssel (Webseite des Sync-Servers ab 0.3, *App koppeln*). Er lässt sich einzeln sperren
+  und kann die Statistik anderer Geräte weder sehen noch ändern. yt-dlp hat auf Schlüssel und Passwort keinen Zugriff.
+- Nur über SSH-Tunnel? Dann in der `compose.yaml` den Port auf `127.0.0.1:8082:8082` binden und dem Rechner einen SSH-Schlüssel geben, der nur
+  den Tunnel darf (`~/.ssh/authorized_keys`): `restrict,port-forwarding,permitopen="localhost:8082" ssh-ed25519 …`

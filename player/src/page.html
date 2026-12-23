@@ -21,6 +21,12 @@ button.main{background:#6a48f2;border-color:#6a48f2;color:#fff}
 #box{position:relative;background:#000;border-radius:12px;overflow:hidden;margin-bottom:12px}
 video{display:block;width:100%;max-height:78vh;aspect-ratio:16/9;background:#000}
 #toast{position:absolute;top:14px;left:14px;background:#000c;color:#fff;border-radius:8px;padding:6px 12px;pointer-events:none}
+#upnext{position:absolute;right:14px;bottom:70px;background:#000d;color:#fff;border-radius:10px;padding:10px 14px;max-width:80%}#upnext button{color:#fff;background:#fff2;border-color:#fff5;margin-left:6px}
+#line{position:relative;height:12px;margin:-4px 0 12px;background:var(--line);border-radius:4px;overflow:hidden;cursor:pointer}#line i{position:absolute;top:0;bottom:0}
+#line .ch{border-left:2px solid var(--bg)}#line .sb{background:#d9a400;opacity:.45}#line .sb.on{background:#00a550;opacity:1}#line .pos{width:3px;background:var(--bar);z-index:1}
+main.wide{max-width:none}main.wide video{max-height:88vh}
+.tools{margin-top:10px}#chapter{max-width:min(100%,420px)}
+#sb{position:relative}#sb summary{cursor:pointer;border:1px solid var(--line);border-radius:8px;padding:8px 13px;background:var(--card)}#sb>div{position:absolute;z-index:2;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 16px;margin-top:6px;min-width:230px}#cats{margin-top:6px}#sb label{display:block;padding:3px 0}
 #title{flex:1;min-width:200px;overflow-wrap:anywhere}
 #bar{margin:18px 0 12px}#bar button[aria-pressed=true]{background:#6a48f2;border-color:#6a48f2;color:#fff}#bar span{flex:1}
 #add{margin-bottom:14px}
@@ -45,13 +51,16 @@ progress{display:block;width:100%;height:4px;accent-color:var(--bar)}
 </form>
 <div id="app" hidden>
   <form id="open" class="row">
-    <input id="url" aria-label="YouTube-Link" placeholder="YouTube-Link einfügen" autocomplete="off" required>
-    <button class="main">Abspielen</button>
+    <input id="url" aria-label="Suche oder YouTube-Link" placeholder="Suchen oder YouTube-Link einfügen" autocomplete="off" required>
+    <button class="main">Los</button>
     <button type="button" id="logout">Abmelden</button>
+    <button type="button" id="logoutall" title="Auch auf allen anderen Rechnern">Überall abmelden</button>
   </form>
   <p id="err" class="err" role="status"></p>
   <section id="player" hidden>
-    <div id="box"><video id="video" controls></video><div id="toast" role="status" hidden></div></div>
+    <div id="box"><video id="video" controls></video><div id="toast" role="status" hidden></div>
+      <div id="upnext" hidden><span></span> <button type="button" id="now">Jetzt</button> <button type="button" id="stay">Abbrechen</button></div></div>
+    <div id="line" aria-hidden="true"></div>
     <div class="row">
       <h1 id="title"></h1>
       <button type="button" id="follow" hidden></button>
@@ -60,12 +69,21 @@ progress{display:block;width:100%;height:4px;accent-color:var(--bar)}
       <label class="muted">Vorausladen <select id="buffer"><option value="2">2 min</option><option value="5">5 min</option><option value="10">10 min</option><option value="20">20 min</option><option value="60">so viel wie geht</option></select></label>
       <label class="muted">Tempo <select id="speed"><option>0.75</option><option selected>1</option><option>1.25</option><option>1.5</option><option>1.75</option><option>2</option></select></label>
     </div>
+    <div class="row tools">
+      <select id="chapter" aria-label="Kapitel" hidden></select>
+      <button type="button" id="next">Nächstes ▸</button>
+      <label class="muted"><input type="checkbox" id="auto"> automatisch weiter</label>
+      <button type="button" id="wide">Kinomodus</button>
+      <button type="button" id="pip" hidden>Bild-in-Bild</button>
+      <details id="sb"><summary>SponsorBlock</summary><div><label><input type="checkbox" id="sbon"> <b>Überspringen</b></label><div id="cats"></div></div></details>
+    </div>
     <p class="row muted"><span id="info"></span><span id="ahead"></span></p>
   </section>
   <div id="bar" class="row">
     <button type="button" data-tab="new">Neu</button>
     <button type="button" data-tab="started">Weiterschauen</button>
     <button type="button" data-tab="later">Später ansehen</button>
+    <button type="button" data-tab="found" hidden>Suche</button>
     <span></span>
     <select id="channel" aria-label="Kanal"></select>
     <button type="button" id="unfollow" hidden>Abo beenden</button>

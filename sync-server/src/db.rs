@@ -10,6 +10,18 @@ const PAGE: i64 = 5000;
 
 pub struct Db(pub Connection);
 
+/// Eigener Schlüssel eines Geräts. Alle Schlüssel öffnen denselben Datenbestand.
+#[derive(Clone)]
+pub struct DeviceKey {
+    pub id: i64,
+    pub name: String,
+    pub hash: String,
+    pub limited: bool,
+    pub device: Option<String>,
+    pub created: i64,
+    pub seen: Option<i64>,
+}
+
 fn record(r: &Row) -> Result<(i64, Value)> {
     let data: Option<String> = r.get(4)?;
     let data = data.and_then(|d| serde_json::from_str(&d).ok()).unwrap_or(Value::Null);
@@ -41,6 +53,12 @@ impl Db {
              ) WITHOUT ROWID;
              CREATE UNIQUE INDEX IF NOT EXISTS records_seq ON records (seq);
              CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, app TEXT NOT NULL, seen INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS keys (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+                 hash TEXT NOT NULL UNIQUE, -- SHA-256, der Schlüssel selbst wird nicht gespeichert
+                 limited INTEGER NOT NULL,
+                 device TEXT,               -- eingeschränkte Schlüssel gelten nur für das erste Gerät, das sie benutzt
+                 created INTEGER NOT NULL, seen INTEGER);
              CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
         Ok(Self(c))
@@ -57,6 +75,28 @@ impl Db {
         let bytes = if name == "password" { 16 } else { 32 };
         self.0.execute("INSERT OR IGNORE INTO meta VALUES (?1, lower(hex(randomblob(?2))))", params![name, bytes])?;
         self.0.query_row("SELECT value FROM meta WHERE name = ?1", [name], |r| r.get(0))
+    }
+
+    pub fn keys(&self) -> Result<Vec<DeviceKey>> {
+        self.0.prepare("SELECT id, name, hash, limited, device, created, seen FROM keys ORDER BY id")?
+            .query_map([], |r| Ok(DeviceKey { id: r.get(0)?, name: r.get(1)?, hash: r.get(2)?, limited: r.get(3)?, device: r.get(4)?, created: r.get(5)?, seen: r.get(6)? }))?.collect()
+    }
+
+    pub fn add_key(&self, name: &str, hash: &str, limited: bool, now: i64) -> Result<()> {
+        self.0.execute("INSERT INTO keys (name, hash, limited, created) VALUES (?1, ?2, ?3, ?4)", params![name, hash, limited, now]).map(drop)
+    }
+
+    pub fn remove_key(&self, id: i64) -> Result<bool> {
+        self.0.execute("DELETE FROM keys WHERE id = ?1", [id]).map(|n| n > 0)
+    }
+
+    pub fn use_key(&self, id: i64, device: &str, now: i64) -> Result<()> {
+        self.0.execute("UPDATE keys SET device = coalesce(device, ?2), seen = ?3 WHERE id = ?1", params![id, device, now]).map(drop)
+    }
+
+    /// Von welchem Gerät stammt ein Eintrag?
+    pub fn owner(&self, kind: &str, key: &str) -> Result<Option<String>> {
+        self.0.query_row("SELECT device FROM records WHERE kind = ?1 AND key = ?2", params![kind, key], |r| r.get(0)).optional()
     }
 
     pub fn has(&self, name: &str) -> Result<bool> {

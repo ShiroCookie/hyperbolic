@@ -13,6 +13,6 @@ COPY --from=build --chown=1000:1000 /data /data
 USER 1000:1000
 ENV DATA_DIR=/data
 VOLUME /data
-EXPOSE 8080
+EXPOSE 8080 8081
 HEALTHCHECK --interval=60s --timeout=5s CMD ["/hyperbolic-sync", "--health"]
 ENTRYPOINT ["/hyperbolic-sync"]

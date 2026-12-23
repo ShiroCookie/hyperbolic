@@ -13,6 +13,7 @@ use tokio::sync::Semaphore;
 const KEEP: usize = 32;
 /// Die Adressen von YouTube gelten rund sechs Stunden
 const MAX_AGE: Duration = Duration::from_secs(4 * 3600);
+pub const CATEGORIES: [&str; 9] = ["sponsor", "selfpromo", "interaction", "intro", "outro", "preview", "hook", "music_offtopic", "filler"];
 const EXTRACT_TIME: Duration = Duration::from_secs(90);
 
 /// Livestream: eine HLS-Playlist je Qualität
@@ -53,12 +54,15 @@ pub struct Video {
     pub channel: String,
     pub channel_id: String,
     pub subtitles: Vec<Subtitle>,
+    /// (Anfang, Titel)
+    pub chapters: Vec<(f64, String)>,
     at: Instant,
 }
 
 pub struct Videos {
     client: Client,
-    categories: Vec<String>,
+    /// Voreinstellung, was übersprungen wird; geholt wird immer alles
+    pub categories: Vec<String>,
     known: Mutex<HashMap<String, Arc<Video>>>,
     extracting: Semaphore,
     /// Durchgereichte Bytes je Video, für die Statistik
@@ -100,10 +104,6 @@ impl Videos {
         Self { client, categories, known: Default::default(), extracting: Semaphore::new(2), bytes: Default::default() }
     }
 
-    pub fn sponsorblock_on(&self) -> bool {
-        !self.categories.is_empty()
-    }
-
     fn cached(&self, id: &str) -> Option<Arc<Video>> {
         self.known.lock().unwrap_or_else(|e| e.into_inner()).get(id).filter(|v| v.at.elapsed() < MAX_AGE).cloned()
     }
@@ -140,7 +140,7 @@ impl Videos {
         }
         let text = |k: &str| json[k].as_str().unwrap_or_default().to_string();
         let agent = json["formats"].as_array().and_then(|f| f.iter().find_map(|f| f["http_headers"]["User-Agent"].as_str())).unwrap_or("Mozilla/5.0").to_string();
-        let mut video = Video { id: id.into(), title: json["title"].as_str().unwrap_or(id).into(), duration: 0.0, segments, agent, tracks: vec![], live: vec![], channel: text("channel"), channel_id: text("channel_id"), subtitles: subtitles(&json), at: Instant::now() };
+        let mut video = Video { id: id.into(), title: json["title"].as_str().unwrap_or(id).into(), duration: 0.0, segments, agent, tracks: vec![], live: vec![], channel: text("channel"), channel_id: text("channel_id"), subtitles: subtitles(&json), chapters: chapters(&json), at: Instant::now() };
         if json["live_status"] == "is_live" {
             video.live = live(&json);
             // yt-dlp hängt bei Livestreams die Uhrzeit an den Titel
@@ -173,14 +173,27 @@ impl Videos {
 
     /// Fragt nur mit den ersten vier Zeichen des Hashs, SponsorBlock erfährt das Video also nicht
     async fn sponsorblock(&self, id: &str) -> Vec<(f64, f64, String)> {
-        if self.categories.is_empty() {
-            return vec![];
-        }
         let hash = format!("{:x}", Sha256::digest(id));
         let Ok(mut url) = Url::parse(&format!("https://sponsor.ajay.app/api/skipSegments/{}", &hash[..4])) else { return vec![] };
-        url.query_pairs_mut().append_pair("categories", &serde_json::json!(self.categories).to_string()).append_pair("actionTypes", r#"["skip"]"#);
+        url.query_pairs_mut().append_pair("categories", &serde_json::json!(CATEGORIES).to_string()).append_pair("actionTypes", r#"["skip"]"#);
         let json = async { self.client.get(url).timeout(Duration::from_secs(5)).send().await.ok()?.error_for_status().ok()?.bytes().await.ok() }.await;
         json.and_then(|b| serde_json::from_slice(&b).ok()).map(|j| segments(&j, id)).unwrap_or_default()
+    }
+
+    /// Suche bei YouTube, im selben Format wie die Kacheln
+    pub async fn search(&self, query: &str) -> Result<Vec<Value>, String> {
+        let query: String = query.chars().map(|c| if c.is_control() { ' ' } else { c }).take(120).collect();
+        let _turn = self.extracting.acquire().await.map_err(|e| e.to_string())?;
+        let j = ytdlp("Suche", &["--flat-playlist"], &format!("ytsearch24:{}", query.trim())).await?;
+        Ok(j["entries"].as_array().into_iter().flatten().filter_map(|e| {
+            let id = youtube_id(e["id"].as_str()?)?;
+            Some(serde_json::json!({ "id": id, "title": e["title"], "channel": e["channel"], "duration": e["duration"], "live": e["live_status"] == "is_live" }))
+        }).collect())
+    }
+
+    pub async fn channel(&self, input: &str) -> Result<(String, String, String), String> {
+        let _turn = self.extracting.acquire().await.map_err(|e| e.to_string())?;
+        channel(input).await
     }
 
     fn count(&self, id: &str, r: &reqwest::Response) {
@@ -263,7 +276,7 @@ async fn extract(id: &str) -> Result<Value, String> {
 }
 
 /// Kanal zu einem Link: (Kanal-ID, Name, Link)
-pub async fn channel(input: &str) -> Result<(String, String, String), String> {
+async fn channel(input: &str) -> Result<(String, String, String), String> {
     if let Some(id) = youtube_id(input) {
         let j = extract(&id).await?;
         let (c, name) = (j["channel_id"].as_str().and_then(crate::feeds::channel_id).ok_or("Kein Kanal gefunden")?, j["channel"].as_str().unwrap_or("Kanal"));
@@ -353,6 +366,10 @@ fn pick(json: &Value) -> Vec<Track> {
     let mut out: Vec<_> = best.into_iter().collect();
     out.sort_by_key(|(slot, _)| *slot);
     out.into_iter().map(|(_, (_, t))| t).chain(audio.map(|(_, t)| t)).collect()
+}
+
+fn chapters(json: &Value) -> Vec<(f64, String)> {
+    json["chapters"].as_array().into_iter().flatten().filter_map(|c| Some((c["start_time"].as_f64()?, c["title"].as_str()?.to_string()))).take(200).collect()
 }
 
 fn live(json: &Value) -> Vec<Live> {

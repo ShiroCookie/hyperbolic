@@ -35,6 +35,10 @@ fn main() {
         std::process::exit(if healthy(port) { 0 } else { 1 });
     }
     unsafe {
+        // yt-dlp läuft als derselbe Benutzer: Es soll Passwort und Schlüssel nicht über /proc lesen können
+        if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
+            fail("prctl", &std::io::Error::last_os_error());
+        }
         libc::signal(libc::SIGTERM, stop as extern "C" fn(libc::c_int) as libc::sighandler_t);
         libc::signal(libc::SIGINT, stop as extern "C" fn(libc::c_int) as libc::sighandler_t);
     }

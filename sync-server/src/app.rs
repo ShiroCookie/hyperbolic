@@ -1,10 +1,11 @@
 //! Was auf welchem Port geht. Sync-Port: nur Abgleich, mit dem Zugangsschlüssel der Geräte.
 //! Web-Port: Statistik und Verwaltung, mit eigenem Passwort. Keines öffnet die andere Seite.
 
-use crate::{db::Db, overview};
+use crate::{db::{Db, DeviceKey}, overview};
 use hyper::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Mutex, MutexGuard, RwLock};
@@ -22,6 +23,11 @@ const SESSION: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// Falsche Schlüssel höchstens so oft melden, sonst füllt ein Angriff das Protokoll
 const LOG_EVERY: Duration = Duration::from_secs(60);
+
+/// So viele eigene Schlüssel höchstens
+const MAX_KEYS: usize = 50;
+/// Was ein eingeschränkter Schlüssel lesen und schreiben darf
+const LIMITED: [&str; 4] = ["video", "later", "sub", "stream"];
 
 pub const HTML: &str = "text/html; charset=utf-8";
 const JSON: &str = "application/json";
@@ -73,6 +79,8 @@ pub struct App {
     /// Zugangsschlüssel der Geräte
     key: RwLock<String>,
     key_fixed: bool,
+    /// Zusätzliche Schlüssel einzelner Geräte, nach Hash. Im Speicher, damit falsche Schlüssel die Datenbank nicht beschäftigen.
+    device_keys: RwLock<HashMap<String, DeviceKey>>,
     /// Aus der Umgebung; sonst gilt das erzeugte aus der Datenbank
     password: Option<String>,
     /// Öffentliche Adresse des Sync-Ports oder ":Port"
@@ -119,6 +127,11 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && std::hint::black_box(a.bytes().zip(b.bytes()).fold(0, |x, (a, b)| x | (a ^ b))) == 0
 }
 
+/// Die Schlüssel sind 256 Bit Zufall, ein einfacher Hash reicht also
+fn hash(key: &str) -> String {
+    format!("{:x}", Sha256::digest(key))
+}
+
 /// Ein abgestürzter Aufruf soll nicht alle weiteren mitreißen; SQLite macht Halbfertiges rückgängig
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -126,17 +139,69 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl App {
     pub fn new(db: Db, key: String, key_fixed: bool, password: Option<String>, sync_url: String, web_url: String) -> Self {
-        Self { db: Mutex::new(db), key: RwLock::new(key), key_fixed, password, sync_url, web_url, sessions: Default::default(), tries: Default::default(), wrong_keys: Default::default() }
+        let keys = db.keys().unwrap_or_else(|e| { eprintln!("Geräteschlüssel nicht lesbar: {e}"); vec![] });
+        let device_keys = RwLock::new(keys.into_iter().map(|k| (k.hash.clone(), k)).collect());
+        Self { device_keys, db: Mutex::new(db), key: RwLock::new(key), key_fixed, password, sync_url, web_url, sessions: Default::default(), tries: Default::default(), wrong_keys: Default::default() }
     }
 
     fn key(&self) -> String {
         self.key.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Wer darf abgleichen? `Some(None)` = Hauptschlüssel, `Some(Some(…))` = Schlüssel eines Geräts
+    fn access(&self, bearer: &str) -> Option<Option<DeviceKey>> {
+        if same(bearer, &self.key()) {
+            return Some(None);
+        }
+        self.device_keys.read().unwrap_or_else(|e| e.into_inner()).get(&hash(bearer)).cloned().map(Some)
+    }
+
+    fn reload_keys(&self, db: &Db) -> rusqlite::Result<()> {
+        let keys = db.keys()?.into_iter().map(|k| (k.hash.clone(), k)).collect();
+        *self.device_keys.write().unwrap_or_else(|e| e.into_inner()) = keys;
+        Ok(())
+    }
+
+    fn list_keys(db: &Db) -> rusqlite::Result<Value> {
+        Ok(db.keys()?.iter().map(|k| json!({ "id": k.id, "name": k.name, "limited": k.limited, "created": k.created / 1000, "seen": k.seen.map(|s| s / 1000) })).collect())
+    }
+
+    fn add_key(&self, h: &Head, body: &[u8]) -> Reply {
+        let v: Value = serde_json::from_slice(body).unwrap_or_default();
+        let name: String = v["name"].as_str().unwrap_or_default().trim().chars().take(60).collect();
+        if name.is_empty() {
+            return Reply::error(400, "Ein Name fehlt");
+        }
+        let db = lock(&self.db);
+        Reply::db((|| {
+            if db.keys()?.len() >= MAX_KEYS {
+                return Ok(json!({ "error": "Mehr Schlüssel gehen nicht, bitte alte sperren" }));
+            }
+            let key = db.random()?;
+            db.add_key(&name, &hash(&key), v["limited"] == true, now_ms())?;
+            self.reload_keys(&db)?;
+            println!("Neuer Geräteschlüssel, von {}", h.ip);
+            Ok(json!({ "key": key, "url": self.sync_url, "keys": Self::list_keys(&db)? }))
+        })())
+    }
+
+    fn remove_key(&self, h: &Head) -> Reply {
+        let Some(id) = h.query.strip_prefix("id=").and_then(|i| i.parse().ok()) else { return Reply::error(400, "Welcher Schlüssel?") };
+        let db = lock(&self.db);
+        Reply::db((|| {
+            if db.remove_key(id)? {
+                println!("Geräteschlüssel gesperrt, von {}", h.ip);
+            }
+            self.reload_keys(&db)?;
+            Self::list_keys(&db)
+        })())
+    }
+
     /// So viel Inhalt darf mitkommen; 0 = nicht lesen
     pub fn body_limit(&self, side: Side, h: &Head) -> usize {
         match (side, &h.method, h.path.as_str()) {
-            (Side::Sync, &Method::POST, "/api/sync") if same(&h.bearer, &self.key()) => MAX_SYNC,
+            (Side::Sync, &Method::POST, "/api/sync") if self.access(&h.bearer).is_some() => MAX_SYNC,
+            (Side::Web, &Method::POST, "/api/keys") if self.session(&h.bearer, Instant::now()) => MAX_LOGIN,
             (Side::Web, &Method::POST, "/api/login") => MAX_LOGIN,
             _ => 0,
         }
@@ -151,11 +216,13 @@ impl App {
                 // Nur eine feste Hilfsseite zum Koppeln, ohne Daten
                 (&Method::GET, "/") => Reply::file(HTML, include_str!("pair.html")),
                 (&Method::GET, "/pair.js") => Reply::file(SCRIPT, include_str!("pair.js")),
-                (&Method::POST, "/api/sync") if same(&h.bearer, &self.key()) => self.sync(body),
-                (&Method::POST, "/api/sync") => {
-                    self.report_wrong_key(h.ip, Instant::now());
-                    Reply::error(401, "Zugangsschlüssel falsch")
-                }
+                (&Method::POST, "/api/sync") => match self.access(&h.bearer) {
+                    Some(k) => self.sync(k, body),
+                    None => {
+                        self.report_wrong_key(h.ip, Instant::now());
+                        Reply::error(401, "Zugangsschlüssel falsch")
+                    }
+                },
                 _ => Reply::error(404, "Nicht gefunden"),
             },
             Side::Web => match (&h.method, h.path.as_str()) {
@@ -173,6 +240,9 @@ impl App {
                     Reply::db(overview::build(&lock(&self.db), tz, now_ms()))
                 }
                 (&Method::GET, "/api/export") => Reply::db(lock(&self.db).since(0, i64::MAX).map(|(records, _)| json!({ "app": "hyperbolic-sync", "format": 1, "records": records }))),
+                (&Method::GET, "/api/keys") => Reply::db(Self::list_keys(&lock(&self.db))),
+                (&Method::POST, "/api/keys") => self.add_key(h, body),
+                (&Method::DELETE, "/api/keys") => self.remove_key(h),
                 (&Method::GET, "/api/key") => self.show_key(),
                 (&Method::POST, "/api/key") if self.key_fixed => Reply::error(409, "Der Schlüssel ist über SYNC_KEY vorgegeben"),
                 (&Method::POST, "/api/key") => match lock(&self.db).renew("key") {
@@ -243,7 +313,23 @@ impl App {
         }
     }
 
-    fn sync(&self, body: &[u8]) -> Reply {
+    /// Eingeschränkte Schlüssel: nur ein Gerät, nur bestimmte Arten, fremde Statistik bleibt unberührt
+    fn refuse(db: &Db, k: &DeviceKey, r: &SyncRequest) -> rusqlite::Result<Option<&'static str>> {
+        if k.device.as_ref().is_some_and(|d| *d != r.device) {
+            return Ok(Some("Dieser Schlüssel gehört zu einem anderen Gerät"));
+        }
+        for c in &r.changes {
+            if !LIMITED.contains(&c.kind.as_str()) {
+                return Ok(Some("Das darf dieser Schlüssel nicht ändern"));
+            }
+            if c.kind == "stream" && (c.data.is_null() || db.owner(&c.kind, &c.key)?.is_some_and(|d| d != r.device)) {
+                return Ok(Some("Statistik anderer Geräte darf dieser Schlüssel nicht ändern"));
+            }
+        }
+        Ok(None)
+    }
+
+    fn sync(&self, key: Option<DeviceKey>, body: &[u8]) -> Reply {
         // Schon das Zerlegen einzeln: ausgepackt braucht JSON ein Vielfaches an Speicher
         let mut db = lock(&self.db);
         let r: SyncRequest = match serde_json::from_slice(body) {
@@ -256,8 +342,33 @@ impl App {
         if r.changes.iter().any(|c| c.data.to_string().len() > MAX_DATA) {
             return Reply::error(413, "Ein Eintrag ist größer als 64 KB");
         }
+        let limited = key.as_ref().is_some_and(|k| k.limited);
+        if let Some(k) = &key {
+            // Frisch aus der Datenbank: Er kann gerade gesperrt oder an ein Gerät gebunden worden sein
+            let k = match db.keys() {
+                Ok(all) => all.into_iter().find(|n| n.id == k.id),
+                Err(e) => return Reply::db(Err(e)),
+            };
+            let Some(k) = k else { return Reply::error(401, "Zugangsschlüssel falsch") };
+            if k.limited {
+                // Andere Kennungen gehören anderen Geräten
+                match Self::refuse(&db, &k, &r) {
+                    Ok(None) => {}
+                    Ok(Some(why)) => return Reply::error(403, why),
+                    Err(e) => return Reply::db(Err(e)),
+                }
+            }
+            if let Err(e) = db.use_key(k.id, &r.device, now_ms()) {
+                return Reply::db(Err(e));
+            }
+        }
         Reply::db(db.sync(&r, now_ms()).map(|mut v| {
             v["web"] = json!(self.web_url);
+            if limited {
+                if let Some(c) = v["changes"].as_array_mut() {
+                    c.retain(|c| LIMITED.contains(&c["kind"].as_str().unwrap_or_default()) && (c["kind"] != "stream" || c["device"] == r.device.as_str()));
+                }
+            }
             v
         }))
     }
@@ -355,6 +466,36 @@ mod tests {
         assert_eq!(lock(&a.db).own("key").unwrap(), new, "gilt auch nach einem Neustart");
         a.key_fixed = true;
         assert_eq!(call(&a, Side::Web, Method::POST, "/api/key", &t, json!(null)).0, 409);
+    }
+
+    #[test]
+    fn device_keys_share_data_and_can_be_revoked() {
+        let a = app();
+        let t = login(&a);
+        for (m, b) in [(Method::GET, KEY), (Method::POST, ""), (Method::DELETE, KEY)] {
+            assert_eq!(call(&a, Side::Web, m.clone(), "/api/keys", b, json!({ "name": "x" })).0, 401);
+            assert_eq!(call(&a, Side::Sync, m, "/api/keys", KEY, json!({ "name": "x" })).0, 404);
+        }
+        assert_eq!(call(&a, Side::Web, Method::POST, "/api/keys", &t, json!({ "name": " " })).0, 400);
+        let new = |name: &str, limited: bool| call(&a, Side::Web, Method::POST, "/api/keys", &t, json!({ "name": name, "limited": limited })).1["key"].as_str().unwrap().to_string();
+        let (phone, player) = (new("Handy", false), new("Player", true));
+        assert!(!a.db.lock().unwrap().keys().unwrap().iter().any(|k| k.hash == phone), "nur als Hash gespeichert");
+        let sync = |k: &str, device: &str, changes: Value| call(&a, Side::Sync, Method::POST, "/api/sync", k, json!({ "device": device, "changes": changes }));
+        let one = |kind: &str, key: &str, data: Value| json!([{ "kind": kind, "key": key, "updated": 5, "data": data }]);
+        assert_eq!(sync(&phone, "handy", one("download", "d", json!({}))).0, 200);
+        assert_eq!(sync(KEY, "pc", one("stream", "s1", json!({ "w": 1 }))).1["changes"].as_array().unwrap().len(), 2);
+        // Der Player sieht weder Downloads noch fremde Streams und ändert sie nicht
+        assert_eq!(sync(&player, "player", one("video", "v", json!({}))).1["changes"].as_array().unwrap().len(), 1);
+        for c in [one("download", "d", Value::Null), one("totals", "x", json!({})), one("stream", "s1", json!({ "w": 9 })), one("stream", "s1", Value::Null)] {
+            assert_eq!(sync(&player, "player", c).0, 403);
+        }
+        assert_eq!(sync(&player, "player", one("stream", "s2", json!({ "w": 2 }))).0, 200);
+        assert_eq!(sync(&player, "pc", json!([])).0, 403, "an sein Gerät gebunden");
+        // Sperren gilt sofort und nur für diesen
+        let id = a.db.lock().unwrap().keys().unwrap()[0].id;
+        let h = Head { method: Method::DELETE, path: "/api/keys".into(), query: format!("id={id}"), bearer: t.clone(), ip: [10, 0, 0, 1].into() };
+        assert_eq!(a.handle(Side::Web, &h, b"").status, 200);
+        assert_eq!((sync(&phone, "handy", json!([])).0, sync(&player, "player", json!([])).0, sync(KEY, "pc", json!([])).0), (401, 200, 200));
     }
 
     #[test]

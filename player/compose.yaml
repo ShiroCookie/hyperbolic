@@ -10,10 +10,10 @@ services:
       # Pflicht, mindestens 10 Zeichen
       PLAYER_PASSWORD: ""
       # Adresse des Sync-Ports, zum Beispiel http://192.168.1.10:8080, und der Zugangsschlüssel
-      # (docker exec hyperbolic-sync /hyperbolic-sync --key). Beide leer: ohne Abgleich.
+      # (am besten ein eigener, eingeschränkter: Webseite des Sync-Servers, „App koppeln“). Beide leer: ohne Abgleich.
       SYNC_URL: ""
       SYNC_KEY: ""
-      # Was übersprungen wird. Möglich auch intro, outro, preview, music_offtopic, filler; "off" = nichts
+      # Voreinstellung, im Player je Browser änderbar. Möglich auch hook, intro, outro, preview, music_offtopic, filler; "off" = nichts
       SPONSORBLOCK: "sponsor,selfpromo,interaction"
     # Der Player speichert nichts
     read_only: true

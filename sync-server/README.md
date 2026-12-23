@@ -37,7 +37,11 @@ Passwort vergessen? Dieser Befehl erzeugt ein neues, es gilt sofort:
 docker compose exec hyperbolic-sync /hyperbolic-sync --new-password
 ```
 
-Gerät verloren? Auf der Webseite unter *App koppeln* einen neuen Schlüssel erzeugen und die übrigen Geräte neu koppeln.
+**Eigener Schlüssel je Gerät:** Unter *App koppeln* lassen sich weitere Schlüssel erzeugen. Alle öffnen denselben Datenbestand, jeder ist
+einzeln sperrbar. *Eingeschränkte* Schlüssel sind für den [Webplayer](../player) gedacht: Sie gelten nur für ein Gerät, sehen keine Downloads
+und können die Statistik anderer Geräte nicht ändern. Gerät verloren? Dann nur dessen Schlüssel sperren.
+
+Hat das Gerät den Hauptschlüssel benutzt, dort einen neuen erzeugen und alle Geräte mit dem Hauptschlüssel neu koppeln.
 
 Aktualisieren:
 

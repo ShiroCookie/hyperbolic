@@ -23,6 +23,8 @@ const CONNECTIONS: usize = 128;
 const HEADER_TIME: Duration = Duration::from_secs(30);
 const MAX_BODY: usize = 4096;
 const SESSION: Duration = Duration::from_secs(7 * 24 * 3600);
+/// Ohne Bedienung endet die Anmeldung früher
+const IDLE: Duration = Duration::from_secs(12 * 3600);
 const COOKIE: &str = "hyperbolic_player";
 /// Nach so vielen falschen Passwörtern ist die Adresse eine Weile gesperrt
 const TRIES: u32 = 10;
@@ -33,7 +35,8 @@ pub struct App {
     videos: Videos,
     sync: Arc<Sync>,
     feeds: Arc<Feeds>,
-    sessions: Mutex<HashMap<String, Instant>>,
+    /// Anmeldung und letzte Benutzung
+    sessions: Mutex<HashMap<String, (Instant, Instant)>>,
     tries: Mutex<HashMap<IpAddr, (u32, Instant)>>,
 }
 
@@ -56,9 +59,18 @@ impl App {
         Self { password: hash(&password), videos, sync, feeds: Arc::new(Feeds::new()), sessions: Default::default(), tries: Default::default() }
     }
 
-    fn signed_in(&self, cookies: &str) -> bool {
+    /// `used`: zählt als Bedienung, anders als das regelmäßige Nachladen der Listen
+    fn signed_in(&self, cookies: &str, used: bool, now: Instant) -> bool {
         let Some(token) = cookies.split(';').find_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('=')) else { return false };
-        lock(&self.sessions).get(token).is_some_and(|t| t.elapsed() < SESSION)
+        match lock(&self.sessions).get_mut(token) {
+            Some((start, last)) if now.duration_since(*start) < SESSION && now.duration_since(*last) < IDLE => {
+                if used {
+                    *last = now;
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Liefert die neue Sitzung oder den Fehler
@@ -78,8 +90,8 @@ impl App {
         tries.remove(&ip);
         let token = random().map_err(|_| (500, "Keine Zufallszahlen"))?;
         let mut sessions = lock(&self.sessions);
-        sessions.retain(|_, t| t.elapsed() < SESSION);
-        sessions.insert(token.clone(), Instant::now());
+        sessions.retain(|_, (start, last)| start.elapsed() < SESSION && last.elapsed() < IDLE);
+        sessions.insert(token.clone(), (Instant::now(), Instant::now()));
         Ok(token)
     }
 }
@@ -158,7 +170,7 @@ async fn answer(app: &App, ip: IpAddr, req: Request<Incoming>) -> Response<Body>
             return ok(json!({ "app": "hyperbolic-player", "version": env!("CARGO_PKG_VERSION") }));
         }
     }
-    let signed_in = app.signed_in(text(header::COOKIE));
+    let signed_in = app.signed_in(text(header::COOKIE), path != "/api/lists" && !path.starts_with("/t/"), Instant::now());
     if !signed_in && path != "/api/login" {
         return error(401, "Bitte anmelden");
     }
@@ -176,6 +188,7 @@ async fn answer(app: &App, ip: IpAddr, req: Request<Incoming>) -> Response<Body>
             let mut l = app.sync.lists();
             l["new"] = new.into();
             l["loading"] = loading.into();
+            l["skip"] = json!(app.videos.categories);
             l["unknown"] = unknown.into();
             l["subs"] = subs.iter().map(|s| json!({ "id": s.channel, "name": s.name })).collect();
             return ok(l);
@@ -259,15 +272,22 @@ async fn answer(app: &App, ip: IpAddr, req: Request<Incoming>) -> Response<Body>
             Err((status, e)) => error(status, e),
         },
         "/api/logout" => {
-            lock(&app.sessions).retain(|t, _| !text(header::COOKIE).contains(t.as_str()));
+            lock(&app.sessions).retain(|t, _| v["all"] != true && !text(header::COOKIE).contains(t.as_str()));
             with_cookie(cookie("", 0, https))
         }
+        "/api/search" => match v["q"].as_str().unwrap_or_default().trim() {
+            "" => error(400, "Wonach?"),
+            q => match app.videos.search(q).await {
+                Ok(found) => ok(json!({ "found": found })),
+                Err(e) => error(502, &e),
+            },
+        },
         "/api/open" => {
             let Some(id) = youtube_id(v["url"].as_str().unwrap_or_default()) else { return error(400, "Das ist kein Link zu einem YouTube-Video") };
             // Gleichzeitig die neueste Stelle holen; ein lahmer Sync-Server hält das Video nicht auf
             let (video, _) = tokio::join!(app.videos.get(&id), tokio::time::timeout(Duration::from_secs(5), app.sync.sync()));
             match video {
-                Ok(o) => ok(json!({ "id": o.id, "title": o.title, "duration": o.duration, "position": app.sync.position(&id), "segments": o.segments, "live": o.is_live(), "channel": o.channel, "channel_id": o.channel_id,
+                Ok(o) => ok(json!({ "id": o.id, "title": o.title, "duration": o.duration, "position": app.sync.position(&id), "segments": o.segments, "live": o.is_live(), "channel": o.channel, "channel_id": o.channel_id, "chapters": o.chapters,
                     "subtitles": o.subtitles.iter().map(|s| json!({ "lang": s.lang, "name": s.name })).collect::<Vec<_>>() })),
                 Err(e) => error(502, &e),
             }
@@ -288,7 +308,7 @@ async fn answer(app: &App, ip: IpAddr, req: Request<Incoming>) -> Response<Body>
                 };
                 let found = match known {
                     Some(k) => Ok(k),
-                    None => crate::video::channel(&input).await,
+                    None => app.videos.channel(&input).await,
                 };
                 let (id, n, url) = match found {
                     Ok(f) => f,
@@ -322,7 +342,7 @@ async fn answer(app: &App, ip: IpAddr, req: Request<Incoming>) -> Response<Body>
             if !o.is_live() {
                 let skipped = v["skipped"].as_array().into_iter().flatten().filter_map(|i| o.segments.get(i.as_u64()? as usize).cloned()).collect();
                 let played = Played { seconds: v["played"].as_f64().unwrap_or(0.0).clamp(0.0, 3600.0), skipped, bytes: app.videos.take_bytes(&id) };
-                app.sync.count(&id, &o.title, o.duration, &played, app.videos.sponsorblock_on());
+                app.sync.count(&id, &o.title, o.duration, &played, v["sponsorblock"] == true);
                 app.sync.progress(&id, &o.title, pos, o.duration);
                 app.sync.sync().await;
             }
@@ -341,8 +361,19 @@ mod tests {
         let app = App::new("richtig-lang".into(), Videos::new(vec![]), Arc::new(Sync::new(None)));
         let (a, b) = (IpAddr::from([1, 1, 1, 1]), IpAddr::from([2, 2, 2, 2]));
         let token = app.login("richtig-lang", a).unwrap();
-        assert!(app.signed_in(&format!("x=1; {COOKIE}={token}")));
-        assert!(!app.signed_in("") && !app.signed_in(&format!("{COOKIE}=")) && !app.signed_in(&format!("{COOKIE}={}", &token[1..])));
+        let now = Instant::now();
+        let cookie = format!("x=1; {COOKIE}={token}");
+        assert!(app.signed_in(&cookie, true, now));
+        for bad in [String::new(), format!("{COOKIE}="), format!("{COOKIE}={}", &token[1..])] {
+            assert!(!app.signed_in(&bad, true, now));
+        }
+        // Listen nachladen hält die Anmeldung nicht am Leben, Bedienung schon, aber höchstens eine Woche
+        assert!(app.signed_in(&cookie, false, now + IDLE / 2) && !app.signed_in(&cookie, false, now + IDLE));
+        assert!(app.signed_in(&cookie, true, now + IDLE / 2) && app.signed_in(&cookie, true, now + IDLE));
+        for i in 2..14 {
+            app.signed_in(&cookie, true, now + IDLE / 2 * i);
+        }
+        assert!(!app.signed_in(&cookie, true, now + SESSION));
         for _ in 0..TRIES {
             assert_eq!(app.login("falsch", a).unwrap_err().0, 401);
         }

@@ -42,6 +42,7 @@ Zeit und JSON-Inhalt. Je Eintrag gewinnt die neueste Änderung.
 - Eigene Änderungen kommen nicht zurück, außer bei `since: 0`. Hat eine eigene Änderung verloren, steht der gültige Eintrag in `changes`.
 - `web` (seit 0.2, optional): wo die Webseite liegt. Entweder ein ganzer Link oder `":8081"`, dann gilt derselbe Rechner.
 - Grenzen: 8 MB je Anfrage, 64 KB je Eintrag. Große Bestände in Teilen schicken, Hyperbolic nimmt 2000 Einträge je Anfrage.
+- `403` Ein eingeschränkter Schlüssel darf das nicht (seit 0.3). Er gilt nur für ein `device` und nur für `video`, `later`, `sub` und eigene `stream`-Einträge.
 - `401` Schlüssel falsch, `400`/`413`/`500` mit `{"error": "…"}`.
 
 ## Regeln für Clients
