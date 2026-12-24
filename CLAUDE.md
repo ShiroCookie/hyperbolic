@@ -31,6 +31,7 @@ cargo test --manifest-path player/Cargo.toml
 ```
 
 - `tests.yml` führt das alles bei jedem Push aus.
+- Browser-Tests teilen sich einen Sync-Server: Ändert ein Test den Stand eines Videos, bekommt er ein eigenes.
 - **Im Browser** (Python mit `playwright`, dazu ffmpeg), nach `cargo build` in `sync-server/` und `player/`:
   `python browsertests/test_web.py`, mit `BROWSER=firefox` in Firefox. YouTube ist in `browsertests/youtube.py` nachgestellt, die Video-ID bestimmt den Fehlerfall: 403, Wartezeit, Bot-Sperre, abgelaufene Adressen. Neue YouTube-Probleme dort zuerst nachstellen, dann beheben.
 - Der Test mit echtem mpv braucht zwei kurze Videos: `HYP_VIDEO1=a.mp4 HYP_VIDEO2=b.mp4 xvfb-run -a cargo test mpv_queue -- --ignored`

@@ -25,6 +25,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KEY, PASSWORD = "nur-fuer-den-test-1234567", "nur-zum-testen"
 BROWSER = os.environ.get("BROWSER", "chromium")
 WAIT = 25_000
+# Alle Tests teilen sich einen Sync-Server: Wer den Stand eines Videos ändert, nimmt ein eigenes
+QUEUE = ("reihe000001", "reihe000002")
 PIXEL = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
 direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -97,7 +99,7 @@ def seed():
     now = int(time.time())
     download = lambda n: {"timestamp": now - n, "id": f"d{n}", "title": f"Download {n}", "url": link(yt.NORMAL), "duration": 600.0, "size": 1000000, "site": "YouTube"}
     sync("Rechner", *[("download", f"{now - n}/d{n}", download(n)) for n in range(3)], ("video", link(yt.SECOND), {"url": link(yt.SECOND), "title": "Zuletzt am Rechner", "watched": False, "pos": 25.0, "dur": 60.0, "at": now}))
-    sync("Handy", ("download", f"{now - 9}/d9", download(9)), *[("later", link(v), {"url": link(v), "title": f"Später {v}", "channel": "Testkanal"}) for v in (yt.NORMAL, yt.SECOND)])
+    sync("Handy", ("download", f"{now - 9}/d9", download(9)), *[("later", link(v), {"url": link(v), "title": f"Später {v}", "channel": "Testkanal"}) for v in QUEUE])
 
 
 class Case(unittest.TestCase):
