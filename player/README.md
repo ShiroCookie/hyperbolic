@@ -29,6 +29,9 @@ ssh -N -L 8082:localhost:8082 benutzer@server
 - Alles läuft durch den Server: 1080p braucht grob 2 bis 5 Mbit/s, 4K auch 10 bis 20.
 - Geht ein Video plötzlich nicht mehr, hat meist YouTube etwas geändert. Das Image wird jede Woche mit dem neuesten
   yt-dlp gebaut: `docker compose pull && docker compose up -d`.
+- Geht es seit einer Aktualisierung nicht mehr, in der `compose.yaml` einen früheren Stand eintragen: Jedes Image gibt es auch mit Version und Datum,
+  zum Beispiel `ghcr.io/shirocookie/hyperbolic-player:0.5.2-2026-12-24`. Alle stehen auf GitHub unter
+  [Packages](https://github.com/ShiroCookie/hyperbolic/pkgs/container/hyperbolic-player). Danach `docker compose up -d`, und später wieder `latest`.
 - Abos kommen aus dem Sync-Server, je Kanal die 15 neuesten Videos ohne Shorts. „Ausblenden“-Wörter je Abo gelten, die allgemeinen aus Hyperbolic nicht.
 - Abos hinzufügen und beenden gilt für alle abgeglichenen Geräte.
 - Untertitel: alle vom Kanal, automatische im Original, auf Deutsch und Englisch.

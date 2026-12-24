@@ -74,9 +74,12 @@ jobs:
         run: |
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           V=$(grep -m1 '^version' player/Cargo.toml | cut -d'"' -f2)
+          # Mit Datum: Macht ein neues yt-dlp Probleme, lässt sich ein früherer Stand festlegen
+          DAY="$V-$(TZ=Europe/Berlin date +%F)"
           docker tag "$IMAGE:latest" "$IMAGE:$V"
+          docker tag "$IMAGE:latest" "$IMAGE:$DAY"
           # ghcr.io meldet manchmal "unknown blob". Ein neuer Versuch nutzt die hochgeladenen Schichten weiter
-          for tag in "$V" latest; do
+          for tag in "$DAY" "$V" latest; do
             for i in 1 2 3 4; do
               docker push "$IMAGE:$tag" && continue 2
               sleep $((i * 10))
