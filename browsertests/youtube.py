@@ -14,7 +14,7 @@ import time
 import urllib.parse
 import urllib.request
 
-SECONDS = 60
+SECONDS = 180  # lang genug, dass kein Test aus Versehen 90 % erreicht („gesehen“)
 SPONSOR = (20.0, 30.0)
 
 NORMAL = "normal00000"

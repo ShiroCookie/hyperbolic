@@ -170,6 +170,7 @@ class Player(Case):
             if data.get("pos", 0) >= end:
                 break
             time.sleep(0.5)
+        self.assertIn("pos", data, data)
         self.assertAlmostEqual(data["pos"], self.page.evaluate("video.currentTime"), delta=3)
 
     def test_continues_where_the_pc_stopped(self):
