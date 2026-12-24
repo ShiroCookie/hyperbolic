@@ -100,6 +100,16 @@ fn allowed(url: &Url) -> bool {
     local || url.scheme() == "https" && url.host_str().is_some_and(|h| h.ends_with(".googlevideo.com"))
 }
 
+/// Nur für die Browser-Tests; im Image wirkungslos
+fn test_setting(name: &str) -> Option<String> {
+    if cfg!(debug_assertions) { std::env::var(name).ok() } else { None }
+}
+
+/// So lange gilt ein Video als gerade erst aufgelöst
+fn fresh() -> Duration {
+    Duration::from_secs(test_setting("TEST_FRESH").and_then(|s| s.parse().ok()).unwrap_or(30))
+}
+
 impl Videos {
     pub fn new(categories: Vec<String>) -> Self {
         let redirects = reqwest::redirect::Policy::custom(|a| if a.previous().len() < 5 && allowed(a.url()) { a.follow() } else { a.error("fremdes Ziel") });
@@ -234,7 +244,7 @@ impl Videos {
     /// Fragt nur mit den ersten vier Zeichen des Hashs, SponsorBlock erfährt das Video also nicht
     async fn sponsorblock(&self, id: &str) -> Vec<(f64, f64, String)> {
         let hash = format!("{:x}", Sha256::digest(id));
-        let Ok(mut url) = Url::parse(&format!("https://sponsor.ajay.app/api/skipSegments/{}", &hash[..4])) else { return vec![] };
+        let Ok(mut url) = Url::parse(&format!("{}/api/skipSegments/{}", test_setting("TEST_SPONSORBLOCK").unwrap_or("https://sponsor.ajay.app".into()), &hash[..4])) else { return vec![] };
         url.query_pairs_mut().append_pair("categories", &serde_json::json!(CATEGORIES).to_string()).append_pair("actionTypes", r#"["skip"]"#);
         let json = async { self.client.get(url).timeout(Duration::from_secs(5)).send().await.ok()?.error_for_status().ok()?.bytes().await.ok() }.await;
         json.and_then(|b| serde_json::from_slice(&b).ok()).map(|j| segments(&j, id)).unwrap_or_default()
@@ -275,7 +285,7 @@ impl Videos {
                 let base = r.url().clone();
                 return Ok(rewrite(&r.text().await.map_err(|e| e.without_url().to_string())?, &base));
             }
-            if last || v.at.elapsed() < Duration::from_secs(30) {
+            if last || v.at.elapsed() < fresh() {
                 return Err(format!("YouTube antwortet mit {}", r.status()));
             }
             v = self.load(id, Some(&v)).await?;
@@ -313,7 +323,7 @@ impl Videos {
                 return Ok(r);
             }
             // Ein gerade erst aufgelöstes Video noch einmal aufzulösen, hilft nicht
-            if last || v.at.elapsed() < Duration::from_secs(30) {
+            if last || v.at.elapsed() < fresh() {
                 return Err(format!("YouTube antwortet mit {}", r.status()));
             }
             v = self.load(id, Some(&v)).await?;

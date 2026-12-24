@@ -27,6 +27,8 @@ cargo test --manifest-path player/Cargo.toml
 ```
 
 - `tests.yml` führt das alles bei jedem Push aus.
+- **Im Browser** (Python mit `playwright`, dazu ffmpeg), nach `cargo build` in `sync-server/` und `player/`:
+  `python browsertests/test_web.py`, mit `BROWSER=firefox` in Firefox. YouTube ist in `browsertests/youtube.py` nachgestellt, die Video-ID bestimmt den Fehlerfall: 403, Wartezeit, Bot-Sperre, abgelaufene Adressen. Neue YouTube-Probleme dort zuerst nachstellen, dann beheben.
 - Der Test mit echtem mpv braucht zwei kurze Videos: `HYP_VIDEO1=a.mp4 HYP_VIDEO2=b.mp4 xvfb-run -a cargo test mpv_queue -- --ignored`
 - `target/` wird schnell sehr groß. Bei wenig Platz `CARGO_INCREMENTAL=0` setzen.
 - In Rechenzentren sperrt YouTube Abrufe oft als Bot. Echte Wiedergabe testet deshalb nur der Nutzer, das im Ergebnis so sagen.
@@ -35,6 +37,7 @@ cargo test --manifest-path player/Cargo.toml
 
 - **Desktop:** `version` in `Cargo.toml` erhöhen und nach `main` pushen. `release.yml` testet, baut das AppImage und legt das Release an. Installierte Versionen aktualisieren sich darüber selbst.
 - **Sync-Server und Player:** Jede Änderung im jeweiligen Ordner baut und veröffentlicht das Image, also auch dort `version` erhöhen. Den Player baut montags außerdem ein Zeitplan neu, damit yt-dlp aktuell bleibt.
+- **Keine Änderung an `.github/workflows/` pushen, solange ein Release gebaut wird.** GitHub verweigert sonst das Anlegen des Releases (403).
 - Danach prüfen, ob die Workflows durchgelaufen und Release bzw. Image da sind.
 - Direkt auf `main`, ohne Pull Request, außer der Nutzer will einen.
 

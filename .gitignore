@@ -23,3 +23,5 @@ dist/
 /.zshrc
 /.gitconfig
 /.ripgreprc
+
+__pycache__/
