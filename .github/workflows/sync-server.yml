@@ -46,6 +46,13 @@ jobs:
           grep -qP "^Uid:\t1000\t" "$STATUS"
           docker export synctest > image.tar
           tar tvf image.tar | grep -E "^-r-xr-xr-x 0/0 .* hyperbolic-sync$"
+          # Sichern im Betrieb, anhalten, einspielen, weiter
+          docker exec synctest /hyperbolic-sync --backup > sicherung.db
+          docker stop -t 5 synctest
+          docker run --rm -i --read-only --cap-drop ALL -v sync-test:/data "$IMAGE:latest" --restore < sicherung.db
+          docker start synctest && sleep 2
+          test "$(docker exec synctest /hyperbolic-sync --key)" = "$KEY"
+          docker exec synctest /hyperbolic-sync --health
           docker stop -t 5 synctest
           docker images "$IMAGE"
       - name: Hochladen

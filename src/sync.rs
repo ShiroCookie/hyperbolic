@@ -417,7 +417,10 @@ impl Sync {
             return Outcome::default(); // inzwischen umgestellt
         }
         if reply.reset {
-            self.rejoin();
+            // Der Server hat jetzt einen älteren oder leeren Bestand. Alles noch einmal anbieten, mit den
+            // richtigen Zeiten: So gewinnt, was seit der Sicherung dazukam.
+            (self.since, self.joined) = (0, false);
+            self.known.values_mut().flat_map(|m| m.values_mut()).for_each(|k| k.dirty = true);
             return Outcome { again: true, ..Default::default() };
         }
         // Was während der Anfrage passiert ist, zählt als eigene Änderung
@@ -654,6 +657,36 @@ mod tests {
         assert_eq!((a.sync(&mut s), b.sync(&mut s)), (0, 0));
         // Neu installiert, noch nie abgeglichen: nichts zu tun
         assert!(!Pc::new().sync.restore(SUBS_KINDS));
+    }
+
+    #[test]
+    fn server_restored_from_a_backup() {
+        let (mut s, mut a, mut b) = (Fake::default(), Pc::new(), Pc::new());
+        a.sync(&mut s);
+        b.sync(&mut s);
+        a.subs.subs = vec![sub("A"), sub("weg")];
+        a.subs.set_progress(V, 100.0, 600.0);
+        a.sync(&mut s);
+        let backup = s.0.clone();
+        std::thread::sleep(Duration::from_millis(2));
+        a.subs.set_progress(V, 300.0, 600.0);
+        a.subs.subs.pop();
+        a.sync(&mut s);
+        b.sync(&mut s);
+        s.0 = backup;
+        for p in [&mut a, &mut b] {
+            // So antwortet der Server, sobald jemand mehr kennt als er
+            let r = p.sync.request(&p.subs, &p.stats);
+            let reset = Reply { seq: 0, more: false, reset: true, web: String::new(), changes: vec![] };
+            assert!(p.sync.finish(&r, reset, &mut p.subs, &mut p.stats).again);
+        }
+        b.sync(&mut s);
+        a.sync(&mut s);
+        b.sync(&mut s);
+        for p in [&a, &b] {
+            assert_eq!((p.subs.progress(V).unwrap().pos, p.subs.subs.len()), (300.0, 1), "neuer als die Sicherung");
+        }
+        assert_eq!((a.sync(&mut s), b.sync(&mut s)), (0, 0));
     }
 
     #[test]

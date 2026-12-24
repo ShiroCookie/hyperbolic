@@ -69,6 +69,16 @@ fn main() {
     if let Err(e) = std::fs::create_dir_all(&dir) {
         fail(&format!("Ordner {} nicht nutzbar", dir.display()), &e);
     }
+    if command == "--restore" {
+        let new = dir.join("eingespielt.tmp");
+        let copied = std::fs::File::create(&new).and_then(|mut f| std::io::copy(&mut std::io::stdin(), &mut f).and_then(|_| f.sync_all()));
+        let done = copied.map_err(|e| e.to_string()).and_then(|_| db::Db::restore(&dir, &new));
+        let _ = std::fs::remove_file(&new);
+        return match done {
+            Ok(n) => println!("Wiederhergestellt: {n} Einträge. Der bisherige Stand liegt als vor-wiederherstellung.db daneben."),
+            Err(e) => fail("--restore", &e),
+        };
+    }
     let db = db::Db::open(&dir.join("sync.db")).unwrap_or_else(|e| fail(&format!("Datenbank in {} nicht nutzbar (Schreibrechte?)", dir.display()), &e));
     let or_fail = |r: rusqlite::Result<String>| r.unwrap_or_else(|e| fail("Datenbank", &e));
 
@@ -88,10 +98,17 @@ fn main() {
     }
     match command.as_str() {
         "" => {}
+        "--backup" => {
+            let copy = dir.join("sicherung.tmp");
+            let _ = std::fs::remove_file(&copy);
+            let done = db.backup(&copy).map_err(|e| e.to_string()).and_then(|()| std::fs::File::open(&copy).and_then(|mut f| std::io::copy(&mut f, &mut std::io::stdout())).map_err(|e| e.to_string()));
+            let _ = std::fs::remove_file(&copy);
+            return done.map_or_else(|e| fail("--backup", &e), drop);
+        }
         "--key" => return println!("{}", fixed_key.unwrap_or_else(|| or_fail(db.own("key")))),
         "--new-password" if fixed_password.is_some() => fail("--new-password", &"Das Passwort ist über ADMIN_PASSWORD vorgegeben"),
         "--new-password" => return println!("Neues Passwort für die Webseite: {}", or_fail(db.renew("password"))),
-        c => fail(c, &"unbekannt. Es gibt --key, --new-password und --health"),
+        c => fail(c, &"unbekannt. Es gibt --key, --new-password, --backup, --restore und --health"),
     }
     // Nur beim Erzeugen zeigen, nicht bei jedem Start
     if fixed_password.is_none() && !db.has("password").unwrap_or_else(|e| fail("Datenbank", &e)) {

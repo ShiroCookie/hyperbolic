@@ -40,6 +40,8 @@ impl Db {
     }
 
     fn init(c: Connection) -> Result<Self> {
+        let old: bool = c.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'records'", [], |r| r.get(0))?;
+        let known: bool = c.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'positions'", [], |r| r.get(0))?;
         c.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -53,6 +55,7 @@ impl Db {
              ) WITHOUT ROWID;
              CREATE UNIQUE INDEX IF NOT EXISTS records_seq ON records (seq);
              CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, app TEXT NOT NULL, seen INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS positions (device TEXT PRIMARY KEY, seq INTEGER NOT NULL) WITHOUT ROWID; -- höchste Nummer, die ein Gerät bekommen hat
              CREATE TABLE IF NOT EXISTS keys (
                  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
                  hash TEXT NOT NULL UNIQUE, -- SHA-256, der Schlüssel selbst wird nicht gespeichert
@@ -62,7 +65,46 @@ impl Db {
              CREATE TABLE IF NOT EXISTS sessions (hash TEXT PRIMARY KEY, until INTEGER NOT NULL) WITHOUT ROWID; -- „Angemeldet bleiben“
              CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);",
         )?;
+        if old && !known {
+            // Aus Version 0.4 oder älter: Mehr als alles hat noch kein Gerät bekommen
+            c.execute("INSERT INTO positions SELECT id, (SELECT coalesce(max(seq), 0) FROM records) FROM devices", [])?;
+        }
         Ok(Self(c))
+    }
+
+    /// Vollständige Kopie, auch im laufenden Betrieb. Die Datei `sync.db` allein reicht nicht: Neues steht erst in `sync.db-wal`.
+    pub fn backup(&self, to: &Path) -> Result<()> {
+        self.0.execute("VACUUM INTO ?1", [to.to_string_lossy()]).map(drop)
+    }
+
+    /// Sicherung einspielen. Der bisherige Stand bleibt als `vor-wiederherstellung.db` liegen. Zurück kommt die Zahl der Einträge.
+    pub fn restore(dir: &Path, new: &Path) -> std::result::Result<i64, String> {
+        let (path, before) = (dir.join("sync.db"), dir.join("vor-wiederherstellung.db"));
+        let broken = |_| "Das ist keine Sicherung des Sync-Servers, oder sie ist beschädigt".to_string();
+        let c = Connection::open(new).map_err(broken)?;
+        let ok: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0)).map_err(broken)?;
+        let n = c.query_row("SELECT count(*) FROM records", [], |r| r.get(0)).map_err(broken)?;
+        if ok != "ok" {
+            return Err(broken(rusqlite::Error::InvalidQuery));
+        }
+        c.close().map_err(|(_, e)| e.to_string())?;
+        if path.exists() {
+            // Klappt nur, wenn kein Server die Datei offen hat, und räumt die Dateien daneben auf
+            let old = Connection::open(&path).map_err(|e| e.to_string())?;
+            old.busy_timeout(std::time::Duration::from_secs(1)).map_err(|e| e.to_string())?;
+            match old.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get::<_, String>(0)) {
+                Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => return Err("Der Server läuft noch. Bitte erst anhalten.".into()),
+                _ => {}
+            }
+            drop(old);
+            std::fs::rename(&path, &before).map_err(|e| e.to_string())?;
+            for end in ["-wal", "-shm"] {
+                // Nur noch da, wenn die alte Datenbank defekt war. Zur neuen dürfen sie nicht geraten.
+                let _ = std::fs::rename(format!("{}{end}", path.display()), format!("{}{end}", before.display()));
+            }
+        }
+        std::fs::rename(new, &path).map_err(|e| e.to_string())?;
+        Ok(n)
     }
 
     /// 256 Bit Zufall
@@ -113,6 +155,11 @@ impl Db {
         self.0.execute("DELETE FROM sessions WHERE ?1 IS NULL OR hash = ?1", [hash]).map(drop)
     }
 
+    /// Bis wohin kennt das Gerät den Bestand laut dieser Datenbank?
+    fn position(c: &Connection, device: &str) -> Result<i64> {
+        c.query_row("SELECT seq FROM positions WHERE device = ?1", [device], |r| r.get(0)).optional().map(|s| s.unwrap_or(0))
+    }
+
     /// Nur aus der Liste. Seine Einträge bleiben, die Webseite führt sie unter „Gelöschte Geräte“.
     pub fn remove_device(&self, id: &str) -> Result<bool> {
         self.0.execute("DELETE FROM devices WHERE id = ?1", [id]).map(|n| n > 0)
@@ -139,8 +186,9 @@ impl Db {
             params![r.device, r.name, r.app, now],
         )?;
         let mut seq: i64 = tx.query_row("SELECT coalesce(max(seq), 0) FROM records", [], |r| r.get(0))?;
-        // Der Client kennt eine Datenbank, die es nicht mehr gibt (Volume gelöscht): er soll neu anfangen
-        if r.since > seq {
+        // Mehr, als diese Datenbank ihm je gegeben hat: Sie wurde gelöscht oder durch eine Sicherung ersetzt.
+        // Die Nummern bedeuten dann etwas anderes, der Client soll neu anfangen.
+        if r.since > Self::position(&tx, &r.device)? {
             return Ok(json!({ "reset": true, "seq": 0, "more": false, "changes": [] }));
         }
         let mut lost = vec![];
@@ -172,7 +220,10 @@ impl Db {
                 changes.push(self.0.query_row("SELECT kind, key, updated, device, data, seq FROM records WHERE kind = ?1 AND key = ?2", params![kind, key], record)?.1);
             }
         }
-        Ok(json!({ "seq": last.unwrap_or(r.since), "more": more, "changes": changes }))
+        let seq = last.unwrap_or(r.since);
+        // Nie kleiner: Kommt die Antwort nicht an, fragt das Gerät mit seinem alten Stand weiter
+        self.0.execute("INSERT INTO positions VALUES (?1, ?2) ON CONFLICT (device) DO UPDATE SET seq = max(seq, ?2)", params![r.device, seq])?;
+        Ok(json!({ "seq": seq, "more": more, "changes": changes }))
     }
 
     /// Alles nach `seq` und die höchste enthaltene Nummer
@@ -205,6 +256,7 @@ pub mod tests {
         let mut d = db();
         let a = d.sync(&req("a", 0, change(100, json!({ "pos": 1 }))), 1000).unwrap();
         assert_eq!(a["seq"], 1);
+        d.sync(&req("b", 0, json!([])), 1000).unwrap();
         // b hat eine ältere Änderung: verliert und bekommt den gültigen Stand, obwohl er seq 1 schon kennt
         let b = d.sync(&req("b", 1, change(50, json!({ "pos": 9 }))), 1000).unwrap();
         assert_eq!(b["changes"][0]["data"]["pos"], 1);
@@ -236,6 +288,47 @@ pub mod tests {
         let p2 = d.sync(&req("b", p1["seq"].as_i64().unwrap(), json!([])), 10).unwrap();
         assert_eq!((p1["more"].as_bool(), p2["more"].as_bool()), (Some(true), Some(false)));
         assert_eq!(p1["changes"].as_array().unwrap().len() + p2["changes"].as_array().unwrap().len(), all.len());
+    }
+
+    #[test]
+    fn restored_backup_leaves_no_gaps() {
+        let dir = std::env::temp_dir().join(format!("hyp-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let many = |name: &str, n: i64| json!((0..n).map(|i| json!({ "kind": "video", "key": format!("{name}{i}"), "updated": 5, "data": { "n": i } })).collect::<Vec<_>>());
+        let mut d = Db::open(&dir.join("sync.db")).unwrap();
+        d.sync(&req("pc", 0, many("alt", 10)), 10).unwrap();
+        d.backup(&dir.join("kopie")).unwrap();
+        d.sync(&req("pc", 10, many("neu", 5)), 10).unwrap();
+        assert_eq!(d.sync(&req("handy", 0, json!([])), 10).unwrap()["seq"], 15);
+        assert!(Db::restore(&dir, &dir.join("kopie")).unwrap_err().contains("läuft noch"));
+        drop(d);
+        std::fs::write(dir.join("unsinn"), "keine Datenbank, nur etwas Text").unwrap();
+        assert!(Db::restore(&dir, &dir.join("unsinn")).unwrap_err().contains("keine Sicherung"));
+        assert_eq!(Db::restore(&dir, &dir.join("kopie")), Ok(10));
+        assert!(dir.join("vor-wiederherstellung.db").exists());
+        let mut d = Db::open(&dir.join("sync.db")).unwrap();
+        // Der PC kommt zuerst und schickt mehr, als vorher da war
+        assert_eq!(d.sync(&req("pc", 15, json!([])), 10).unwrap()["reset"], true);
+        d.sync(&req("pc", 0, many("danach", 8)), 10).unwrap();
+        // Das Handy steht bei 15, die Datenbank bei 18: trotzdem neu anfangen
+        assert_eq!(d.sync(&req("handy", 15, json!([])), 10).unwrap()["reset"], true);
+        assert_eq!(d.sync(&req("handy", 0, json!([])), 10).unwrap()["changes"].as_array().unwrap().len(), 18);
+        assert!(d.sync(&req("handy", 18, json!([])), 10).unwrap()["reset"].is_null());
+        drop(d);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn update_from_0_4_keeps_devices_in_step() {
+        let mut d = db();
+        d.sync(&req("a", 0, change(5, json!({}))), 10).unwrap();
+        d.0.execute_batch("DROP TABLE positions").unwrap();
+        let mut d = Db::init(d.0).unwrap();
+        assert!(d.sync(&req("a", 1, json!([])), 10).unwrap()["reset"].is_null());
+        // Entfernt und wieder da: kein Grund, neu anzufangen
+        d.remove_device("a").unwrap();
+        assert!(d.sync(&req("a", 1, json!([])), 10).unwrap()["reset"].is_null());
     }
 
     #[test]

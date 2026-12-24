@@ -58,7 +58,33 @@ docker compose pull && docker compose up -d
 - Er muss nicht ständig laufen. Geräte merken sich Änderungen samt Uhrzeit und reichen sie nach. Übertragen wird nur, was sich geändert hat.
 - Zusammengeführt wird je Eintrag: Bei demselben Video gilt die neueste Änderung, alles andere bleibt erhalten. Beim ersten Verbinden kommt der Stand von Gerät und Server zusammen; bei Unterschieden gilt der Server.
 - Bei einem Ordner statt eines Volumes (`./data:/data`) muss er dem Benutzer 1000 gehören, oder in der `compose.yaml` steht ein passendes `user:`.
-- Sicherung: auf der Webseite *Daten herunterladen*, oder das Volume sichern.
+- Sicherung und Wiederherstellung: siehe unten.
+
+## Sichern und wiederherstellen
+
+Sichern geht im laufenden Betrieb:
+
+```bash
+docker compose exec -T hyperbolic-sync /hyperbolic-sync --backup > sync-sicherung.db
+```
+
+Die Datei enthält auch den Zugangsschlüssel und das erzeugte Passwort, also gut aufheben. **Nicht einfach `sync.db` aus dem Volume
+kopieren:** Neues steht erst in der Datei `sync.db-wal` daneben. Wer das Volume sichert, hält den Server vorher an oder nimmt den
+ganzen Ordner auf einmal (Snapshot).
+
+Wiederherstellen:
+
+```bash
+docker compose stop hyperbolic-sync
+docker compose run --rm -T hyperbolic-sync --restore < sync-sicherung.db
+docker compose up -d
+```
+
+Der bisherige Stand bleibt im Volume als `vor-wiederherstellung.db`. Die Geräte müssen nicht neu gekoppelt werden: Sie merken beim nächsten
+Abgleich, dass die Datenbank ersetzt wurde, und bringen mit, was seit der Sicherung dazukam.
+
+*Daten herunterladen* auf der Webseite ist etwas anderes: eine lesbare Datei mit allen Einträgen, die sich in Hyperbolic unter
+*Einstellungen → Sync* einlesen lässt.
 
 ## Von außen erreichbar (optional)
 
