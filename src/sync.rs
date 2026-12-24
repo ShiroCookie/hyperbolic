@@ -58,6 +58,9 @@ struct Known {
     /// Muss noch zum Server
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     dirty: bool,
+    /// Stammt von einem anderen Gerät
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    other: bool,
 }
 
 /// Liegt in sync.json, nicht in den Einstellungen: So landet der Schlüssel in keinem Backup.
@@ -371,14 +374,14 @@ impl Sync {
             let k = self.known.entry(kind.clone()).or_default().entry(key.clone()).or_default();
             let h = Some(hash(kind, v));
             if k.h != h {
-                *k = Known { t: stamp(k, self.joined), h, dirty: true };
+                *k = Known { t: stamp(k, self.joined), h, dirty: true, other: false };
                 any = true;
             }
         }
         for (kind, keys) in &mut self.known {
             for (key, k) in keys.iter_mut().filter(|(_, k)| k.h.is_some()) {
                 if !current.contains_key(&(kind.clone(), key.clone())) {
-                    *k = Known { t: stamp(k, self.joined), h: None, dirty: true };
+                    *k = Known { t: stamp(k, self.joined), h: None, dirty: true, other: false };
                     any = true;
                 }
             }
@@ -420,7 +423,11 @@ impl Sync {
             // Der Server hat jetzt einen älteren oder leeren Bestand. Alles noch einmal anbieten, mit den
             // richtigen Zeiten: So gewinnt, was seit der Sicherung dazukam.
             (self.since, self.joined) = (0, false);
-            self.known.values_mut().flat_map(|m| m.values_mut()).for_each(|k| k.dirty = true);
+            // Fremde Statistik bringt ihr eigenes Gerät mit, sonst stünde sie beim falschen.
+            for (kind, m) in &mut self.known {
+                let stats = STATS_KINDS.contains(&kind.as_str());
+                m.values_mut().filter(|k| !stats || !k.other).for_each(|k| k.dirty = true);
+            }
             return Outcome { again: true, ..Default::default() };
         }
         // Was während der Anfrage passiert ist, zählt als eigene Änderung
@@ -452,7 +459,7 @@ impl Sync {
             if known.dirty && known.t > c.updated {
                 continue; // eigene Änderung ist neuer und geht mit der nächsten Anfrage raus
             }
-            *known = Known { t: c.updated, h: None, dirty: false };
+            *known = Known { t: c.updated, h: None, dirty: false, other: c.device != self.device };
             apply(&c.kind, &c.key, &c.data, c.device == self.device, subs, stats, &mut out);
             taken.push((c.kind, c.key));
         }
