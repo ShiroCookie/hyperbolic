@@ -16,6 +16,10 @@ Oberfläche, Doku, Kommentare und Commits sind auf Deutsch, kurz und ohne Fachja
 Die Android-App FerroDL liegt in einem eigenen Repo und wird dort von einer anderen Session gepflegt. Hier nie mitändern.
 Betrifft eine Änderung am Abgleich auch sie, dort Bescheid geben.
 
+**Desktop-App:** `main.rs` hält den Zustand (`HyperApp`), Start, Fenster und Takt. Die Seiten und ihre Aktionen sind je ein `impl HyperApp` in
+`home.rs`, `jobs.rs` (Downloads), `playback.rs`, `subs_page.rs`, `stats_page.rs`, `sync_page.rs` und `settings.rs`. Ohne Oberfläche und mit Tests:
+`subs.rs`, `stats.rs`, `sync.rs`, `queue.rs`, `config.rs`, `ytdlp.rs`, `player.rs` (mpv), `store.rs` (Dateien).
+
 **Abgleich:** Maßgeblich ist `sync-server/PROTOKOLL.md`. Die Regeln stehen als gemeinsame Testfälle in `sync-server/testfaelle.json`, neue Regeln dort zuerst eintragen. Clients sind `src/sync.rs`, `player/src/sync.rs` und FerroDL.
 
 ## Testen
