@@ -26,6 +26,7 @@ cargo test --manifest-path sync-server/Cargo.toml
 cargo test --manifest-path player/Cargo.toml
 ```
 
+- `tests.yml` führt das alles bei jedem Push aus.
 - Der Test mit echtem mpv braucht zwei kurze Videos: `HYP_VIDEO1=a.mp4 HYP_VIDEO2=b.mp4 xvfb-run -a cargo test mpv_queue -- --ignored`
 - `target/` wird schnell sehr groß. Bei wenig Platz `CARGO_INCREMENTAL=0` setzen.
 - In Rechenzentren sperrt YouTube Abrufe oft als Bot. Echte Wiedergabe testet deshalb nur der Nutzer, das im Ergebnis so sagen.
