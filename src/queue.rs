@@ -37,10 +37,7 @@ pub fn path() -> PathBuf {
 }
 
 pub fn load() -> Vec<SavedJob> {
-    std::fs::read_to_string(path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    crate::store::json(&path()).unwrap_or_default()
 }
 
 /// Bereitet die gespeicherte Liste für den Start auf:
@@ -66,13 +63,7 @@ pub fn save_if_changed(jobs: &[SavedJob], last: &mut String) {
     if json == *last {
         return;
     }
-    let p = path();
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    // Erst Temp-Datei, dann umbenennen: kein halbes JSON bei Absturz
-    let tmp = p.with_extension("json.tmp");
-    if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
+    if crate::store::write(&path(), &json, false).is_ok() {
         *last = json;
     }
 }

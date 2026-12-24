@@ -23,6 +23,10 @@ pub const PARTS: [(&str, &[&str]); 4] = [
     ("Statistik", &["download", "sponsor", "stream", "totals"]),
 ];
 
+/// Was in subs.json und was in stats.json liegt
+pub const SUBS_KINDS: &[&str] = &["sub", "video", "later"];
+pub const STATS_KINDS: &[&str] = PARTS[3].1;
+
 /// Kopplungs-Link: `<Adresse>/#key=<Schlüssel>`. Was hinter # steht, schickt kein Browser an den Server.
 pub fn pair_link(url: &str, key: &str) -> String {
     let key: String = key.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
@@ -270,7 +274,7 @@ impl Sync {
     }
 
     pub fn load() -> Self {
-        let mut s: Self = std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let mut s: Self = crate::store::json(&Self::path()).unwrap_or_default();
         if s.name.is_empty() {
             s.name = std::fs::read_to_string("/etc/hostname").map(|h| h.trim().to_string()).ok().filter(|h| !h.is_empty()).unwrap_or_else(|| "PC".into());
         }
@@ -278,19 +282,24 @@ impl Sync {
     }
 
     pub fn save(&self) {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let path = Self::path();
-        let tmp = path.with_extension("json.tmp");
-        let _ = path.parent().map(std::fs::create_dir_all);
         // Enthält den Zugangsschlüssel: nur für den Nutzer lesbar
-        let _ = std::fs::remove_file(&tmp);
-        let written = serde_json::to_string(self).map_err(std::io::Error::from).and_then(|s| {
-            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?.write_all(s.as_bytes())
-        });
-        if written.is_ok() {
-            let _ = std::fs::rename(tmp, path);
+        if let Ok(s) = serde_json::to_string(self) {
+            let _ = crate::store::write(&Self::path(), &s, true);
         }
+    }
+
+    /// Diese Arten fehlen hier nach einem Dateischaden. Das sind keine Löschungen: wieder vom Server
+    /// holen. `true`, wenn es etwas zu holen gibt.
+    pub fn restore(&mut self, kinds: &[&str]) -> bool {
+        let mut any = false;
+        for k in kinds {
+            any |= self.known.get(*k).is_some_and(|m| m.values().any(|k| k.h.is_some()));
+        }
+        if any {
+            self.known.retain(|k, _| !kinds.contains(&k.as_str()));
+            (self.since, self.joined) = (0, false);
+        }
+        any
     }
 
     pub fn active(&self) -> bool {
@@ -354,21 +363,22 @@ impl Sync {
     }
 
     fn note_at(&mut self, current: &Records, now: i64) -> bool {
-        // Vor dem ersten Zusammenführen ist unklar, wie alt der eigene Stand ist: dann hat der Server Vorrang
-        let stamp = |old: i64, joined: bool| if joined { now.max(old + 1) } else { 1 };
+        // Vor dem ersten Zusammenführen ist unklar, wie alt der eigene Stand ist: dann hat der Server Vorrang.
+        // Außer der Eintrag war schon abgeglichen, dann ist es eine echte Änderung.
+        let stamp = |k: &Known, joined: bool| if joined || k.t > 1 || k.t == 1 && !k.dirty { now.max(k.t + 1) } else { 1 };
         let mut any = false;
         for ((kind, key), v) in current {
             let k = self.known.entry(kind.clone()).or_default().entry(key.clone()).or_default();
             let h = Some(hash(kind, v));
             if k.h != h {
-                *k = Known { t: stamp(k.t, self.joined), h, dirty: true };
+                *k = Known { t: stamp(k, self.joined), h, dirty: true };
                 any = true;
             }
         }
         for (kind, keys) in &mut self.known {
             for (key, k) in keys.iter_mut().filter(|(_, k)| k.h.is_some()) {
                 if !current.contains_key(&(kind.clone(), key.clone())) {
-                    *k = Known { t: stamp(k.t, self.joined), h: None, dirty: true };
+                    *k = Known { t: stamp(k, self.joined), h: None, dirty: true };
                     any = true;
                 }
             }
@@ -621,6 +631,29 @@ mod tests {
         assert!(a.subs.is_watched(V) && a.subs.progress(V).is_none());
         assert_eq!(a.subs.subs.len(), 2, "Abbestellen kommt an");
         assert_eq!(a.sync(&mut s), 0);
+    }
+
+    #[test]
+    fn lost_files_are_no_deletions() {
+        let (mut s, mut a, mut b) = (Fake::default(), Pc::new(), Pc::new());
+        a.subs.subs = vec![sub("A")];
+        a.subs.set_watched(V, true);
+        a.stats.totals.insert("x".into(), json!(1));
+        a.sync(&mut s);
+        b.sync(&mut s);
+        // subs.json ist weg; an der Statistik hat sich währenddessen etwas getan
+        a.subs = Subs::default();
+        a.stats.totals.insert("x".into(), json!(2));
+        assert!(a.sync.restore(SUBS_KINDS));
+        a.sync(&mut s);
+        b.sync(&mut s);
+        for p in [&a, &b] {
+            assert!(p.subs.is_watched(V) && p.subs.subs.len() == 1, "kommt zurück und bleibt beim anderen");
+            assert_eq!(p.stats.totals["x"], 2);
+        }
+        assert_eq!((a.sync(&mut s), b.sync(&mut s)), (0, 0));
+        // Neu installiert, noch nie abgeglichen: nichts zu tun
+        assert!(!Pc::new().sync.restore(SUBS_KINDS));
     }
 
     #[test]

@@ -334,10 +334,7 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|s| Self::parse(&s))
-            .unwrap_or_default()
+        crate::store::load(&Self::path(), Self::parse).unwrap_or_default()
     }
 
     pub fn parse(text: &str) -> Option<Self> {
@@ -378,12 +375,8 @@ impl Config {
     }
 
     pub fn save(&self) {
-        let path = Self::path();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
         if let Ok(s) = toml::to_string_pretty(self) {
-            let _ = std::fs::write(path, s);
+            let _ = crate::store::write(&Self::path(), &s, false);
         }
     }
 }

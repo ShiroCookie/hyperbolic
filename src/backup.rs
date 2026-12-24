@@ -58,18 +58,8 @@ pub fn safety_path() -> PathBuf {
     Subs::path().with_file_name("vor-wiederherstellung.json")
 }
 
-/// Erst Temp-Datei, dann umbenennen: eine vorhandene Datei bleibt bei Fehlern heil
 pub fn write(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
-    }
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path)).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        e.to_string()
-    })
+    crate::store::write(path, text, false).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

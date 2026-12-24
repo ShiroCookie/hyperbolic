@@ -170,26 +170,20 @@ impl Subs {
         dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("hyperbolic").join("subs.json")
     }
 
-    pub fn load() -> Self {
-        let mut s: Self = std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    /// `None`: keine oder keine lesbare Datei
+    pub fn load() -> Option<Self> {
+        let mut s: Self = crate::store::json(&Self::path())?;
         // Gesehenes bleibt bis zum nächsten Start gemerkt, damit "Rückgängig" funktioniert
         let watched = std::mem::take(&mut s.watched);
         s.later.retain(|l| !watched.contains(&video_key(&l.url)));
         s.watched = watched;
-        s
+        Some(s)
     }
 
     pub fn save(&self) {
         SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let p = Self::path();
-        if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let tmp = p.with_extension("json.tmp");
-        if let Ok(s) = serde_json::to_string_pretty(self)
-            && std::fs::write(&tmp, s).is_ok()
-        {
-            let _ = std::fs::rename(tmp, p);
+        if let Ok(s) = serde_json::to_string_pretty(self) {
+            let _ = crate::store::write(&Self::path(), &s, false);
         }
     }
 

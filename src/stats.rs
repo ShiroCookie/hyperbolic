@@ -264,25 +264,15 @@ impl Stats {
             .join("stats.json")
     }
 
-    pub fn load() -> Self {
-        std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+    /// `None`: keine oder keine lesbare Datei
+    pub fn load() -> Option<Self> {
+        crate::store::json(&Self::path())
     }
 
     pub fn save(&self) {
         crate::subs::SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path = Self::path();
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        // Erst in Temp-Datei schreiben, dann umbenennen: kein kaputtes JSON bei Absturz
-        let tmp = path.with_extension("json.tmp");
-        if let Ok(s) = serde_json::to_string_pretty(self)
-            && std::fs::write(&tmp, s).is_ok()
-        {
-            let _ = std::fs::rename(tmp, path);
+        if let Ok(s) = serde_json::to_string_pretty(self) {
+            let _ = crate::store::write(&Self::path(), &s, false);
         }
     }
 

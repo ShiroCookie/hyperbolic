@@ -10,6 +10,7 @@ mod player;
 mod queue;
 mod server;
 mod stats;
+mod store;
 mod subs;
 mod sync;
 mod tray;
@@ -494,7 +495,15 @@ impl HyperApp {
         });
 
         let cfg_dir = cfg.output_dir.clone();
-        let ui = Ui::new(&cfg, &sync::Sync::load(), window, cx);
+        let mut sync = sync::Sync::load();
+        let (subs, stats) = (subs::Subs::load(), stats::Stats::load());
+        // Fehlt eine Datei, ist das keine Löschung, die auf die anderen Geräte gehört
+        let mut from_server = subs.is_none() && sync.restore(sync::SUBS_KINDS);
+        from_server |= stats.is_none() && sync.restore(sync::STATS_KINDS);
+        if from_server {
+            sync.save();
+        }
+        let ui = Ui::new(&cfg, &sync, window, cx);
         let page = match cfg.start_page {
             StartPage::Home => Page::Home,
             StartPage::Downloads => Page::Downloads,
@@ -552,13 +561,13 @@ impl HyperApp {
             tools: None,
             updating: false,
             update_msg: None,
-            stats: stats::Stats::load(),
+            stats: stats.unwrap_or_default(),
             confirm_reset: false,
             quit_when_done: false,
             queue_saved: String::new(),
             notice: None,
             ytdlp_outdated: None,
-            subs: subs::Subs::load(),
+            subs: subs.unwrap_or_default(),
             subs_busy: false,
             subs_error: None,
             subs_login: false,
@@ -567,7 +576,7 @@ impl HyperApp {
             subscribing: vec![],
             app_file: launch::AppFile::current(),
             update_ready: false,
-            sync: sync::Sync::load(),
+            sync,
             sync_busy: false,
             sync_error: None,
             sync_qr: false,
@@ -590,7 +599,14 @@ impl HyperApp {
         app.startup_update(cx);
 
         // Download-Liste vom letzten Mal (unterbrochene Downloads laufen weiter)
-        for saved in queue::restore(queue::load(), app.cfg.resume_downloads) {
+        let saved = queue::load();
+        let damaged = store::take_damaged();
+        if !damaged.is_empty() {
+            let names: Vec<_> = damaged.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy()).collect();
+            let help = if from_server { "Der Stand kommt vom Sync-Server zurück." } else { "Unter Einstellungen → Backup lässt sich eine Sicherung einspielen." };
+            app.show_error(format!("Eine Datei war beschädigt und ist aufgehoben als {}. {help}", names.join(", ")), cx);
+        }
+        for saved in queue::restore(saved, app.cfg.resume_downloads) {
             let id = app.next_id;
             app.next_id += 1;
             app.jobs.push(Job {
