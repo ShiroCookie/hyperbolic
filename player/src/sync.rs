@@ -53,7 +53,40 @@ pub fn link(id: &str) -> String {
     format!("https://www.youtube.com/watch?v={id}")
 }
 
+/// Geschickte Einträge und ihr Stand
+type Sent = Vec<((String, String), i64)>;
+
 impl State {
+    fn request(&self) -> (Value, Sent) {
+        // Erst holen, dann schicken
+        let sent: Sent = self.entries.iter().filter(|(_, e)| self.joined && e.unsent).take(500).map(|(k, e)| (k.clone(), e.updated)).collect();
+        let changes: Vec<_> = sent.iter().map(|(k, u)| json!({ "kind": k.0, "key": k.1, "updated": u, "data": self.entries[k].data })).collect();
+        (json!({ "device": DEVICE, "name": "Webplayer", "app": format!("Hyperbolic Player {}", crate::version()), "since": self.since, "changes": changes }), sent)
+    }
+
+    /// Antwort einarbeiten; `true` = fertig, sonst gleich noch einmal anfragen
+    fn finish(&mut self, sent: Sent, reply: &Value) -> Result<bool, String> {
+        let seq = reply["seq"].as_i64().ok_or("Das ist kein Sync-Server")?;
+        if reply["reset"] == true {
+            // Datenbank geleert oder ersetzt: von vorn beitreten und alles anbieten, was hier bekannt ist
+            (self.since, self.joined) = (0, false);
+            self.entries.values_mut().for_each(|e| e.unsent = true);
+            return Ok(false);
+        }
+        for (k, updated) in sent {
+            if let Some(e) = self.entries.get_mut(&k).filter(|e| e.updated == updated) {
+                e.unsent = false;
+            }
+        }
+        self.merge(reply);
+        self.since = seq;
+        if reply["more"] == true {
+            return Ok(false);
+        }
+        self.joined = true;
+        Ok(!self.entries.values().any(|e| e.unsent))
+    }
+
     fn merge(&mut self, reply: &Value) {
         for c in reply["changes"].as_array().into_iter().flatten() {
             let (Some(kind @ ("video" | "later" | "sub" | "stream")), Some(key), Some(updated)) = (c["kind"].as_str(), c["key"].as_str(), c["updated"].as_i64()) else { continue };
@@ -215,13 +248,7 @@ impl Sync {
 
     async fn exchange(&self, url: &str, key: &str) -> Result<(), String> {
         for _ in 0..1000 {
-            let (request, sent) = {
-                let s = self.state();
-                // Erst holen, dann schicken
-                let sent: Vec<_> = s.entries.iter().filter(|(_, e)| s.joined && e.unsent).take(500).map(|(k, e)| (k.clone(), e.updated)).collect();
-                let changes: Vec<_> = sent.iter().map(|(k, u)| json!({ "kind": k.0, "key": k.1, "updated": u, "data": s.entries[k].data })).collect();
-                (json!({ "device": DEVICE, "name": "Webplayer", "app": format!("Hyperbolic Player {}", crate::version()), "since": s.since, "changes": changes }), sent)
-            };
+            let (request, sent) = self.state().request();
             let r = self.client.post(format!("{url}/api/sync")).bearer_auth(key).body(request.to_string()).send().await.map_err(|_| "Sync-Server nicht erreichbar (oder Schlüssel falsch, wenn er still ist)")?;
             if !r.status().is_success() {
                 if r.status() == 403 {
@@ -232,27 +259,7 @@ impl Sync {
                 return Err(if r.status() == 401 { "Der Zugangsschlüssel stimmt nicht".into() } else { format!("Sync-Server antwortet mit {}", r.status()) });
             }
             let reply: Value = r.bytes().await.ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or("Sync-Server antwortet unverständlich")?;
-            let seq = reply["seq"].as_i64().ok_or("Das ist kein Sync-Server")?;
-            let mut s = self.state();
-            if reply["reset"] == true {
-                // Neue, leere Datenbank: noch einmal von vorn beitreten
-                (s.since, s.joined) = (0, false);
-                // Der neue Server braucht alles, was hier bekannt ist
-                s.entries.values_mut().for_each(|e| e.unsent = true);
-                continue;
-            }
-            for (k, updated) in sent {
-                if let Some(e) = s.entries.get_mut(&k).filter(|e| e.updated == updated) {
-                    e.unsent = false;
-                }
-            }
-            s.merge(&reply);
-            s.since = seq;
-            if reply["more"] == true {
-                continue;
-            }
-            s.joined = true;
-            if !s.entries.values().any(|e| e.unsent) {
+            if self.state().finish(sent, &reply)? {
                 return Ok(());
             }
         }
@@ -311,6 +318,46 @@ mod tests {
     use super::*;
 
     const ID: &str = "dQw4w9WgXcQ";
+
+    include!("../../sync-server/testfaelle.rs");
+
+    #[derive(Default)]
+    struct Shared(State, Sent);
+
+    impl Client for Shared {
+        fn request(&mut self) -> Value {
+            let (r, sent) = self.0.request();
+            self.1 = sent;
+            r
+        }
+        fn reply(&mut self, reply: &Value) {
+            self.0.finish(std::mem::take(&mut self.1), reply).unwrap();
+        }
+        fn user(&mut self, a: &Value) {
+            let (id, channel) = (a["video"].as_str().and_then(crate::video::youtube_id).unwrap_or_default(), a["kanal"].as_str().unwrap_or_default());
+            match a["was"].as_str().unwrap() {
+                "stelle" => assert!(self.0.progress(&id, "T", a["pos"].as_f64().unwrap(), a["dur"].as_f64().unwrap(), now_ms())),
+                "gesehen" => self.0.set_watched(&id, "T", true, now_ms()),
+                "abbestellen" => self.0.unsubscribe(channel, now_ms()),
+                w => panic!("{w}"),
+            }
+        }
+        fn state(&self) -> Value {
+            let sorted = |mut l: Vec<String>| { l.sort(); l };
+            let lists = self.0.lists();
+            json!({
+                "gesehen": sorted(self.0.watched().iter().map(|i| link(i)).collect()),
+                "stelle": lists["started"].as_array().unwrap().iter().map(|v| (v["url"].as_str().unwrap().to_string(), v["pos"].clone())).collect::<serde_json::Map<_, _>>(),
+                "abos": sorted(self.0.subs().0.into_iter().map(|s| s.channel).collect()),
+                "spaeter": sorted(lists["later"].as_array().unwrap().iter().map(|v| v["url"].as_str().unwrap().to_string()).collect()),
+            })
+        }
+    }
+
+    #[test]
+    fn shared_cases() {
+        run_client(false, Shared::default);
+    }
 
     fn incoming(updated: i64, data: Value) -> Value {
         json!({ "changes": [{ "kind": "video", "key": link(ID), "updated": updated, "data": data }] })

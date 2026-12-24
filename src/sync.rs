@@ -606,6 +606,49 @@ mod tests {
 
     const V: &str = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
 
+    include!("../sync-server/testfaelle.rs");
+
+    struct Shared(Pc, Option<Request>);
+
+    impl Client for Shared {
+        fn request(&mut self) -> Value {
+            self.0.sync.note(&self.0.subs, &self.0.stats);
+            let r = self.0.sync.request(&self.0.subs, &self.0.stats);
+            json!(self.1.insert(r))
+        }
+        fn reply(&mut self, reply: &Value) {
+            // Ohne neue Anfrage gilt die Antwort dem jetzigen Stand
+            let sent = self.1.take().unwrap_or_else(|| self.0.sync.request(&self.0.subs, &self.0.stats));
+            let p = &mut self.0;
+            p.sync.finish(&sent, serde_json::from_value(reply.clone()).unwrap(), &mut p.subs, &mut p.stats);
+        }
+        fn user(&mut self, a: &Value) {
+            let (subs, video, channel) = (&mut self.0.subs, a["video"].as_str().unwrap_or_default(), a["kanal"].as_str().unwrap_or_default());
+            match a["was"].as_str().unwrap() {
+                "stelle" => assert!(subs.set_progress(video, a["pos"].as_f64().unwrap(), a["dur"].as_f64().unwrap())),
+                "gesehen" => assert!(subs.set_watched(video, true)),
+                "vorhanden" => subs.subs.push(Subscription { channel_id: Some(channel.into()), ..sub("https://www.youtube.com/@kanal/videos") }),
+                "abbestellen" => subs.subs.retain(|s| s.channel_id.as_deref() != Some(channel)),
+                w => panic!("{w}"),
+            }
+        }
+        fn state(&self) -> Value {
+            let s = &self.0.subs;
+            let sorted = |mut l: Vec<String>| { l.sort(); l };
+            json!({
+                "gesehen": sorted(s.watched.iter().cloned().collect()),
+                "stelle": s.progress.iter().map(|(k, p)| (k.clone(), json!(p.pos))).collect::<serde_json::Map<_, _>>(),
+                "abos": sorted(s.subs.iter().filter_map(|s| s.channel_id.clone()).collect()),
+                "spaeter": sorted(s.later.iter().map(|l| l.url.clone()).collect()),
+            })
+        }
+    }
+
+    #[test]
+    fn shared_cases() {
+        run_client(true, || Shared(Pc::new(), None));
+    }
+
     fn sub(url: &str) -> Subscription {
         Subscription { url: url.into(), name: url.into(), channel_id: None, hide_words: String::new() }
     }

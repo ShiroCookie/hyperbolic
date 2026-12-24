@@ -331,6 +331,19 @@ pub mod tests {
         assert!(d.sync(&req("a", 1, json!([])), 10).unwrap()["reset"].is_null());
     }
 
+    include!("../testfaelle.rs");
+
+    #[test]
+    fn shared_cases() {
+        for (name, steps) in cases("server") {
+            let mut d = db();
+            for (i, s) in steps.iter().enumerate() {
+                let got = d.sync(&serde_json::from_value(s["anfrage"].clone()).unwrap(), s["zeit"].as_i64().unwrap()).unwrap();
+                assert!(matches(&s["antwort"], &got), "{name}, Schritt {}: {got}", i + 1);
+            }
+        }
+    }
+
     #[test]
     fn key_is_stable() {
         let d = db();

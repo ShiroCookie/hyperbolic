@@ -54,6 +54,18 @@ Zeit und JSON-Inhalt. Je Eintrag gewinnt die neueste Änderung.
 5. **Kein Echo:** Übernommenes nicht als eigene Änderung zurückschicken.
 6. Unbekannte Arten und Felder überspringen, nicht löschen.
 
+## Testfälle
+
+`testfaelle.json` beschreibt die Regeln oben als Abläufe, die Server und Clients bestehen müssen. Hyperbolic, Webplayer und Server prüfen
+sie in ihren Tests, andere Clients können dieselbe Datei nehmen (Beispiel: `testfaelle.rs`).
+
+- `client`: Schritte sind `anfrage` (muss der Client jetzt schicken), `antwort` (bekommt er), `nutzer` (was der Nutzer tut) und `stand`
+  (was der Client danach zeigen muss). Kommt nach `anfrage` keine `antwort`, ist die Anfrage gescheitert.
+- `server`: `anfrage` zur Serverzeit `zeit` und die erwartete `antwort`.
+- Geprüft wird nur, was dasteht, zusätzliche Felder stören nicht. `changes` muss genau diese Einträge enthalten, in beliebiger
+  Reihenfolge. `{"ab": n}` heißt mindestens `n`.
+- `vorhanden`: Daten von vor dem Beitreten. Gilt nicht für Clients, die immer leer starten.
+
 ## Arten
 
 Zeiten in Sekunden, sofern nicht anders angegeben. `timestamp`, `created` und `at` sind Unix-Zeit in Sekunden.

@@ -16,7 +16,7 @@ Oberfläche, Doku, Kommentare und Commits sind auf Deutsch, kurz und ohne Fachja
 Die Android-App FerroDL liegt in einem eigenen Repo und wird dort von einer anderen Session gepflegt. Hier nie mitändern.
 Betrifft eine Änderung am Abgleich auch sie, dort Bescheid geben.
 
-**Abgleich:** Maßgeblich ist `sync-server/PROTOKOLL.md`. Clients sind `src/sync.rs`, `player/src/sync.rs` und FerroDL.
+**Abgleich:** Maßgeblich ist `sync-server/PROTOKOLL.md`. Die Regeln stehen als gemeinsame Testfälle in `sync-server/testfaelle.json`, neue Regeln dort zuerst eintragen. Clients sind `src/sync.rs`, `player/src/sync.rs` und FerroDL.
 
 ## Testen
 
