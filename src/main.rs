@@ -503,18 +503,7 @@ impl HyperApp {
         let cfg_dir = cfg.output_dir.clone();
         let mut sync = sync::Sync::load();
         let (subs, stats) = (subs::Subs::load(), stats::Stats::load());
-        // Fehlt eine Datei, ist das keine Löschung, die auf die anderen Geräte gehört
-        // Lässt sie sich nur nicht öffnen, ist sie vielleicht heil: dann bis zum nächsten Start gar nicht abgleichen
-        sync.paused = store::is_locked(&subs::Subs::path()) || store::is_locked(&stats::Stats::path());
-        if sync.paused {
-            store::lock(&sync::Sync::path(), "Abgleich angehalten");
-        }
-        let mut from_server = !sync.paused && subs.is_none() && sync.restore(sync::SUBS_KINDS);
-        from_server |= !sync.paused && stats.is_none() && sync.restore(sync::STATS_KINDS);
-        if from_server {
-            sync.save();
-        }
-        let sync_error = sync.paused.then(|| "Angehalten, weil sich eine Datei nicht öffnen lässt. Rechte prüfen und Hyperbolic neu starten.".to_string());
+        let from_server = sync.check_files(subs.as_ref(), stats.as_ref(), store::is_locked);
         let ui = Ui::new(&cfg, &sync, window, cx);
         let page = match cfg.start_page {
             StartPage::Home => Page::Home,
@@ -590,7 +579,7 @@ impl HyperApp {
             update_ready: false,
             sync,
             sync_busy: false,
-            sync_error,
+            sync_error: None,
             sync_qr: false,
             sync_due: Instant::now(),
             sync_saves: 0,
@@ -612,15 +601,13 @@ impl HyperApp {
 
         // Download-Liste vom letzten Mal (unterbrochene Downloads laufen weiter)
         let saved = queue::load();
-        let locked: Vec<_> = store::locked().into_iter().filter(|(p, _)| *p != sync::Sync::path() || !app.sync.paused).collect();
-        let damaged = store::take_damaged();
+        let (locked, damaged) = (store::locked(), store::take_damaged());
+        let names = |l: &[PathBuf]| l.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy()).collect::<Vec<_>>().join(", ");
         if !locked.is_empty() {
-            let names: Vec<_> = locked.iter().filter_map(|(p, _)| p.file_name()).map(|n| n.to_string_lossy()).collect();
-            app.show_error(format!("{} lässt sich nicht öffnen und bleibt unangetastet. Änderungen daran gehen beim Beenden verloren. Bitte Rechte prüfen und neu starten.", names.join(", ")), cx);
+            app.show_error(format!("{} lässt sich nicht öffnen und bleibt unangetastet. Änderungen daran gehen beim Beenden verloren. Bitte Rechte prüfen und neu starten.", names(&locked)), cx);
         } else if !damaged.is_empty() {
-            let names: Vec<_> = damaged.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy()).collect();
             let help = if from_server { "Der Stand kommt vom Sync-Server zurück." } else { "Unter Einstellungen → Backup lässt sich eine Sicherung einspielen." };
-            app.show_error(format!("Eine Datei war beschädigt und ist aufgehoben als {}. {help}", names.join(", ")), cx);
+            app.show_error(format!("Eine Datei war beschädigt und ist aufgehoben als {}. {help}", names(&damaged)), cx);
         }
         for saved in queue::restore(saved, app.cfg.resume_downloads) {
             let id = app.next_id;
@@ -1063,7 +1050,7 @@ impl HyperApp {
         if self.progress_dirty {
             self.save_progress();
         }
-        if self.sync.active() && self.sync.note(&self.subs, &self.stats) {
+        if self.sync.ready() && self.sync.note(&self.subs, &self.stats) {
             self.sync.save();
             // Noch schnell abliefern, aber nur, wenn der Server zuletzt da war. Sonst beim nächsten Start.
             if self.sync_error.is_none() && self.sync.last_ok > 0 {

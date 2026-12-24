@@ -63,7 +63,7 @@ impl HyperApp {
     }
 
     pub(crate) fn restore_backup(&mut self, b: backup::Backup, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((p, _)) = store::locked().first() {
+        if let Some(p) = store::locked().first() {
             self.show_error(format!("Abgebrochen: {} lässt sich nicht öffnen. Bitte erst die Rechte prüfen und Hyperbolic neu starten.", p.display()), cx);
             return;
         }

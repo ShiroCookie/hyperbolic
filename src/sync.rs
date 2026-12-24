@@ -9,7 +9,7 @@ use crate::subs::{self, Later, Progress, Subs, Subscription};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// So viele Änderungen höchstens je Anfrage
@@ -297,6 +297,9 @@ impl Sync {
     }
 
     pub fn save(&self) {
+        if self.paused {
+            return; // der Stand ist unvollständig
+        }
         // Enthält den Zugangsschlüssel: nur für den Nutzer lesbar
         if let Ok(s) = serde_json::to_string(self) {
             let _ = crate::store::write(&Self::path(), &s, true);
@@ -305,11 +308,8 @@ impl Sync {
 
     /// Diese Arten fehlen hier nach einem Dateischaden. Das sind keine Löschungen: wieder vom Server
     /// holen. `true`, wenn es etwas zu holen gibt.
-    pub fn restore(&mut self, kinds: &[&str]) -> bool {
-        let mut any = false;
-        for k in kinds {
-            any |= self.known.get(*k).is_some_and(|m| m.values().any(|k| k.h.is_some()));
-        }
+    fn restore(&mut self, kinds: &[&str]) -> bool {
+        let any = kinds.iter().any(|k| self.known.get(*k).is_some_and(|m| m.values().any(|k| k.h.is_some())));
         if any {
             self.known.retain(|k, _| !kinds.contains(&k.as_str()));
             (self.since, self.joined) = (0, false);
@@ -317,8 +317,29 @@ impl Sync {
         any
     }
 
+    /// Beim Start: Fehlt eine der beiden Dateien, ist das keine Löschung, die auf die anderen Geräte gehört.
+    /// `true`, wenn der Stand vom Server zurückkommt.
+    pub fn check_files(&mut self, subs: Option<&Subs>, stats: Option<&Stats>, locked: impl Fn(&Path) -> bool) -> bool {
+        // Lässt sie sich nur nicht öffnen, ist sie vielleicht heil: dann bis zum nächsten Start gar nicht abgleichen
+        self.paused = locked(&Subs::path()) || locked(&Stats::path());
+        let mut missing = false;
+        if !self.paused {
+            missing |= subs.is_none() && self.restore(SUBS_KINDS);
+            missing |= stats.is_none() && self.restore(STATS_KINDS);
+        }
+        if missing {
+            self.save();
+        }
+        missing
+    }
+
     pub fn active(&self) -> bool {
         !self.url.is_empty() && !self.key.is_empty()
+    }
+
+    /// Verbunden und nicht angehalten: Nur dann darf etwas an den Server gehen
+    pub fn ready(&self) -> bool {
+        self.active() && !self.paused
     }
 
     /// Mit einem Server verbinden. Beim ersten Abgleich wird zusammengeführt.
@@ -374,7 +395,8 @@ impl Sync {
 
     /// Änderungen seit dem letzten Mal festhalten. `true`, wenn es welche gibt.
     pub fn note(&mut self, subs: &Subs, stats: &Stats) -> bool {
-        self.note_at(&self.collect(subs, stats), now_ms())
+        // Angehalten sähe alles aus wie gelöscht
+        !self.paused && self.note_at(&self.collect(subs, stats), now_ms())
     }
 
     fn note_at(&mut self, current: &Records, now: i64) -> bool {
@@ -745,6 +767,12 @@ mod tests {
             assert_eq!(p.stats.totals["x"], 2);
         }
         assert_eq!((a.sync(&mut s), b.sync(&mut s)), (0, 0));
+        // Nur nicht zu öffnen: nichts anfassen, nur anhalten
+        let known = serde_json::to_string(&a.sync).unwrap();
+        assert!(!a.sync.check_files(None, Some(&a.stats), |p| p == Subs::path()));
+        assert!(!a.sync.ready() && !a.sync.note(&Subs::default(), &Stats::default()));
+        assert_eq!(serde_json::to_string(&a.sync).unwrap(), known);
+        assert!(!a.sync.check_files(Some(&a.subs), Some(&a.stats), |_| false) && !a.sync.paused);
         // Neu installiert, noch nie abgeglichen: nichts zu tun
         assert!(!Pc::new().sync.restore(SUBS_KINDS));
     }

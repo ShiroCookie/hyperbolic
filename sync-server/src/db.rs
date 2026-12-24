@@ -75,6 +75,8 @@ impl Db {
         c.execute_batch(
             &format!("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; {TABLES}"),
         )?;
+        // Kennung der Datenbank, bleibt für immer gleich und steht auch in ihren Sicherungen
+        c.execute("INSERT OR IGNORE INTO meta VALUES ('id', lower(hex(randomblob(16))))", [])?;
         if old && !known {
             // Aus Version 0.4 oder älter: Mehr als alles hat noch kein Gerät bekommen
             c.execute("INSERT INTO positions SELECT id, (SELECT coalesce(max(seq), 0) FROM records) FROM devices", [])?;
@@ -89,16 +91,17 @@ impl Db {
 
     /// Schlüssel, die in `old` gelöscht wurden, gelten auch in der Sicherung `new` nicht mehr. Nur wenn beide
     /// dieselbe Datenbank sind: Eine frisch angelegte kennt die alten Schlüssel gar nicht.
-    fn drop_revoked(old: &Connection, new: &Connection) -> Result<()> {
-        let own = |c: &Connection| c.query_row("SELECT value FROM meta WHERE name = 'key'", [], |r| r.get::<_, String>(0));
-        if own(old)? != own(new)? {
+    fn drop_revoked(old: &Connection, new: &Self) -> Result<()> {
+        // Sicherungen von vor 0.5.2 haben noch keine Kennung, dann verrät es der Hauptschlüssel
+        let marks = |c: &Connection| c.prepare("SELECT name, value FROM meta WHERE name IN ('id', 'key')")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<(String, String)>>>();
+        let theirs = marks(&new.0)?;
+        if !marks(old)?.iter().any(|m| theirs.contains(m)) {
             return Ok(());
         }
         let given: i64 = old.query_row("SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name = 'keys'", [], |r| r.get(0))?;
         let valid = old.prepare("SELECT hash FROM keys")?.query_map([], |r| r.get(0))?.collect::<Result<Vec<String>>>()?;
-        let all = new.prepare("SELECT id, hash FROM keys WHERE id <= ?1")?.query_map([given], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<(i64, String)>>>()?;
-        for (id, _) in all.iter().filter(|(_, h)| !valid.contains(h)) {
-            new.execute("DELETE FROM keys WHERE id = ?1", [id])?;
+        for k in new.keys()?.iter().filter(|k| k.id <= given && !valid.contains(&k.hash)) {
+            new.remove_key(k.id)?;
         }
         Ok(())
     }
@@ -109,32 +112,32 @@ impl Db {
         // Jedes Mal ein eigener Name, sonst ginge beim zweiten Einspielen der ursprüngliche Stand verloren
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let before = (at..).map(|t| dir.join(format!("vor-wiederherstellung-{t}.db"))).find(|p| !p.exists()).unwrap();
-        let broken = |_| "Das ist keine Sicherung des Sync-Servers, oder sie ist beschädigt".to_string();
-        let c = Connection::open(new).map_err(broken)?;
-        let ok: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0)).map_err(broken)?;
-        let records = c.query_row("SELECT count(*) FROM records", [], |r| r.get(0)).map_err(broken)?;
+        const BROKEN: &str = "Das ist keine Sicherung des Sync-Servers, oder sie ist beschädigt";
+        let c = Connection::open(new).map_err(|_| BROKEN)?;
+        let ok: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0)).map_err(|_| BROKEN)?;
+        let records = c.query_row("SELECT count(*) FROM records", [], |r| r.get(0)).map_err(|_| BROKEN)?;
         if ok != "ok" {
-            return Err(broken(rusqlite::Error::InvalidQuery));
+            return Err(BROKEN.into());
         }
         // Sicherungen aus alten Versionen haben manche Tabelle noch nicht
         c.execute_batch(TABLES).map_err(|e| e.to_string())?;
+        let c = Self(c);
         // Wer „Angemeldet bleiben“ gewählt hatte, meldet sich neu an
-        c.execute("DELETE FROM sessions", []).map_err(|e| e.to_string())?;
+        c.end_sessions(None).map_err(|e| e.to_string())?;
         let replaced = path.exists();
         if replaced {
             // Klappt nur, wenn kein Server die Datei offen hat, und räumt die Dateien daneben auf
             let old = Connection::open(&path).map_err(|e| e.to_string())?;
             old.busy_timeout(std::time::Duration::from_secs(1)).map_err(|e| e.to_string())?;
-            match old.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get::<_, String>(0)) {
-                Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => return Err("Der Server läuft noch. Bitte erst anhalten.".into()),
-                _ => {}
+            if let Err(e) = old.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get::<_, String>(0)) && e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) {
+                return Err("Der Server läuft noch. Bitte erst anhalten.".into());
             }
             // Ist die alte Datenbank defekt, lässt sich das nicht feststellen. Die Liste der Schlüssel zeigt dann, was gilt.
             let _ = Self::drop_revoked(&old, &c);
             drop(old);
         }
-        let keys = c.prepare("SELECT name FROM keys ORDER BY id").and_then(|mut q| q.query_map([], |r| r.get(0))?.collect()).map_err(|e: rusqlite::Error| e.to_string())?;
-        c.close().map_err(|(_, e)| e.to_string())?;
+        let keys = c.keys().map_err(|e| e.to_string())?.into_iter().map(|k| k.name).collect();
+        c.0.close().map_err(|(_, e)| e.to_string())?;
         if replaced {
             std::fs::rename(&path, &before).map_err(|e| e.to_string())?;
             for end in ["-wal", "-shm"] {
@@ -261,7 +264,7 @@ impl Db {
         }
         let seq = last.unwrap_or(r.since);
         // Nie kleiner: Kommt die Antwort nicht an, fragt das Gerät mit seinem alten Stand weiter
-        self.0.execute("INSERT INTO positions VALUES (?1, ?2) ON CONFLICT (device) DO UPDATE SET seq = max(seq, ?2)", params![r.device, seq])?;
+        self.0.execute("INSERT INTO positions VALUES (?1, ?2) ON CONFLICT (device) DO UPDATE SET seq = ?2 WHERE seq < ?2", params![r.device, seq])?;
         Ok(json!({ "seq": seq, "more": more, "changes": changes }))
     }
 
@@ -378,6 +381,8 @@ pub mod tests {
             d.backup(&dir.join(copy)).unwrap();
         }
         d.remove_key(2).unwrap();
+        // Auch ein neuer Hauptschlüssel ändert nichts daran, welche Datenbank es ist
+        d.renew("key").unwrap();
         drop(d);
         assert_eq!(Db::restore(&dir, &dir.join("kopie")).unwrap().keys, ["bleibt"]);
         let d = Db::open(&dir.join("sync.db")).unwrap();

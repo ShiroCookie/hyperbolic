@@ -84,10 +84,10 @@ def ready(url):
     raise RuntimeError(f"{url} startet nicht")
 
 
-def sync(device, *changes):
+def sync(device, *changes, key=KEY):
     """Wie ein weiteres Gerät: schickt Änderungen und bekommt alles"""
-    body = {"device": device, "name": device, "app": "Test 1.0", "since": 0, "changes": [{"kind": k, "key": key, "updated": int(time.time() * 1000), "data": d} for k, key, d in changes]}
-    r = urllib.request.Request(f"{sync_url}/api/sync", json.dumps(body).encode(), {"Authorization": f"Bearer {KEY}"})
+    body = {"device": device, "name": device, "app": "Test 1.0", "since": 0, "changes": [{"kind": k, "key": name, "updated": int(time.time() * 1000), "data": d} for k, name, d in changes]}
+    r = urllib.request.Request(f"{sync_url}/api/sync", json.dumps(body).encode(), {"Authorization": f"Bearer {key}"})
     return {(c["kind"], c["key"]): c["data"] for c in json.load(direct.open(r))["changes"]}
 
 
@@ -244,9 +244,11 @@ class Player(Case):
 
 
 class SyncServer(Case):
-    def login(self):
+    def login(self, remember=False):
         self.page.goto(admin_url)
         self.page.fill("#key", PASSWORD)
+        if remember:
+            self.page.check("#remember")
         self.page.click("#login button")
         self.page.wait_for_selector("#devices li")
 
@@ -263,13 +265,12 @@ class SyncServer(Case):
         self.page.click("#newkey button")
         self.page.wait_for_function("k => plain.value && plain.value !== k", arg=KEY)
         own = self.page.input_value("#plain")
-        send = lambda: direct.open(urllib.request.Request(f"{sync_url}/api/sync", b'{"device":"eigen"}', {"Authorization": f"Bearer {own}"})).status
-        self.assertEqual(send(), 200)
+        sync("eigen", key=own)
         self.page.on("dialog", lambda d: d.accept())
         self.page.locator("#keys li:has-text('Webplayer') button").click()
         self.page.wait_for_function("() => !keys.textContent.includes('Webplayer')")
         with self.assertRaises(urllib.error.HTTPError):
-            send()
+            sync("eigen", key=own)
 
     def test_statistics_per_device(self):
         self.login()
@@ -291,11 +292,7 @@ class SyncServer(Case):
         self.assertEqual(self.page.locator("#tiles .v").all_text_contents(), before)
 
     def test_remembered_login_and_logout(self):
-        self.page.goto(admin_url)
-        self.page.fill("#key", PASSWORD)
-        self.page.check("#remember")
-        self.page.click("#login button")
-        self.page.wait_for_selector("#devices li")
+        self.login(remember=True)
         self.page.close()
         self.page = self.new_page()
         self.page.goto(admin_url)

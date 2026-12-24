@@ -4,7 +4,7 @@ use super::*;
 
 impl HyperApp {
     pub(crate) fn check_sync(&mut self, cx: &mut Context<Self>) {
-        if !self.sync.active() || self.sync.paused {
+        if !self.sync.ready() {
             return;
         }
         let saves = subs::SAVES.load(Ordering::Relaxed);
@@ -22,7 +22,7 @@ impl HyperApp {
     }
 
     pub(crate) fn run_sync(&mut self, cx: &mut Context<Self>) {
-        if self.sync_busy || !self.sync.active() || self.sync.paused {
+        if self.sync_busy || !self.sync.ready() {
             return;
         }
         self.sync_busy = true;
@@ -128,6 +128,8 @@ impl HyperApp {
         let on = self.sync.active();
         let status = if self.sync_busy {
             "Wird abgeglichen…".to_string()
+        } else if self.sync.paused {
+            "Angehalten, weil sich eine Datei nicht öffnen lässt. Rechte prüfen und Hyperbolic neu starten".to_string()
         } else if let Some(e) = &self.sync_error {
             format!("{e}. Änderungen werden gemerkt und später abgeglichen")
         } else if on && self.sync.last_ok > 0 {
@@ -135,7 +137,7 @@ impl HyperApp {
         } else {
             "Nicht verbunden".to_string()
         };
-        let color = if self.sync_error.is_some() { cx.theme().danger } else { muted };
+        let color = if self.sync.paused || self.sync_error.is_some() { cx.theme().danger } else { muted };
         let field = |i: &Entity<InputState>| div().w(px(400.)).child(Input::new(i).disabled(on));
         let web = self.sync.web_link();
         Self::section("Sync")

@@ -8,23 +8,22 @@ use std::sync::Mutex;
 /// Beiseitegelegte Dateien, für den Hinweis beim Start
 static DAMAGED: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
 
-/// Vorhanden, aber nicht zu öffnen (Rechte, Lesefehler) – samt Grund. Sie kann heil sein, darum bleibt sie
+/// Vorhanden, aber nicht zu öffnen (Rechte, Lesefehler). Sie kann heil sein, darum bleibt sie
 /// liegen, und `write` rührt sie bis zum nächsten Start nicht an.
-static LOCKED: Mutex<Vec<(PathBuf, String)>> = Mutex::new(vec![]);
+static LOCKED: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
 
-pub fn locked() -> Vec<(PathBuf, String)> {
+pub fn locked() -> Vec<PathBuf> {
     LOCKED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 pub fn is_locked(path: &Path) -> bool {
-    locked().iter().any(|(p, _)| p == path)
+    locked().iter().any(|p| p == path)
 }
 
-/// Bis zum nächsten Start nicht mehr schreiben
-pub fn lock(path: &Path, why: &str) {
+fn lock(path: &Path, why: &str) {
     if !is_locked(path) {
         crate::log::push(crate::log::Level::Error, "Hyperbolic", &format!("{} wird nicht angerührt: {why}", path.display()));
-        LOCKED.lock().unwrap_or_else(|e| e.into_inner()).push((path.to_path_buf(), why.into()));
+        LOCKED.lock().unwrap_or_else(|e| e.into_inner()).push(path.to_path_buf());
     }
 }
 
