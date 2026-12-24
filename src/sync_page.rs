@@ -4,7 +4,7 @@ use super::*;
 
 impl HyperApp {
     pub(crate) fn check_sync(&mut self, cx: &mut Context<Self>) {
-        if !self.sync.active() {
+        if !self.sync.active() || self.sync.paused {
             return;
         }
         let saves = subs::SAVES.load(Ordering::Relaxed);
@@ -22,7 +22,7 @@ impl HyperApp {
     }
 
     pub(crate) fn run_sync(&mut self, cx: &mut Context<Self>) {
-        if self.sync_busy || !self.sync.active() {
+        if self.sync_busy || !self.sync.active() || self.sync.paused {
             return;
         }
         self.sync_busy = true;

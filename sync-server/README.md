@@ -80,8 +80,12 @@ docker compose run --rm -T hyperbolic-sync --restore < sync-sicherung.db
 docker compose up -d
 ```
 
-Der bisherige Stand bleibt im Volume als `vor-wiederherstellung.db`. Die Geräte müssen nicht neu gekoppelt werden: Sie merken beim nächsten
+Der bisherige Stand bleibt im Volume als `vor-wiederherstellung-<Zeit>.db`. Die Geräte müssen nicht neu gekoppelt werden: Sie merken beim nächsten
 Abgleich, dass die Datenbank ersetzt wurde, und bringen mit, was seit der Sicherung dazukam.
+
+Schlüssel und Passwort gelten danach wie in der Sicherung, „Angemeldet bleiben“ endet. Seitdem gelöschte Geräteschlüssel bleiben gelöscht,
+solange die bisherige Datenbank noch lesbar und dieselbe ist und kein eigener `SYNC_KEY` gesetzt ist. Der Befehl zeigt, welche jetzt gelten:
+bitte kurz prüfen.
 
 *Daten herunterladen* auf der Webseite ist etwas anderes: eine lesbare Datei mit allen Einträgen, die sich in Hyperbolic unter
 *Einstellungen → Sync* einlesen lässt.

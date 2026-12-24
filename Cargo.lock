@@ -3276,7 +3276,7 @@ dependencies = [
 
 [[package]]
 name = "hyperbolic"
-version = "0.13.7"
+version = "0.13.8"
 dependencies = [
  "dirs 7.0.0",
  "gpui-kit",

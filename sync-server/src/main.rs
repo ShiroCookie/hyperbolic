@@ -75,7 +75,14 @@ fn main() {
         let done = copied.map_err(|e| e.to_string()).and_then(|_| db::Db::restore(&dir, &new));
         let _ = std::fs::remove_file(&new);
         return match done {
-            Ok(n) => println!("Wiederhergestellt: {n} Einträge. Der bisherige Stand liegt als vor-wiederherstellung.db daneben."),
+            Ok(r) => {
+                println!("Wiederhergestellt: {} Einträge.", r.records);
+                if let Some(b) = r.before {
+                    println!("Der bisherige Stand liegt daneben: {}", b.display());
+                }
+                println!("Zugangsschlüssel und Passwort gelten jetzt wie in der Sicherung.");
+                println!("Gültige Geräteschlüssel: {}. Fremde oder verlorene auf der Webseite löschen.", if r.keys.is_empty() { "keine".into() } else { r.keys.join(", ") });
+            }
             Err(e) => fail("--restore", &e),
         };
     }

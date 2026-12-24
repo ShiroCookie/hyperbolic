@@ -81,6 +81,11 @@ pub struct Sync {
     off: Vec<String>,
     /// Art -> Schlüssel -> Stand
     known: BTreeMap<String, BTreeMap<String, Known>>,
+    /// Ist `Known::other` überall bekannt? 0: Stand von vor 0.13.7, 1: wird gerade nachgeholt, 2: ja
+    origins: u8,
+    /// subs.json oder stats.json ist nicht zu öffnen: Was hier fehlt, ist dann keine Änderung
+    #[serde(skip)]
+    pub paused: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -196,6 +201,13 @@ fn collect(subs: &Subs, stats: &Stats) -> Records {
         put("totals", k.clone(), v.clone());
     }
     out
+}
+
+/// Statistik, von der bekannt ist, dass sie von einem anderen Gerät stammt
+fn foreign(stats: &Stats) -> Vec<(&'static str, String)> {
+    let sponsor = stats.entries.iter().filter(|e| e.foreign).map(|e| ("sponsor", stat_key(e.timestamp, &e.id, &e.url)));
+    let stream = stats.streams.iter().filter(|s| s.entry.foreign).map(|s| ("stream", stat_key(s.created, &s.entry.id, &s.entry.url)));
+    sponsor.chain(stream).collect()
 }
 
 /// Einen Eintrag übernehmen; `own`: stammt von diesem Gerät
@@ -319,7 +331,7 @@ impl Sync {
 
     /// Nächstes Mal wieder ganz von vorn zusammenführen (neuer Server, Backup eingespielt)
     pub fn rejoin(&mut self) {
-        (self.since, self.joined) = (0, false);
+        (self.since, self.joined, self.origins) = (0, false, 2);
         self.known.clear();
         if self.device.is_empty() {
             self.device = std::fs::read_to_string("/proc/sys/kernel/random/uuid").map(|s| s.trim().to_string()).unwrap_or_else(|_| format!("{:x}", now_ms()));
@@ -423,10 +435,25 @@ impl Sync {
             // Der Server hat jetzt einen älteren oder leeren Bestand. Alles noch einmal anbieten, mit den
             // richtigen Zeiten: So gewinnt, was seit der Sicherung dazukam.
             (self.since, self.joined) = (0, false);
+            if self.origins < 2 {
+                // Noch nicht nachgeholt: wenigstens das, was die Statistik selbst weiß
+                self.origins = 1;
+                for (kind, key) in foreign(stats) {
+                    if let Some(k) = self.known.get_mut(kind).and_then(|m| m.get_mut(&key)) {
+                        k.other = true;
+                    }
+                }
+            }
             // Fremde Statistik bringt ihr eigenes Gerät mit, sonst stünde sie beim falschen.
             for (kind, m) in &mut self.known {
                 let stats = STATS_KINDS.contains(&kind.as_str());
-                m.values_mut().filter(|k| !stats || !k.other).for_each(|k| k.dirty = true);
+                for k in m.values_mut().filter(|k| !stats || !k.other) {
+                    // Schon abgeglichen, also kein Stand unbekannten Alters mehr (Zeit 1): siehe `stamp`
+                    if !k.dirty {
+                        k.t = k.t.max(2);
+                    }
+                    k.dirty = true;
+                }
             }
             return Outcome { again: true, ..Default::default() };
         }
@@ -447,6 +474,15 @@ impl Sync {
             self.joined = true;
             out.again = true;
         }
+        match self.origins {
+            _ if reply.more => {}
+            0 => {
+                // Einmal alles ansehen, um die Herkunft nachzutragen. Erst jetzt: Mit `since` 0 fiele eine ersetzte Datenbank nicht auf.
+                (self.since, self.origins) = (0, 1);
+                out.again = true;
+            }
+            _ => self.origins = 2,
+        }
         out.again |= reply.more || self.known.values().flat_map(|m| m.values()).any(|k| k.dirty);
         out
     }
@@ -458,6 +494,10 @@ impl Sync {
             let known = self.known.entry(c.kind.clone()).or_default().entry(c.key.clone()).or_default();
             if known.dirty && known.t > c.updated {
                 continue; // eigene Änderung ist neuer und geht mit der nächsten Anfrage raus
+            }
+            if self.origins == 1 && !known.dirty && known.t == c.updated {
+                known.other = c.device != self.device;
+                continue; // schon bekannt, es fehlte nur die Herkunft
             }
             *known = Known { t: c.updated, h: None, dirty: false, other: c.device != self.device };
             apply(&c.kind, &c.key, &c.data, c.device == self.device, subs, stats, &mut out);
@@ -707,6 +747,35 @@ mod tests {
         assert_eq!((a.sync(&mut s), b.sync(&mut s)), (0, 0));
         // Neu installiert, noch nie abgeglichen: nichts zu tun
         assert!(!Pc::new().sync.restore(SUBS_KINDS));
+    }
+
+    #[test]
+    fn origin_is_added_to_old_files() {
+        let (mut s, mut a, mut b) = (Fake::default(), Pc::new(), Pc::new());
+        let d = |id: &str| Download { timestamp: 1, id: id.into(), title: id.into(), site: "Youtube".into(), duration: 1.0, bytes: 1 };
+        a.stats.downloads = vec![d("a")];
+        b.stats.downloads = vec![d("b")];
+        for _ in 0..2 {
+            a.sync(&mut s);
+            b.sync(&mut s);
+        }
+        // sync.json, wie 0.13.6 sie schrieb
+        let mut old = serde_json::to_value(&a.sync).unwrap();
+        old.as_object_mut().unwrap().remove("origins");
+        for k in old["known"]["download"].as_object_mut().unwrap().values_mut() {
+            k.as_object_mut().unwrap().remove("other");
+        }
+        a.sync = serde_json::from_value(old).unwrap();
+        assert_eq!(a.sync(&mut s), 0);
+        assert_eq!(a.sync.origins, 2);
+        // Eine leere Datenbank bekommt vom PC nur seinen eigenen Download
+        let mut s = Fake::default();
+        let r = a.sync.request(&a.subs, &a.stats);
+        let reset = Reply { seq: 0, more: false, reset: true, web: String::new(), changes: vec![] };
+        a.sync.finish(&r, reset, &mut a.subs, &mut a.stats);
+        a.sync(&mut s);
+        assert_eq!(s.0.iter().map(|x| x.1.key.as_str()).collect::<Vec<_>>(), ["1/a"]);
+        assert_eq!(a.stats.downloads.len(), 2, "hier bleibt beides");
     }
 
     #[test]

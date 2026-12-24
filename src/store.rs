@@ -8,15 +8,47 @@ use std::sync::Mutex;
 /// Beiseitegelegte Dateien, für den Hinweis beim Start
 static DAMAGED: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
 
+/// Vorhanden, aber nicht zu öffnen (Rechte, Lesefehler) – samt Grund. Sie kann heil sein, darum bleibt sie
+/// liegen, und `write` rührt sie bis zum nächsten Start nicht an.
+static LOCKED: Mutex<Vec<(PathBuf, String)>> = Mutex::new(vec![]);
+
+pub fn locked() -> Vec<(PathBuf, String)> {
+    LOCKED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub fn is_locked(path: &Path) -> bool {
+    locked().iter().any(|(p, _)| p == path)
+}
+
+/// Bis zum nächsten Start nicht mehr schreiben
+pub fn lock(path: &Path, why: &str) {
+    if !is_locked(path) {
+        crate::log::push(crate::log::Level::Error, "Hyperbolic", &format!("{} wird nicht angerührt: {why}", path.display()));
+        LOCKED.lock().unwrap_or_else(|e| e.into_inner()).push((path.to_path_buf(), why.into()));
+    }
+}
+
+/// Die Datei hinter einem Link, z. B. in einem Dotfiles-Ordner. Auch wenn es sie (noch) nicht gibt.
+fn target(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).or_else(|_| std::fs::read_link(path).map(|l| path.parent().unwrap_or(Path::new("")).join(l))).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// `None`: Es gibt keine Datei, oder sie ist unlesbar
 pub fn load<T>(path: &Path, parse: impl FnOnce(&str) -> Option<T>) -> Option<T> {
     let text = match std::fs::read_to_string(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        text => text,
+        // Kein Text: der Inhalt ist kaputt
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => None,
+        Err(e) => {
+            lock(path, &e.to_string());
+            return None;
+        }
+        Ok(text) => Some(text),
     };
-    if let Some(v) = text.ok().and_then(|t| parse(&t)) {
+    if let Some(v) = text.and_then(|t| parse(&t)) {
         return Some(v);
     }
+    let path = &target(path);
     let mut aside = path.as_os_str().to_owned();
     aside.push(format!(".defekt-{}", crate::stats::now()));
     let aside = PathBuf::from(aside);
@@ -38,6 +70,10 @@ pub fn take_damaged() -> Vec<PathBuf> {
 /// `private`: nur für den Nutzer lesbar
 pub fn write(path: &Path, text: &str, private: bool) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
+    if is_locked(path) {
+        return Err(std::io::Error::other("Die vorhandene Datei ist nicht lesbar und bleibt unangetastet"));
+    }
+    let path = &target(path);
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
@@ -48,6 +84,9 @@ pub fn write(path: &Path, text: &str, private: bool) -> std::io::Result<()> {
     let _ = std::fs::remove_file(&tmp);
     let written = (|| {
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(if private { 0o600 } else { 0o666 }).open(&tmp)?;
+        if !private && let Ok(old) = std::fs::metadata(path) {
+            f.set_permissions(old.permissions())?;
+        }
         f.write_all(text.as_bytes())?;
         // Erst wirklich auf der Platte, dann umbenennen: hält auch einen Stromausfall aus
         f.sync_all()?;
@@ -80,5 +119,32 @@ mod tests {
             assert_eq!(std::fs::read(aside).unwrap(), bad);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn links_and_permissions_stay() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = std::env::temp_dir().join(format!("hyp-link-{}", std::process::id()));
+        let (real, link) = (dir.join("dotfiles/x.toml"), dir.join("x.toml"));
+        std::fs::create_dir_all(&dir).unwrap();
+        symlink("dotfiles/x.toml", &link).unwrap();
+        // Auch wenn das Ziel noch fehlt
+        write(&link, "1", false).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+        write(&link, "2", false).unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "2");
+        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o640);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn files_that_cannot_be_opened_stay() {
+        // Ein Ordner lässt sich nie als Datei lesen, auch nicht als root
+        let p = std::env::temp_dir().join(format!("hyp-locked-{}", std::process::id()));
+        std::fs::create_dir_all(&p).unwrap();
+        assert_eq!(json::<Vec<u32>>(&p), None);
+        assert!(p.is_dir() && is_locked(&p) && write(&p, "[]", false).is_err());
+        std::fs::remove_dir_all(p).unwrap();
     }
 }

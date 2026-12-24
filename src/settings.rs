@@ -63,6 +63,10 @@ impl HyperApp {
     }
 
     pub(crate) fn restore_backup(&mut self, b: backup::Backup, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((p, _)) = store::locked().first() {
+            self.show_error(format!("Abgebrochen: {} lässt sich nicht öffnen. Bitte erst die Rechte prüfen und Hyperbolic neu starten.", p.display()), cx);
+            return;
+        }
         // Ohne Sicherung des jetzigen Stands nichts überschreiben
         if let Err(e) = backup::to_json(&self.cfg, &self.subs, &self.stats).and_then(|s| backup::write(&backup::safety_path(), &s)) {
             self.show_error(format!("Abgebrochen, der jetzige Stand ließ sich nicht sichern: {e}"), cx);

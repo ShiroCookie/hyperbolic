@@ -22,10 +22,40 @@ pub struct DeviceKey {
     pub seen: Option<i64>,
 }
 
+const TABLES: &str = "
+CREATE TABLE IF NOT EXISTS records (
+    kind TEXT NOT NULL, key TEXT NOT NULL,
+    updated INTEGER NOT NULL, device TEXT NOT NULL,
+    data TEXT,               -- JSON, NULL = gelöscht
+    seq INTEGER NOT NULL,    -- fortlaufend: was hat sich seit … geändert?
+    PRIMARY KEY (kind, key)
+) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS records_seq ON records (seq);
+CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, app TEXT NOT NULL, seen INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS positions (device TEXT PRIMARY KEY, seq INTEGER NOT NULL) WITHOUT ROWID; -- höchste Nummer, die ein Gerät bekommen hat
+CREATE TABLE IF NOT EXISTS keys (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+    hash TEXT NOT NULL UNIQUE, -- SHA-256, der Schlüssel selbst wird nicht gespeichert
+    limited INTEGER NOT NULL,
+    device TEXT,               -- eingeschränkte Schlüssel gelten nur für das erste Gerät, das sie benutzt
+    created INTEGER NOT NULL, seen INTEGER);
+CREATE TABLE IF NOT EXISTS sessions (hash TEXT PRIMARY KEY, until INTEGER NOT NULL) WITHOUT ROWID; -- „Angemeldet bleiben“
+CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);";
+
 fn record(r: &Row) -> Result<(i64, Value)> {
     let data: Option<String> = r.get(4)?;
     let data = data.and_then(|d| serde_json::from_str(&d).ok()).unwrap_or(Value::Null);
     Ok((r.get(5)?, json!({ "kind": r.get::<_, String>(0)?, "key": r.get::<_, String>(1)?, "updated": r.get::<_, i64>(2)?, "device": r.get::<_, String>(3)?, "data": data })))
+}
+
+/// Ergebnis von `Db::restore`
+#[derive(Debug)]
+pub struct Restored {
+    pub records: i64,
+    /// Namen der Geräteschlüssel, die jetzt gelten
+    pub keys: Vec<String>,
+    /// Hier liegt der bisherige Stand
+    pub before: Option<std::path::PathBuf>,
 }
 
 impl Db {
@@ -43,27 +73,7 @@ impl Db {
         let old: bool = c.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'records'", [], |r| r.get(0))?;
         let known: bool = c.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'positions'", [], |r| r.get(0))?;
         c.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA temp_store = MEMORY;
-             CREATE TABLE IF NOT EXISTS records (
-                 kind TEXT NOT NULL, key TEXT NOT NULL,
-                 updated INTEGER NOT NULL, device TEXT NOT NULL,
-                 data TEXT,               -- JSON, NULL = gelöscht
-                 seq INTEGER NOT NULL,    -- fortlaufend: was hat sich seit … geändert?
-                 PRIMARY KEY (kind, key)
-             ) WITHOUT ROWID;
-             CREATE UNIQUE INDEX IF NOT EXISTS records_seq ON records (seq);
-             CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, app TEXT NOT NULL, seen INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS positions (device TEXT PRIMARY KEY, seq INTEGER NOT NULL) WITHOUT ROWID; -- höchste Nummer, die ein Gerät bekommen hat
-             CREATE TABLE IF NOT EXISTS keys (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
-                 hash TEXT NOT NULL UNIQUE, -- SHA-256, der Schlüssel selbst wird nicht gespeichert
-                 limited INTEGER NOT NULL,
-                 device TEXT,               -- eingeschränkte Schlüssel gelten nur für das erste Gerät, das sie benutzt
-                 created INTEGER NOT NULL, seen INTEGER);
-             CREATE TABLE IF NOT EXISTS sessions (hash TEXT PRIMARY KEY, until INTEGER NOT NULL) WITHOUT ROWID; -- „Angemeldet bleiben“
-             CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);",
+            &format!("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; {TABLES}"),
         )?;
         if old && !known {
             // Aus Version 0.4 oder älter: Mehr als alles hat noch kein Gerät bekommen
@@ -77,18 +87,41 @@ impl Db {
         self.0.execute("VACUUM INTO ?1", [to.to_string_lossy()]).map(drop)
     }
 
-    /// Sicherung einspielen. Der bisherige Stand bleibt als `vor-wiederherstellung.db` liegen. Zurück kommt die Zahl der Einträge.
-    pub fn restore(dir: &Path, new: &Path) -> std::result::Result<i64, String> {
-        let (path, before) = (dir.join("sync.db"), dir.join("vor-wiederherstellung.db"));
+    /// Schlüssel, die in `old` gelöscht wurden, gelten auch in der Sicherung `new` nicht mehr. Nur wenn beide
+    /// dieselbe Datenbank sind: Eine frisch angelegte kennt die alten Schlüssel gar nicht.
+    fn drop_revoked(old: &Connection, new: &Connection) -> Result<()> {
+        let own = |c: &Connection| c.query_row("SELECT value FROM meta WHERE name = 'key'", [], |r| r.get::<_, String>(0));
+        if own(old)? != own(new)? {
+            return Ok(());
+        }
+        let given: i64 = old.query_row("SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name = 'keys'", [], |r| r.get(0))?;
+        let valid = old.prepare("SELECT hash FROM keys")?.query_map([], |r| r.get(0))?.collect::<Result<Vec<String>>>()?;
+        let all = new.prepare("SELECT id, hash FROM keys WHERE id <= ?1")?.query_map([given], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<(i64, String)>>>()?;
+        for (id, _) in all.iter().filter(|(_, h)| !valid.contains(h)) {
+            new.execute("DELETE FROM keys WHERE id = ?1", [id])?;
+        }
+        Ok(())
+    }
+
+    /// Sicherung einspielen. Der bisherige Stand bleibt daneben liegen. Zurück kommt, was jetzt gilt.
+    pub fn restore(dir: &Path, new: &Path) -> std::result::Result<Restored, String> {
+        let path = dir.join("sync.db");
+        // Jedes Mal ein eigener Name, sonst ginge beim zweiten Einspielen der ursprüngliche Stand verloren
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let before = (at..).map(|t| dir.join(format!("vor-wiederherstellung-{t}.db"))).find(|p| !p.exists()).unwrap();
         let broken = |_| "Das ist keine Sicherung des Sync-Servers, oder sie ist beschädigt".to_string();
         let c = Connection::open(new).map_err(broken)?;
         let ok: String = c.query_row("PRAGMA integrity_check", [], |r| r.get(0)).map_err(broken)?;
-        let n = c.query_row("SELECT count(*) FROM records", [], |r| r.get(0)).map_err(broken)?;
+        let records = c.query_row("SELECT count(*) FROM records", [], |r| r.get(0)).map_err(broken)?;
         if ok != "ok" {
             return Err(broken(rusqlite::Error::InvalidQuery));
         }
-        c.close().map_err(|(_, e)| e.to_string())?;
-        if path.exists() {
+        // Sicherungen aus alten Versionen haben manche Tabelle noch nicht
+        c.execute_batch(TABLES).map_err(|e| e.to_string())?;
+        // Wer „Angemeldet bleiben“ gewählt hatte, meldet sich neu an
+        c.execute("DELETE FROM sessions", []).map_err(|e| e.to_string())?;
+        let replaced = path.exists();
+        if replaced {
             // Klappt nur, wenn kein Server die Datei offen hat, und räumt die Dateien daneben auf
             let old = Connection::open(&path).map_err(|e| e.to_string())?;
             old.busy_timeout(std::time::Duration::from_secs(1)).map_err(|e| e.to_string())?;
@@ -96,7 +129,13 @@ impl Db {
                 Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => return Err("Der Server läuft noch. Bitte erst anhalten.".into()),
                 _ => {}
             }
+            // Ist die alte Datenbank defekt, lässt sich das nicht feststellen. Die Liste der Schlüssel zeigt dann, was gilt.
+            let _ = Self::drop_revoked(&old, &c);
             drop(old);
+        }
+        let keys = c.prepare("SELECT name FROM keys ORDER BY id").and_then(|mut q| q.query_map([], |r| r.get(0))?.collect()).map_err(|e: rusqlite::Error| e.to_string())?;
+        c.close().map_err(|(_, e)| e.to_string())?;
+        if replaced {
             std::fs::rename(&path, &before).map_err(|e| e.to_string())?;
             for end in ["-wal", "-shm"] {
                 // Nur noch da, wenn die alte Datenbank defekt war. Zur neuen dürfen sie nicht geraten.
@@ -104,7 +143,7 @@ impl Db {
             }
         }
         std::fs::rename(new, &path).map_err(|e| e.to_string())?;
-        Ok(n)
+        Ok(Restored { records, keys, before: replaced.then_some(before) })
     }
 
     /// 256 Bit Zufall
@@ -305,8 +344,14 @@ pub mod tests {
         drop(d);
         std::fs::write(dir.join("unsinn"), "keine Datenbank, nur etwas Text").unwrap();
         assert!(Db::restore(&dir, &dir.join("unsinn")).unwrap_err().contains("keine Sicherung"));
-        assert_eq!(Db::restore(&dir, &dir.join("kopie")), Ok(10));
-        assert!(dir.join("vor-wiederherstellung.db").exists());
+        std::fs::copy(dir.join("kopie"), dir.join("kopie2")).unwrap();
+        let (one, two) = (Db::restore(&dir, &dir.join("kopie")).unwrap(), Db::restore(&dir, &dir.join("kopie2")).unwrap());
+        assert_eq!((one.records, two.records), (10, 10));
+        // Auch nach dem zweiten Mal ist der ursprüngliche Stand noch da
+        assert_ne!(one.before, two.before);
+        let first = Connection::open(one.before.unwrap()).unwrap();
+        assert_eq!(first.query_row("SELECT count(*) FROM records", [], |r| r.get::<_, i64>(0)), Ok(15));
+        drop(first);
         let mut d = Db::open(&dir.join("sync.db")).unwrap();
         // Der PC kommt zuerst und schickt mehr, als vorher da war
         assert_eq!(d.sync(&req("pc", 15, json!([])), 10).unwrap()["reset"], true);
@@ -316,6 +361,32 @@ pub mod tests {
         assert_eq!(d.sync(&req("handy", 0, json!([])), 10).unwrap()["changes"].as_array().unwrap().len(), 18);
         assert!(d.sync(&req("handy", 18, json!([])), 10).unwrap()["reset"].is_null());
         drop(d);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restore_does_not_bring_back_revoked_access() {
+        let dir = std::env::temp_dir().join(format!("hyp-revoked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = Db::open(&dir.join("sync.db")).unwrap();
+        d.own("key").unwrap();
+        d.add_key("bleibt", "h1", true, 1).unwrap();
+        d.add_key("verloren", "h2", false, 1).unwrap();
+        d.keep_session("s", 1000, 1).unwrap();
+        for copy in ["kopie", "kopie2"] {
+            d.backup(&dir.join(copy)).unwrap();
+        }
+        d.remove_key(2).unwrap();
+        drop(d);
+        assert_eq!(Db::restore(&dir, &dir.join("kopie")).unwrap().keys, ["bleibt"]);
+        let d = Db::open(&dir.join("sync.db")).unwrap();
+        assert!(!d.kept_session("s", 1).unwrap());
+        drop(d);
+        // Leere, neue Datenbank: Sie weiß nichts über alte Schlüssel, also gelten die aus der Sicherung
+        std::fs::remove_file(dir.join("sync.db")).unwrap();
+        Db::open(&dir.join("sync.db")).unwrap().own("key").unwrap();
+        assert_eq!(Db::restore(&dir, &dir.join("kopie2")).unwrap().keys, ["bleibt", "verloren"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
