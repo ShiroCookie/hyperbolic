@@ -30,7 +30,8 @@ main.wide{max-width:none}main.wide video{max-height:88vh}
 #version{font-size:12px;text-align:center;margin-top:28px}
 #title{flex:1;min-width:200px;overflow-wrap:anywhere}
 #bar{margin:18px 0 12px}#bar button[aria-pressed=true]{background:#6a48f2;border-color:#6a48f2;color:#fff}#bar span{flex:1}
-#add{margin-bottom:14px}
+#add,#channels:not(:empty){margin-bottom:14px}
+#channels{display:grid;gap:8px}#channels .card{display:flex;gap:12px;align-items:center;padding:10px 14px}#channels .card>:first-child{flex:1;min-width:0;overflow-wrap:anywhere}#channels .muted{display:block}
 #grid{display:grid;gap:16px;grid-template-columns:repeat(auto-fill,minmax(min(100%,240px),1fr))}
 .v{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden;display:flex;flex-direction:column}.v:hover{border-color:var(--bar)}
 .v>button{border:0;border-radius:0;padding:0;text-align:left;background:none;flex:1;display:flex;flex-direction:column}
@@ -93,9 +94,10 @@ progress{display:block;width:100%;height:4px;accent-color:var(--bar)}
     <label id="seenbox" class="muted"><input type="checkbox" id="seen"> Gesehene zeigen</label>
   </div>
   <form id="add" class="row" hidden>
-    <input id="newsub" aria-label="Kanal abonnieren" placeholder="@name oder Link zum Kanal" autocomplete="off" required>
-    <button class="main">Abonnieren</button>
+    <input id="newsub" aria-label="Kanal abonnieren" placeholder="Kanal suchen, @name oder Link" autocomplete="off" required>
+    <button class="main">Los</button>
   </form>
+  <div id="channels" hidden></div>
   <div id="grid"></div>
   <p id="note" class="muted"></p>
   <p id="version" class="muted"></p>

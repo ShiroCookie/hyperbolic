@@ -341,6 +341,13 @@ async fn answer(app: &Arc<App>, ip: IpAddr, req: Request<Incoming>) -> Response<
                 Err(e) => error(502, &e),
             },
         },
+        "/api/channels" => match v["q"].as_str().unwrap_or_default().trim() {
+            "" => error(400, "Wonach?"),
+            q => match app.videos.channels(q).await {
+                Ok(found) => ok(json!({ "found": found })),
+                Err(e) => error(502, &e),
+            },
+        },
         "/api/open" => {
             let Some(id) = youtube_id(v["url"].as_str().unwrap_or_default()) else { return error(400, "Das ist kein Link zu einem YouTube-Video") };
             // Gleichzeitig die neueste Stelle holen; ein lahmer Sync-Server hält das Video nicht auf
@@ -363,7 +370,9 @@ async fn answer(app: &Arc<App>, ip: IpAddr, req: Request<Incoming>) -> Response<
                 // Beim laufenden Video ist der Kanal schon bekannt
                 let known = match v["id"].as_str().and_then(youtube_id) {
                     Some(id) => app.videos.get(&id).await.ok().filter(|o| crate::feeds::channel_id(&o.channel_id).is_some()).map(|o| (o.channel_id.clone(), o.channel.clone(), format!("https://www.youtube.com/channel/{}/videos", o.channel_id))),
-                    None => None,
+                    // Aus der Kanalsuche kommt der Name gleich mit
+                    None => crate::feeds::channel_id(&input).zip(v["name"].as_str().map(str::trim).filter(|n| !n.is_empty()))
+                        .map(|(id, n)| (id.to_string(), n.chars().take(300).collect(), format!("https://www.youtube.com/channel/{id}/videos"))),
                 };
                 let found = match known {
                     Some(k) => Ok(k),

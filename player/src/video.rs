@@ -261,6 +261,15 @@ impl Videos {
         }).collect())
     }
 
+    /// Kanäle nach Namen suchen
+    pub async fn channels(&self, query: &str) -> Result<Vec<Value>, String> {
+        let query: String = query.chars().map(|c| if c.is_control() { ' ' } else { c }).take(120).collect();
+        // `sp` ist YouTubes Filter „nur Kanäle“
+        let url = Url::parse_with_params("https://www.youtube.com/results", [("search_query", query.trim()), ("sp", "EgIQAg==")]).map_err(|e| e.to_string())?;
+        let _turn = self.extracting.acquire().await.map_err(|e| e.to_string())?;
+        Ok(channels(&ytdlp("Kanalsuche", &["--flat-playlist", "--playlist-end", "8"], url.as_str()).await?))
+    }
+
     pub async fn channel(&self, input: &str) -> Result<(String, String, String), String> {
         let _turn = self.extracting.acquire().await.map_err(|e| e.to_string())?;
         channel(input).await
@@ -343,6 +352,15 @@ fn segments(json: &Value, id: &str) -> Vec<(f64, f64, String)> {
 
 async fn extract(id: &str) -> Result<Value, String> {
     ytdlp(id, &["--no-playlist"], &format!("https://www.youtube.com/watch?v={id}")).await
+}
+
+/// Treffer der Kanalsuche; außer ID und Name kann alles fehlen
+fn channels(j: &Value) -> Vec<Value> {
+    j["entries"].as_array().into_iter().flatten().filter_map(|e| {
+        let id = crate::feeds::channel_id(e["channel_id"].as_str().or(e["id"].as_str())?)?;
+        let name = e["channel"].as_str().or(e["title"].as_str())?;
+        Some(serde_json::json!({ "id": id, "name": name, "handle": e["uploader_id"], "followers": e["channel_follower_count"], "verified": e["channel_is_verified"] == true }))
+    }).collect()
 }
 
 /// Kanal zu einem Link: (Kanal-ID, Name, Link)
@@ -652,6 +670,17 @@ mod tests {
             ("@", None), ("@a b", None), ("@..", None), ("https://evil.de/@x", None), ("--exec", None), ("https://www.youtube.com/feed/subscriptions", None)] {
             assert_eq!(channel_path(i).as_deref(), o, "{i}");
         }
+    }
+
+    #[test]
+    fn channels_from_search() {
+        let id = "UCsBjURrPoezykLs9EqgamOA";
+        let found = channels(&json!({ "entries": [
+            { "id": id, "channel_id": id, "channel": "Fireship", "uploader_id": "@Fireship", "channel_follower_count": 4000000, "channel_is_verified": true },
+            { "id": id, "title": "Nur das Nötigste" }, { "id": "dQw4w9WgXcQ", "title": "Ein Video" }, { "id": id }, null] }));
+        assert_eq!(found, [json!({ "id": id, "name": "Fireship", "handle": "@Fireship", "followers": 4000000, "verified": true }),
+            json!({ "id": id, "name": "Nur das Nötigste", "handle": null, "followers": null, "verified": false })]);
+        assert!(channels(&json!({})).is_empty());
     }
 
     #[test]

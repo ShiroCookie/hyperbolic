@@ -87,6 +87,27 @@ async function subscribe(body) {
   try { const r = await api('subscribe', body); $('err').textContent = ''; await lists(); return r; } catch (e) { $('err').textContent = e.message; }
 }
 
+// Treffer der Kanalsuche unter dem Eingabefeld
+let channels = [];
+const count = new Intl.NumberFormat('de', { notation: 'compact', maximumSignificantDigits: 3 });
+function drawChannels() {
+  $('channels').hidden = $('add').hidden;
+  $('channels').replaceChildren(...channels.map(c => {
+    const on = followed(c.id), about = [c.handle, c.followers != null && count.format(c.followers) + ' Abonnenten'].filter(Boolean).join(' · ');
+    const b = el('button', { type: 'button', textContent: on ? '✓ abonniert' : 'Abonnieren', disabled: on, onclick: () => { b.disabled = true; subscribe({ channel: c.id, name: c.name }).then(drawChannels); } });
+    b.setAttribute('aria-label', c.name + (on ? ' ist abonniert' : ' abonnieren'));
+    return el('div', { className: 'card' }, el('div', {}, el('b', { textContent: c.name + (c.verified ? ' ✓' : ''), title: c.verified ? 'Von YouTube bestätigt' : '' }), el('span', { className: 'muted', textContent: about })), b);
+  }));
+}
+
+async function searchChannels(q) {
+  $('err').textContent = 'Kanäle werden gesucht …';
+  try {
+    channels = (await api('channels', { q })).found; drawChannels();
+    $('err').textContent = channels.length ? '' : 'Kein Kanal gefunden.';
+  } catch (e) { $('err').textContent = e.message; }
+}
+
 function shown() {
   const c = $('channel').value;
   return (data[tab] || []).filter(v => tab !== 'new' || (!c || v.channel_id === c) && (!v.watched || $('seen').checked));
@@ -170,6 +191,7 @@ function draw() {
   const isNew = tab === 'new', c = $('channel').value;
   $('channel').hidden = $('seenbox').hidden = !isNew; $('addsub').hidden = !isNew || !data.sync; $('unfollow').hidden = !isNew || !c;
   if (!isNew) $('add').hidden = true;
+  drawChannels();
   follow();
   document.querySelector('[data-tab=found]').hidden = !data.found.length;
   const items = shown();
@@ -309,8 +331,12 @@ addEventListener('keydown', e => {
 document.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { tab = b.dataset.tab; draw(); });
 $('channel').onchange = $('seen').onchange = draw;
 $('subtitles').onchange = () => { localStorage.subtitles = $('subtitles').value; caption(); };
-$('addsub').onclick = () => { $('add').hidden = !$('add').hidden; if (!$('add').hidden) $('newsub').focus(); };
-$('add').onsubmit = async e => { e.preventDefault(); const r = await subscribe({ channel: $('newsub').value }); if (r) { $('newsub').value = ''; $('add').hidden = true; $('err').textContent = r.name + ' ist abonniert.'; } };
+$('addsub').onclick = () => { $('add').hidden = !$('add').hidden; channels = []; drawChannels(); if (!$('add').hidden) $('newsub').focus(); };
+$('add').onsubmit = async e => {
+  e.preventDefault(); const q = $('newsub').value.trim();
+  if (!/^@\S+$|^https?:|^((www|m)\.)?(youtube\.com|youtu\.be)\/|^UC[\w-]{22}$/i.test(q)) return searchChannels(q);
+  const r = await subscribe({ channel: q }); if (r) { $('newsub').value = ''; $('add').hidden = true; $('err').textContent = r.name + ' ist abonniert.'; }
+};
 $('follow').onclick = () => subscribe({ id: current.id });
 $('unfollow').onclick = async () => {
   const s = data.subs.find(s => s.id === $('channel').value);

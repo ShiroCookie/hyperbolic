@@ -232,6 +232,28 @@ class Player(Case):
         self.page.wait_for_selector("#upnext:not([hidden])")
         self.page.wait_for_function("f => current && current.id !== f && !video.paused", arg=first)
 
+    def test_channel_search(self):
+        self.login()
+        self.page.click("#addsub")
+        self.page.fill("#newsub", "gibt es nicht")
+        self.page.click("#add .main")
+        self.page.wait_for_function("() => err.textContent === 'Kein Kanal gefunden.'")
+        self.page.fill("#newsub", "test & technik")
+        self.page.click("#add .main")
+        self.page.wait_for_selector("#channels .card")
+        self.assertEqual(self.page.locator("#channels b").all_text_contents(), ["Test & Technik ✓", "<b>Klein</b>"])
+        self.assertIn("@testtechnik · 21,4", self.page.text_content("#channels .muted >> nth=0"))
+        self.page.click("#channels button >> nth=0")
+        self.page.wait_for_selector("#channels button:has-text('✓ abonniert')")
+        self.assertFalse(self.page.is_disabled("#channels button >> nth=1"), "nur der gewählte Kanal")
+        self.assertIn("Test & Technik", self.page.locator("#channel option").all_text_contents())
+        sub = lambda: sync("Prüfer").get(("sub", yt.CHANNELS[0]["id"]))
+        for _ in range(50):
+            if sub():
+                break
+            time.sleep(0.1)
+        self.assertEqual((sub()["name"], sub()["url"]), ("Test & Technik", f"https://www.youtube.com/channel/{yt.CHANNELS[0]['id']}/videos"))
+
     def test_logout_everywhere(self):
         self.login()
         other = browser.new_context()

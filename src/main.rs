@@ -194,7 +194,7 @@ impl Ui {
         let url_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Link einfügen – oder einfach Strg+V im Fenster")
         });
-        let sub_input = cx.new(|cx| InputState::new(window, cx).placeholder("Kanal abonnieren – z. B. youtube.com/@kanalname"));
+        let sub_input = cx.new(|cx| InputState::new(window, cx).placeholder("Kanal suchen oder Link einfügen"));
         let sub_search = cx.new(|cx| InputState::new(window, cx).placeholder("Titel oder Kanal suchen"));
         let sub_words = cx.new(|cx| InputState::new(window, cx).placeholder("Stichwörter mit Komma, z. B. Podcast, Livestream"));
         let accent_input = cx.new(|cx| InputState::new(window, cx).placeholder("#7c5cff").default_value(cfg.accent.clone()));
@@ -333,6 +333,9 @@ struct HyperApp {
     log_seen: u64,
     /// Eingabefeld "Kanal abonnieren" aufgeklappt
     sub_add_open: bool,
+    /// Treffer der Kanalsuche, solange das Feld offen ist
+    channels: Vec<subs::Channel>,
+    channels_busy: bool,
     /// Offenes Fenster; `None` = nur im Tray
     window: Option<AnyWindowHandle>,
     /// Größe beim letzten Schließen
@@ -538,6 +541,8 @@ impl HyperApp {
             settings_tab: 0,
             log_seen: 0,
             sub_add_open: false,
+            channels: vec![],
+            channels_busy: false,
             window: None,
             last_size: None,
             tray: None,

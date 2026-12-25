@@ -33,6 +33,7 @@ ssh -N -L 8082:localhost:8082 benutzer@server
   zum Beispiel `ghcr.io/shirocookie/hyperbolic-player:0.5.2-2026-12-24`. Alle stehen auf GitHub unter
   [Packages](https://github.com/ShiroCookie/hyperbolic/pkgs/container/hyperbolic-player). Danach `docker compose up -d`, und später wieder `latest`.
 - Abos kommen aus dem Sync-Server, je Kanal die 15 neuesten Videos ohne Shorts. „Ausblenden“-Wörter je Abo gelten, die allgemeinen aus Hyperbolic nicht.
+- „+ Abo“ sucht Kanäle nach Namen, Links und `@name` gehen dort auch.
 - Abos hinzufügen und beenden gilt für alle abgeglichenen Geräte.
 - Untertitel: alle vom Kanal, automatische im Original, auf Deutsch und Englisch.
 - Geschaute Zeit, Datenmenge und Übersprungenes zählen als Stream in der Statistik des Sync-Servers mit, Livestreams nicht.

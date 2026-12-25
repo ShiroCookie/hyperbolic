@@ -26,6 +26,11 @@ BLOCKED = "gesperrt000"  # immer 403
 BOT = "botsperre00"  # YouTube verlangt eine Anmeldung
 EMPTY = "leeresvideo"  # nur unbrauchbare Formate
 
+CHANNELS = [
+    {"id": "UCkanalsuche000000000001", "channel_id": "UCkanalsuche000000000001", "channel": "Test & Technik", "uploader_id": "@testtechnik", "channel_follower_count": 21400000, "channel_is_verified": True},
+    {"id": "UCkanalsuche000000000002", "title": "<b>Klein</b>"},  # bei kleinen Kanälen fehlt vieles
+]
+
 
 def make_media(folder):
     """AV1 und Opus in MP4, mit Verzeichnis der Abschnitte am Anfang wie bei YouTube"""
@@ -112,6 +117,10 @@ class YouTube:
 
 if __name__ == "__main__":
     # Als yt-dlp aufgerufen: den laufenden Testserver fragen
+    asked = urllib.parse.parse_qs(urllib.parse.urlsplit(sys.argv[-1]).query)
+    if asked.get("sp") == ["EgIQAg=="]:  # Suche nur nach Kanälen
+        print(json.dumps({"entries": CHANNELS if asked["search_query"] == ["test & technik"] else []}))
+        sys.exit()
     video = re.search(r"v=([\w-]{11})$", sys.argv[-1])
     if not video:
         sys.exit("ERROR: im Test nicht nachgestellt")

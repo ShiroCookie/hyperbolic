@@ -181,9 +181,51 @@ impl HyperApp {
 
     pub(crate) fn add_sub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.ui.sub_input.read(cx).value().trim().to_string();
-        if self.subscribe(&raw, cx) {
+        let Some(link) = subs::channel_link(&raw) else {
+            self.search_channels(raw, cx);
+            return;
+        };
+        if self.subscribe(&link, cx) {
+            self.channels.clear();
             self.ui.sub_input.update(cx, |s, cx| s.set_value("", window, cx));
         }
+    }
+
+    /// Kanäle nach Namen suchen; abonniert wird erst mit einem Klick auf einen Treffer
+    fn search_channels(&mut self, query: String, cx: &mut Context<Self>) {
+        if query.is_empty() || self.channels_busy {
+            return;
+        }
+        let Some((bin, _)) = ytdlp::resolve(&self.cfg) else {
+            self.sub_result(Err("yt-dlp nicht gefunden – siehe Einstellungen".into()), cx);
+            return;
+        };
+        self.channels_busy = true;
+        // Bleibt nach dem ersten Abo offen, falls noch mehr dazukommen sollen
+        self.sub_add_open = true;
+        cx.notify();
+        let cookies = self.cfg.cookies_browser.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx.background_executor().spawn(async move { subs::search_channels(&bin, &query, &cookies) }).await;
+            let _ = this.update(cx, |app, cx| {
+                app.channels_busy = false;
+                app.channels = match res {
+                    Ok(found) => {
+                        if found.is_empty() {
+                            app.sub_result(Err("Kein Kanal gefunden".into()), cx);
+                        }
+                        found
+                    }
+                    Err(e) => {
+                        log::push(log::Level::Error, "Abos", &format!("Kanalsuche: {e}"));
+                        app.sub_result(Err(format!("Suche nicht möglich: {}", log::readable(&e))), cx);
+                        vec![]
+                    }
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Kanal, Playlist oder Feed abonnieren. `false`, wenn der Link nicht passt.
@@ -340,6 +382,7 @@ impl HyperApp {
             .when(!self.subs.subs.is_empty(), |d| d.child(mark_all))
             .child(Button::new("sub-open").primary().icon(IconName::Rss).label("Kanal abonnieren").on_click(cx.listener(|this, _, window, cx| {
                 this.sub_add_open = !this.sub_add_open;
+                this.channels.clear();
                 if this.sub_add_open {
                     this.ui.sub_input.update(cx, |s, cx| s.focus(window, cx));
                 }
@@ -352,9 +395,9 @@ impl HyperApp {
             .child(
                 Button::new("sub-add")
                     .primary()
-                    .icon(IconName::Plus)
-                    .label("Abonnieren")
-                    .loading(!self.subscribing.is_empty())
+                    .icon(IconName::Search)
+                    .label("Los")
+                    .loading(self.channels_busy || !self.subscribing.is_empty())
                     .on_click(cx.listener(|this, _, window, cx| this.add_sub(window, cx))),
             )
             .child(
@@ -376,6 +419,48 @@ impl HyperApp {
                         })),
                 )
             });
+
+        let found = self.channels.iter().enumerate().map(|(i, c)| {
+            let url = c.url();
+            let on = self.subs.has_sub(&url, None);
+            let busy = self.subscribing.contains(&url);
+            h_flex()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(border)
+                .bg(card_bg)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .min_w_0()
+                                .child(div().min_w_0().font_weight(FontWeight::SEMIBOLD).truncate().child(c.name.clone()))
+                                .when(c.verified, |d| d.child(Icon::new(IconName::CircleCheck).flex_none().size_3p5().text_color(muted))),
+                        )
+                        .when(!c.about.is_empty(), |d| d.child(div().text_xs().text_color(muted).truncate().child(c.about.clone()))),
+                )
+                .child(
+                    Button::new(("channel-add", i))
+                        .small()
+                        .outline()
+                        .label(if on { "Abonniert" } else { "Abonnieren" })
+                        .icon(if on { IconName::Check } else { IconName::Plus })
+                        .disabled(on)
+                        .loading(busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.subscribe(&url, cx);
+                        })),
+                )
+        });
+        let found = (!self.channels.is_empty()).then(|| {
+            div().id("channels").flex_none().h(px((self.channels.len() as f32 * 66.).min(330.))).overflow_y_scrollbar().child(v_flex().gap_2().pr_2().children(found))
+        });
 
         // Kanal-Chips: Klick filtert, × (am gewählten Kanal) entfernt das Abo
         let chip = |id: (&'static str, usize), label: String, selected: bool, target: Option<String>, removable: Option<String>, cx: &mut Context<Self>| {
@@ -611,7 +696,7 @@ impl HyperApp {
                 .text_color(muted)
                 .child(Icon::new(IconName::Rss).size_8())
                 .child("Noch keine Abos")
-                .child(div().text_xs().child("Kanal-Link oben einfügen, z. B. https://www.youtube.com/@kanalname"))
+                .child(div().text_xs().child("Oben nach einem Kanal suchen oder einen Link einfügen"))
                 .into_any_element()
         } else if items.is_empty() {
             v_flex()
@@ -688,7 +773,7 @@ impl HyperApp {
             .pt_6()
             .gap_4()
             .child(header)
-            .when(self.sub_add_open || self.subs.subs.is_empty(), |d| d.child(add_row))
+            .when(self.sub_add_open || self.subs.subs.is_empty(), |d| d.child(add_row).children(found))
             .when(!self.subs.subs.is_empty(), |this| this.child(tools).child(chips).children(words_row))
             .child(list)
     }

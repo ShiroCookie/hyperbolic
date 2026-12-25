@@ -482,6 +482,65 @@ pub fn normalize_url(url: &str) -> String {
     if is_yt_channel && !has_tab { format!("{url}/videos") } else { url.to_string() }
 }
 
+/// Link aus der Eingabe: auch `@name`, eine Kanal-ID oder youtube.com ohne https. `None`: ein Suchwort.
+pub fn channel_link(input: &str) -> Option<String> {
+    let input = input.trim();
+    if input.starts_with("http://") || input.starts_with("https://") {
+        Some(input.to_string())
+    } else if input.contains(char::is_whitespace) {
+        None
+    } else if input.len() > 1 && input.starts_with('@') {
+        Some(format!("https://www.youtube.com/{input}"))
+    } else if is_channel_id(input) {
+        Some(format!("https://www.youtube.com/channel/{input}"))
+    } else {
+        (input.contains('/') && crate::ytdlp::is_youtube(input)).then(|| format!("https://{input}"))
+    }
+}
+
+/// Treffer der Kanalsuche
+#[derive(Debug, PartialEq)]
+pub struct Channel {
+    pub id: String,
+    pub name: String,
+    /// `@name · 21,4 Mio. Abonnenten`, soweit bekannt
+    pub about: String,
+    pub verified: bool,
+}
+
+impl Channel {
+    pub fn url(&self) -> String {
+        format!("https://www.youtube.com/channel/{}/videos", self.id)
+    }
+}
+
+/// Kanäle nach Namen suchen (blockierend)
+pub fn search_channels(ytdlp: &Path, query: &str, cookies_browser: &str) -> Result<Vec<Channel>, String> {
+    let query: String = query.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    // `sp` ist YouTubes Filter „nur Kanäle“
+    let url = format!("https://www.youtube.com/results?search_query={query}&sp=EgIQAg%3D%3D");
+    parse_channels(&flat(ytdlp, &["--playlist-end", "8"], &url, cookies_browser)?)
+}
+
+fn parse_channels(json: &str) -> Result<Vec<Channel>, String> {
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("Unerwartete Antwort von yt-dlp: {e}"))?;
+    Ok(v["entries"].as_array().into_iter().flatten().filter_map(|e| {
+        let id = e["channel_id"].as_str().or(e["id"].as_str()).filter(|i| is_channel_id(i))?;
+        let name = e["channel"].as_str().or(e["title"].as_str())?;
+        let about = [e["uploader_id"].as_str().map(str::to_string), e["channel_follower_count"].as_u64().map(|n| format!("{} Abonnenten", fmt_count(n)))];
+        Some(Channel { id: id.into(), name: name.into(), about: about.into_iter().flatten().collect::<Vec<_>>().join("  ·  "), verified: e["channel_is_verified"] == true })
+    }).collect())
+}
+
+/// 950, 12.300, 21,4 Mio.
+fn fmt_count(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{}.{:03}", n / 1_000, n % 1_000),
+        _ => format!("{} Mio.", format!("{:.1}", n as f64 / 1e6).replace('.', ",").trim_end_matches(",0")),
+    }
+}
+
 #[derive(Deserialize)]
 struct FlatEntry {
     #[serde(default)]
@@ -617,21 +676,25 @@ pub fn fetch_info(ytdlp: &Path, url: &str, cookies_browser: &str) -> Option<(Str
     Some((v["title"].as_str()?.to_string(), channel.to_string(), v["duration"].as_f64()))
 }
 
-/// Fragt ein Abo per yt-dlp ab (blockierend, im Hintergrund aufrufen).
-pub fn fetch(ytdlp: &Path, sub_url: &str, cookies_browser: &str) -> Result<Feed, String> {
+/// Liste als JSON von yt-dlp holen
+fn flat(ytdlp: &Path, options: &[&str], url: &str, cookies_browser: &str) -> Result<String, String> {
     let mut cmd = Command::new(ytdlp);
-    cmd.args(["--flat-playlist", "-J", "--no-warnings", "--playlist-end", &PER_SUB.to_string()])
-        .args(["--extractor-args", "youtubetab:approximate_date"]);
+    cmd.args(["--flat-playlist", "-J", "--no-warnings"]).args(options);
     if !cookies_browser.is_empty() {
         cmd.args(["--cookies-from-browser", cookies_browser]);
     }
-    let out = cmd.arg("--").arg(sub_url).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+    let out = cmd.arg("--").arg(url).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let line = err.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("yt-dlp-Fehler");
         return Err(line.trim_start_matches("ERROR:").trim().to_string());
     }
-    let json = String::from_utf8_lossy(&out.stdout);
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Fragt ein Abo per yt-dlp ab (blockierend, im Hintergrund aufrufen).
+pub fn fetch(ytdlp: &Path, sub_url: &str, cookies_browser: &str) -> Result<Feed, String> {
+    let json = flat(ytdlp, &["--playlist-end", &PER_SUB.to_string(), "--extractor-args", "youtubetab:approximate_date"], sub_url, cookies_browser)?;
     let (name, items) = parse_flat(&json, sub_url)?;
     let channel_id = serde_json::from_str::<FlatPlaylist>(&json).ok().and_then(|p| p.channel_id).filter(|_| sub_url.contains("/videos"));
     Ok(Feed { name, channel_id, items })
@@ -1009,6 +1072,28 @@ mod tests {
         assert_eq!(s.new_count(&Hide::default()), 1);
         assert!(s.clear_new());
         assert_eq!(s.new_count(&Hide::default()), 0);
+    }
+
+    #[test]
+    fn channel_link_or_search_word() {
+        let id = "UCsBjURrPoezykLs9EqgamOA";
+        for (i, o) in [("https://example.com/feed.xml", Some("https://example.com/feed.xml".to_string())), (" @kanal ", Some("https://www.youtube.com/@kanal".into())),
+            ("youtube.com/@kanal", Some("https://youtube.com/@kanal".into())), (id, Some(format!("https://www.youtube.com/channel/{id}"))),
+            ("veritasium", None), ("AC/DC", None), ("youtube.com", None), ("@ kanal", None), ("@", None), ("", None)] {
+            assert_eq!(channel_link(i), o, "{i}");
+        }
+    }
+
+    #[test]
+    fn channel_search_results() {
+        let id = "UCsBjURrPoezykLs9EqgamOA";
+        let json = format!(r#"{{"entries":[{{"id":"{id}","channel_id":"{id}","channel":"Fireship","uploader_id":"@Fireship","channel_follower_count":4120000,"channel_is_verified":true}},
+            {{"id":"{id}","title":"Klein","channel_follower_count":null}},{{"id":"dQw4w9WgXcQ","title":"Ein Video"}},null]}}"#);
+        let c = parse_channels(&json).unwrap();
+        assert_eq!(c, [Channel { id: id.into(), name: "Fireship".into(), about: "@Fireship  ·  4,1 Mio. Abonnenten".into(), verified: true },
+            Channel { id: id.into(), name: "Klein".into(), about: String::new(), verified: false }]);
+        assert!(parse_channels("kaputt").is_err());
+        assert_eq!([950, 12_045, 21_400_000, 3_000_000].map(fmt_count), ["950", "12.045", "21,4 Mio.", "3 Mio."]);
     }
 
     #[test]
