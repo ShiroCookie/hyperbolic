@@ -84,6 +84,8 @@ class YouTube:
         parts = url.path.strip("/").split("/")
         if parts[0] == "yt-dlp":
             return 200, "application/json", json.dumps(self.extract(parts[1])).encode(), {}
+        if parts[0] == "feeds":  # fallen aus, der Player muss yt-dlp fragen
+            return 503, "text/plain", b"", {}
         if parts[0] == "api":
             found = [{"videoID": NORMAL, "segments": [{"segment": SPONSOR, "category": "sponsor"}]}]
             return 200, "application/json", json.dumps(found).encode(), {}
@@ -120,6 +122,9 @@ if __name__ == "__main__":
     asked = urllib.parse.parse_qs(urllib.parse.urlsplit(sys.argv[-1]).query)
     if asked.get("sp") == ["EgIQAg=="]:  # Suche nur nach Kanälen
         print(json.dumps({"entries": CHANNELS if asked["search_query"] == ["test & technik"] else []}))
+        sys.exit()
+    if sys.argv[-1].endswith(f"/channel/{CHANNELS[0]['id']}/videos"):
+        print(json.dumps({"entries": [{"id": "ausytdlp000", "title": "Neu über yt-dlp", "timestamp": time.time() - 3 * 86400}, {"id": "angekuendig", "title": "Kommt noch", "live_status": "is_upcoming", "timestamp": time.time()}]}))
         sys.exit()
     video = re.search(r"v=([\w-]{11})$", sys.argv[-1])
     if not video:

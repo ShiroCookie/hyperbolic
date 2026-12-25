@@ -1,11 +1,11 @@
 //! Was auf welchem Port geht. Sync-Port: nur Abgleich, mit dem Zugangsschlüssel der Geräte.
 //! Web-Port: Statistik und Verwaltung, mit eigenem Passwort. Keines öffnet die andere Seite.
 
-use crate::{db::{Db, DeviceKey}, overview};
+use crate::{db::{Db, DeviceKey, Record}, overview};
 use hyper::Method;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use qrcodegen::{QrCode, QrCodeEcc};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -48,6 +48,8 @@ pub struct Head {
     pub query: String,
     pub bearer: String,
     pub ip: IpAddr,
+    /// Der Inhalt ist als JSON angekündigt. Fremde Webseiten können das nicht ohne Rückfrage des Browsers.
+    pub json: bool,
 }
 
 pub struct Reply {
@@ -65,6 +67,14 @@ impl Reply {
     }
     pub fn error(status: u16, text: &str) -> Self {
         Self { status, kind: JSON, body: json!({ "error": text }).to_string() }
+    }
+    /// Direkt als Text, ohne Umweg über `Value`: Der bräuchte bei großen Beständen ein Vielfaches an Speicher
+    fn db_text(r: rusqlite::Result<impl Serialize>) -> Self {
+        match r.map(|v| serde_json::to_string(&v)) {
+            Ok(Ok(body)) => Self { status: 200, kind: JSON, body },
+            Ok(Err(_)) => Self::error(500, "Interner Fehler"),
+            Err(e) => Self::db(Err(e)),
+        }
     }
     fn db(r: rusqlite::Result<Value>) -> Self {
         r.map_or_else(
@@ -90,10 +100,18 @@ pub struct App {
     sync_url: String,
     /// Adresse der Webseite oder ":Port"
     web_url: String,
+    /// Nach `kept_hash`: Ein neues Passwort beendet auch diese Anmeldungen
     sessions: Mutex<HashMap<String, Instant>>,
     tries: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     /// Falsche Schlüssel seit der letzten Meldung und deren Zeit
     wrong_keys: Mutex<(u32, Option<Instant>)>,
+}
+
+#[derive(Serialize)]
+struct Export {
+    app: &'static str,
+    format: u8,
+    records: Vec<Record>,
 }
 
 #[derive(Deserialize)]
@@ -117,8 +135,8 @@ pub struct Change {
     pub key: String,
     /// Unix-Zeit der Änderung in Millisekunden
     pub updated: i64,
-    /// null = gelöscht
-    pub data: Value,
+    /// null = gelöscht. Unzerlegt: ausgepackt kann JSON hundertmal so viel Speicher brauchen
+    pub data: Box<RawValue>,
 }
 
 fn now_ms() -> i64 {
@@ -219,7 +237,7 @@ impl App {
         match (side, &h.method, h.path.as_str()) {
             (Side::Sync, &Method::POST, "/api/sync") if self.access(&h.bearer).is_some() => MAX_SYNC,
             (Side::Web, &Method::POST, "/api/keys" | "/api/qr") if self.session(&h.bearer, Instant::now()) => MAX_LOGIN,
-            (Side::Web, &Method::POST, "/api/login") => MAX_LOGIN,
+            (Side::Web, &Method::POST, "/api/login") if h.json => MAX_LOGIN,
             _ => 0,
         }
     }
@@ -245,15 +263,17 @@ impl App {
             Side::Web => match (&h.method, h.path.as_str()) {
                 (&Method::GET, "/") => Reply::file(HTML, include_str!("page.html")),
                 (&Method::GET, "/page.js") => Reply::file(SCRIPT, include_str!("page.js")),
+                // Sonst könnte jede Webseite im Browser falsche Passwörter schicken und die Anmeldung sperren
+                (&Method::POST, "/api/login") if !h.json => Reply::error(415, "Nur JSON"),
                 (&Method::POST, "/api/login") => self.login(h.ip, body, Instant::now()),
                 (_, p) if !p.starts_with("/api/") => Reply::error(404, "Nicht gefunden"),
                 _ if !self.session(&h.bearer, Instant::now()) => Reply::error(401, "Nicht angemeldet"),
                 (&Method::POST, "/api/logout") => {
                     let all = h.query == "all";
-                    lock(&self.sessions).retain(|t, _| !all && *t != h.bearer);
                     let db = lock(&self.db);
                     Reply::db((|| {
                         let own = self.kept_hash(&db, &h.bearer)?;
+                        lock(&self.sessions).retain(|t, _| !all && *t != own);
                         db.end_sessions((!all).then_some(own.as_str()))?;
                         Ok(json!({}))
                     })())
@@ -262,7 +282,10 @@ impl App {
                     let tz = h.value("tz").and_then(|v| v.parse::<i64>().ok()).filter(|t| t.abs() <= 24 * 60).unwrap_or(0);
                     Reply::db(overview::build(&lock(&self.db), tz, h.value("device"), now_ms()))
                 }
-                (&Method::GET, "/api/export") => Reply::db(lock(&self.db).since(0, i64::MAX).map(|(records, _)| json!({ "app": "hyperbolic-sync", "format": 1, "records": records }))),
+                (&Method::GET, "/api/export") => {
+                    let all = lock(&self.db).since(0, i64::MAX, usize::MAX);
+                    Reply::db_text(all.map(|p| Export { app: "hyperbolic-sync", format: 1, records: p.records }))
+                },
                 (&Method::DELETE, "/api/devices") => match h.value("id") {
                     Some(id) => {
                         println!("Gerät entfernt, von {}", h.ip);
@@ -329,13 +352,16 @@ impl App {
             Err(e) => return Reply::db(Err(e)),
         };
         lock(&self.tries).remove(&ip);
+        let hash = match self.kept_hash(&db, &token) {
+            Ok(h) => h,
+            Err(e) => return Reply::db(Err(e)),
+        };
         if v["remember"] == true {
-            let kept = self.kept_hash(&db, &token).and_then(|h| db.keep_session(&h, now_ms() + REMEMBER, now_ms()));
-            return Reply::db(kept.map(|()| json!({ "token": token })));
+            return Reply::db(db.keep_session(&hash, now_ms() + REMEMBER, now_ms()).map(|()| json!({ "token": token })));
         }
         let mut sessions = lock(&self.sessions);
         sessions.retain(|_, end| *end > now);
-        sessions.insert(token.clone(), now + SESSION);
+        sessions.insert(hash, now + SESSION);
         Reply::json(json!({ "token": token }))
     }
 
@@ -346,15 +372,16 @@ impl App {
     }
 
     fn session(&self, token: &str, now: Instant) -> bool {
-        if let Some(end) = lock(&self.sessions).get_mut(token).filter(|end| **end > now) {
-            *end = now + SESSION;
-            return true;
-        }
         if token.len() != 64 {
             return false;
         }
         let db = lock(&self.db);
-        self.kept_hash(&db, token).and_then(|h| db.kept_session(&h, now_ms())).unwrap_or(false)
+        let Ok(hash) = self.kept_hash(&db, token) else { return false };
+        if let Some(end) = lock(&self.sessions).get_mut(&hash).filter(|end| **end > now) {
+            *end = now + SESSION;
+            return true;
+        }
+        db.kept_session(&hash, now_ms()).unwrap_or(false)
     }
 
     /// Eingeschränkte Schlüssel: nur ein Gerät, nur bestimmte Arten, fremde Statistik bleibt unberührt
@@ -362,11 +389,15 @@ impl App {
         if k.device.as_ref().is_some_and(|d| *d != r.device) {
             return Ok(Some("Dieser Schlüssel gehört zu einem anderen Gerät"));
         }
+        // Sonst könnte er sich beim ersten Mal als eines der anderen Geräte ausgeben
+        if k.device.is_none() && db.known_device(&r.device)? && !db.was_limited(&r.device)? {
+            return Ok(Some("Dieses Gerät gab es schon mit vollem Zugriff. Bitte erst auf der Webseite unter „Geräte“ entfernen, dann neu verbinden."));
+        }
         for c in &r.changes {
             if !LIMITED.contains(&c.kind.as_str()) {
                 return Ok(Some("Das darf dieser Schlüssel nicht ändern"));
             }
-            if c.kind == "stream" && (c.data.is_null() || db.owner(&c.kind, &c.key)?.is_some_and(|d| d != r.device)) {
+            if c.kind == "stream" && (c.data.get() == "null" || db.owner(&c.kind, &c.key)?.is_some_and(|d| d != r.device)) {
                 return Ok(Some("Statistik anderer Geräte darf dieser Schlüssel nicht ändern"));
             }
         }
@@ -383,7 +414,7 @@ impl App {
         if r.device.is_empty() || r.device.len() > 64 || r.name.len() > 256 || r.app.len() > 256 || r.changes.iter().any(|c| c.key.is_empty() || c.key.len() > 2048 || c.kind.len() > 32) {
             return Reply::error(400, "Gerät oder Schlüssel ungültig");
         }
-        if r.changes.iter().any(|c| c.data.to_string().len() > MAX_DATA) {
+        if r.changes.iter().any(|c| c.data.get().len() > MAX_DATA) {
             return Reply::error(413, "Ein Eintrag ist größer als 64 KB");
         }
         let limited = key.as_ref().is_some_and(|k| k.limited);
@@ -402,19 +433,20 @@ impl App {
                     Err(e) => return Reply::db(Err(e)),
                 }
             }
-            if let Err(e) = db.use_key(k.id, &r.device, now_ms()) {
+            if let Err(e) = db.use_key(&k, &r.device, now_ms()) {
                 return Reply::db(Err(e));
             }
         }
-        Reply::db(db.sync(&r, now_ms()).map(|mut v| {
-            v["web"] = json!(self.web_url);
-            if limited {
-                if let Some(c) = v["changes"].as_array_mut() {
-                    c.retain(|c| LIMITED.contains(&c["kind"].as_str().unwrap_or_default()) && (c["kind"] != "stream" || c["device"] == r.device.as_str()));
-                }
-            }
-            v
-        }))
+        let mut answer = match db.exchange(&r, now_ms()) {
+            Ok(Some(a)) => a,
+            Ok(None) => return Reply::error(413, "Zu viele überholte Änderungen auf einmal"),
+            Err(e) => return Reply::db(Err(e)),
+        };
+        answer.web = self.web_url.clone();
+        if limited {
+            answer.changes.retain(|c| LIMITED.contains(&c.kind.as_str()) && (c.kind != "stream" || c.device == r.device));
+        }
+        Reply::db_text(Ok(answer))
     }
 }
 
@@ -431,7 +463,7 @@ mod tests {
     }
 
     fn call(a: &App, side: Side, method: Method, path: &str, bearer: &str, body: Value) -> (u16, Value) {
-        let h = Head { method, path: path.into(), query: String::new(), bearer: bearer.into(), ip: [10, 0, 0, 1].into() };
+        let h = Head { method, path: path.into(), query: String::new(), bearer: bearer.into(), ip: [10, 0, 0, 1].into(), json: true };
         let r = a.handle(side, &h, body.to_string().as_bytes());
         (r.status, serde_json::from_str(&r.body).unwrap_or_default())
     }
@@ -472,7 +504,7 @@ mod tests {
     #[test]
     fn body_is_only_read_when_allowed() {
         let a = app();
-        let limit = |side, bearer: &str, path: &str| a.body_limit(side, &Head { method: Method::POST, path: path.into(), query: String::new(), bearer: bearer.into(), ip: [10, 0, 0, 1].into() });
+        let limit = |side, bearer: &str, path: &str| a.body_limit(side, &Head { method: Method::POST, path: path.into(), query: String::new(), bearer: bearer.into(), ip: [10, 0, 0, 1].into(), json: true });
         assert_eq!((limit(Side::Sync, KEY, "/api/sync"), limit(Side::Sync, "x", "/api/sync"), limit(Side::Web, KEY, "/api/sync")), (MAX_SYNC, 0, 0));
         assert_eq!((limit(Side::Web, "", "/api/login"), limit(Side::Sync, "", "/api/login")), (MAX_LOGIN, 0));
     }
@@ -516,7 +548,7 @@ mod tests {
         assert!(!a.session(&other, now), "neues Passwort beendet alle");
         a.password = Some(PASSWORD.into());
         let (t, short) = (keep(&a), login(&a));
-        let h = Head { method: Method::POST, path: "/api/logout".into(), query: "all".into(), bearer: t.clone(), ip: [10, 0, 0, 1].into() };
+        let h = Head { method: Method::POST, path: "/api/logout".into(), query: "all".into(), bearer: t.clone(), ip: [10, 0, 0, 1].into(), json: true };
         assert_eq!(a.handle(Side::Web, &h, b"").status, 200);
         assert!(![t, other, short].iter().any(|t| a.session(t, now)));
     }
@@ -559,7 +591,7 @@ mod tests {
         assert_eq!(sync(&player, "pc", json!([])).0, 403, "an sein Gerät gebunden");
         // Sperren gilt sofort und nur für diesen
         let id = a.db.lock().unwrap().keys().unwrap()[0].id;
-        let h = Head { method: Method::DELETE, path: "/api/keys".into(), query: format!("id={id}"), bearer: t.clone(), ip: [10, 0, 0, 1].into() };
+        let h = Head { method: Method::DELETE, path: "/api/keys".into(), query: format!("id={id}"), bearer: t.clone(), ip: [10, 0, 0, 1].into(), json: true };
         assert_eq!(a.handle(Side::Web, &h, b"").status, 200);
         assert_eq!((sync(&phone, "handy", json!([])).0, sync(&player, "player", json!([])).0, sync(KEY, "pc", json!([])).0), (401, 200, 200));
     }
@@ -573,7 +605,7 @@ mod tests {
             call(&a, Side::Sync, Method::POST, "/api/sync", KEY, json!({ "device": device, "name": device, "changes": c }));
         }
         let web = |method: Method, path: &str, query: &str, bearer: &str| {
-            let h = Head { method, path: path.into(), query: query.into(), bearer: bearer.into(), ip: [10, 0, 0, 1].into() };
+            let h = Head { method, path: path.into(), query: query.into(), bearer: bearer.into(), ip: [10, 0, 0, 1].into(), json: true };
             let r = a.handle(Side::Web, &h, b"");
             (r.status, serde_json::from_str::<Value>(&r.body).unwrap_or_default())
         };
@@ -588,6 +620,47 @@ mod tests {
         // Meldet es sich wieder, gehören ihm die Zahlen wieder
         call(&a, Side::Sync, Method::POST, "/api/sync", KEY, json!({ "device": "alt", "name": "alt" }));
         assert!(!web(Method::GET, "/api/overview", "", &t).1["devices"].as_array().unwrap().iter().any(|d| d["gone"] == true));
+    }
+
+    #[test]
+    fn new_password_ends_every_session() {
+        let mut a = app();
+        a.password = None;
+        let old = lock(&a.db).renew("password").unwrap();
+        let t = call(&a, Side::Web, Method::POST, "/api/login", "", json!({ "password": old })).1["token"].as_str().unwrap().to_string();
+        assert!(a.session(&t, Instant::now()));
+        // Wie `--new-password` neben dem laufenden Server
+        lock(&a.db).renew("password").unwrap();
+        assert!(!a.session(&t, Instant::now()));
+    }
+
+    #[test]
+    fn foreign_pages_cannot_lock_the_login() {
+        let a = app();
+        let mut h = Head { method: Method::POST, path: "/api/login".into(), query: String::new(), bearer: String::new(), ip: [10, 0, 0, 1].into(), json: false };
+        for _ in 0..TRIES * 2 {
+            assert_eq!((a.handle(Side::Web, &h, br#"{"password":"x"}"#).status, a.body_limit(Side::Web, &h)), (415, 0));
+        }
+        h.json = true;
+        assert_eq!(a.handle(Side::Web, &h, format!(r#"{{"password":"{PASSWORD}"}}"#).as_bytes()).status, 200);
+    }
+
+    #[test]
+    fn limited_keys_cannot_pose_as_other_devices() {
+        let a = app();
+        let t = login(&a);
+        let new = || call(&a, Side::Web, Method::POST, "/api/keys", &t, json!({ "name": "Player", "limited": true })).1["key"].as_str().unwrap().to_string();
+        let sync = |k: &str, device: &str| call(&a, Side::Sync, Method::POST, "/api/sync", k, json!({ "device": device })).0;
+        assert_eq!(sync(KEY, "pc"), 200);
+        let first = new();
+        assert_eq!((sync(&first, "pc"), sync(&first, "player")), (403, 200));
+        // Neuer Schlüssel für denselben Player, auch nach dem Sperren des alten
+        lock(&a.db).0.execute("DELETE FROM keys", []).unwrap();
+        let second = new();
+        assert_eq!((sync(&second, "pc"), sync(&second, "player")), (403, 200));
+        // Umstieg von vollem auf eingeschränkten Zugriff: erst auf der Webseite entfernen
+        lock(&a.db).remove_device("pc").unwrap();
+        assert_eq!(sync(&new(), "pc"), 200);
     }
 
     #[test]

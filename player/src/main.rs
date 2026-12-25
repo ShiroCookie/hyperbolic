@@ -67,13 +67,18 @@ fn main() {
     let categories = setting("SPONSORBLOCK").unwrap_or_else(|| "sponsor,selfpromo,interaction".into());
     let categories: Vec<String> = categories.split(',').map(|c| c.trim().to_string()).filter(|c| !c.is_empty() && c != "off").collect();
 
+    let proxies = setting("TRUSTED_PROXY").unwrap_or_default().split(',').map(str::trim).filter(|p| !p.is_empty())
+        .map(|p| p.parse().unwrap_or_else(|_| fail("TRUSTED_PROXY", &format!("{p} ist keine IP-Adresse")))).collect();
+
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap_or_else(|e| fail("Start", &e));
     rt.block_on(async {
         let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await.unwrap_or_else(|e| fail(&format!("Port {port} nicht nutzbar"), &e));
         let sync = Arc::new(sync::Sync::new(account));
+        let videos = Arc::new(video::Videos::new(categories));
+        tokio::spawn(videos.clone().tidy());
         println!("Hyperbolic Player {} auf Port {port}, Abgleich {}", version(), if sync.enabled() { "an" } else { "aus" });
         tokio::spawn(sync.clone().run());
-        web::serve(listener, Arc::new(web::App::new(password, setting("DATA_DIR").unwrap_or_else(|| "/data".into()).into(), video::Videos::new(categories), sync))).await
+        web::serve(listener, Arc::new(web::App::new(password, setting("DATA_DIR").unwrap_or_else(|| "/data".into()).into(), proxies, videos, sync))).await
     })
 }
 

@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
 const DAY: i64 = 86_400;
+/// So viele Videos zeigt jede Liste
+const SHOWN: usize = 15;
 /// Sammelt, was von Geräten stammt, die nicht mehr in der Liste stehen
 const GONE: &str = "removed";
 
@@ -27,6 +29,25 @@ fn seconds(data: &Value, action: &str) -> f64 {
         until = until.max(e);
     }
     total
+}
+
+/// Nur, was gezählt wird; mehr als ein paar Dutzend Segmente hat kein Video
+fn slim(segments: &Value) -> Value {
+    segments.as_array().into_iter().flatten().filter(|s| s["category"].is_string()).take(500)
+        .map(|s| json!({ "category": text(s, "category"), "action": text(s, "action"), "start": num(s, "start"), "end": num(s, "end") })).collect()
+}
+
+/// Einreihen und nur die neuesten behalten, damit die Liste auch bei großen Beständen klein bleibt
+fn keep_newest(list: &mut Vec<Value>, v: Value) {
+    list.push(v);
+    if list.len() >= SHOWN * 4 {
+        newest(list);
+    }
+}
+
+fn newest(list: &mut Vec<Value>) {
+    list.sort_by(|a, b| num(b, "at").total_cmp(&num(a, "at")));
+    list.truncate(SHOWN);
 }
 
 /// Was auf einem Gerät passiert ist
@@ -84,8 +105,8 @@ pub fn build(db: &Db, tz: i64, only: Option<&str>, now_ms: i64) -> Result<Value>
             {
                 days[29 - back] += 1;
             }
-            recent.push(json!({ "at": at, "title": text(&d, "title"), "url": text(&d, "url"), "what": what, "device": names.get(&device).map_or("Gelöschtes Gerät", |n| n.as_str()), "key": key,
-                "duration": num(&d, "duration"), "watched": num(&d, "watched"), "bytes": num(&d, "bytes"), "segments": if d["sponsorblock"] == true { d["segments"].clone() } else { json!([]) } }));
+            keep_newest(&mut recent, json!({ "at": at, "title": text(&d, "title"), "url": text(&d, "url"), "what": what, "device": names.get(&device).map_or("Gelöschtes Gerät", |n| n.as_str()), "key": key,
+                "duration": num(&d, "duration"), "watched": num(&d, "watched"), "bytes": num(&d, "bytes"), "segments": if d["sponsorblock"] == true { slim(&d["segments"]) } else { json!([]) } }));
         };
         match kind.as_str() {
             "download" => {
@@ -102,7 +123,7 @@ pub fn build(db: &Db, tz: i64, only: Option<&str>, now_ms: i64) -> Result<Value>
                 video("Gestreamt");
             }
             "video" if d["watched"] == true => seen += 1,
-            "video" => started.push(json!({ "at": num(&d, "at"), "title": text(&d, "title"), "pos": num(&d, "pos"), "dur": num(&d, "dur"), "url": text(&d, "url") })),
+            "video" => keep_newest(&mut started, json!({ "at": num(&d, "at"), "title": text(&d, "title"), "pos": num(&d, "pos"), "dur": num(&d, "dur"), "url": text(&d, "url") })),
             "sub" => subs += 1,
             "later" => later += 1,
             // Geräte, die nur Summen führen
@@ -127,15 +148,14 @@ pub fn build(db: &Db, tz: i64, only: Option<&str>, now_ms: i64) -> Result<Value>
         }
     }
     for list in [&mut recent, &mut started] {
-        list.sort_by(|a, b| num(b, "at").total_cmp(&num(a, "at")));
-        list.truncate(15);
+        newest(list);
     }
     for v in &mut recent {
         // Was bei einem Download geschnitten wurde, steht samt Originallänge in einem eigenen Eintrag
         if v["what"] == "Geladen"
             && let Some(s) = db.data("sponsor", text(v, "key"))?.and_then(|s| serde_json::from_str::<Value>(&s).ok())
         {
-            v["segments"] = s["segments"].clone();
+            v["segments"] = slim(&s["segments"]);
             for k in ["duration", "url"] {
                 if !s[k].is_null() {
                     v[k] = s[k].clone();

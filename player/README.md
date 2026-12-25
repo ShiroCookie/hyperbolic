@@ -32,14 +32,18 @@ ssh -N -L 8082:localhost:8082 benutzer@server
 - Geht es seit einer Aktualisierung nicht mehr, in der `compose.yaml` einen früheren Stand eintragen: Jedes Image gibt es auch mit Version und Datum,
   zum Beispiel `ghcr.io/shirocookie/hyperbolic-player:0.5.2-2026-12-24`. Alle stehen auf GitHub unter
   [Packages](https://github.com/ShiroCookie/hyperbolic/pkgs/container/hyperbolic-player). Danach `docker compose up -d`, und später wieder `latest`.
-- Abos kommen aus dem Sync-Server, je Kanal die 15 neuesten Videos ohne Shorts. „Ausblenden“-Wörter je Abo gelten, die allgemeinen aus Hyperbolic nicht.
+- Abos kommen aus dem Sync-Server, je Kanal die 15 neuesten Videos ohne Shorts. Fallen YouTubes Feeds aus, fragt der Player yt-dlp. Das dauert länger, und das Datum stimmt nur ungefähr. „Ausblenden“-Wörter je Abo gelten, die allgemeinen aus Hyperbolic nicht.
 - „+ Abo“ sucht Kanäle nach Namen, Links und `@name` gehen dort auch.
 - Abos hinzufügen und beenden gilt für alle abgeglichenen Geräte.
 - Untertitel: alle vom Kanal, automatische im Original, auf Deutsch und Englisch.
 - Geschaute Zeit, Datenmenge und Übersprungenes zählen als Stream in der Statistik des Sync-Servers mit, Livestreams nicht.
 - Geht nicht: Videos mit Anmeldung (Altersbeschränkung, Mitglieder).
-- `PLAYER_PASSWORD` und `SYNC_KEY` gehen auch als Datei: `PLAYER_PASSWORD_FILE`, `SYNC_KEY_FILE`.
+- `PLAYER_PASSWORD` und `SYNC_KEY` gehen auch als Datei: `PLAYER_PASSWORD_FILE`, `SYNC_KEY_FILE`. Die Datei könnte ein manipuliertes yt-dlp aber lesen, die Variablen nicht.
+- Kein `healthcheck` und kein `init: true` in der `compose.yaml` ergänzen: Solche Prozesse bekommen Passwort und Schlüssel mit, und yt-dlp könnte sie dort lesen.
+- Hinter einem Reverse-Proxy zählen falsche Passwörter sonst für alle gemeinsam. Mit `TRUSTED_PROXY` (IP-Adresse des Proxys, wie der Container sie sieht, mehrere mit Komma)
+  gilt die Sperre je Besucher. Der Proxy muss `X-Forwarded-For` setzen, und der Port darf dann nur über ihn erreichbar sein.
+- Browser schicken Cookies an alle Dienste unter demselben Namen, egal auf welchem Port. Laufen dort noch andere Webseiten, dem Player einen eigenen Namen geben.
 - `SYNC_KEY`: am besten ein eigener, *eingeschränkter* Schlüssel (Webseite des Sync-Servers ab 0.3, *App koppeln*). Er lässt sich einzeln sperren
-  und kann die Statistik anderer Geräte weder sehen noch ändern. yt-dlp hat auf Schlüssel und Passwort keinen Zugriff.
+  und kann die Statistik anderer Geräte weder sehen noch ändern. yt-dlp hat auf Schlüssel und Passwort keinen Zugriff, wenn sie als Variablen gesetzt sind.
 - Nur über SSH-Tunnel? Dann in der `compose.yaml` den Port auf `127.0.0.1:8082:8082` binden und dem Rechner einen SSH-Schlüssel geben, der nur
   den Tunnel darf (`~/.ssh/authorized_keys`): `restrict,port-forwarding,permitopen="localhost:8082" ssh-ed25519 …`

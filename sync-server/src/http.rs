@@ -10,7 +10,8 @@ use std::convert::Infallible;
 use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -20,6 +21,8 @@ use tokio::sync::Semaphore;
 
 /// Gleichzeitige Verbindungen je Port
 const CONNECTIONS: usize = 128;
+/// Davon je fremder Adresse, damit nicht eine allein alle belegt
+const PER_ADDRESS: usize = 16;
 /// Für die Kopfzeilen
 const HEADER_TIME: Duration = Duration::from_secs(5);
 /// Für eine Verbindung insgesamt, auch über eine langsame Mobilfunkleitung
@@ -50,9 +53,48 @@ impl AsyncWrite for Quiet {
     }
 }
 
+/// Offene Verbindungen je Adresse. Im eigenen Netz ohne Grenze: Hinter einem Reverse-Proxy kommt alles von einer.
+#[derive(Clone, Default)]
+struct Guests(Arc<Mutex<HashMap<IpAddr, usize>>>);
+
+struct Guest(Guests, IpAddr);
+
+impl Guests {
+    fn enter(&self, ip: IpAddr) -> Option<Guest> {
+        let mut open = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let n = open.entry(ip).or_default();
+        if *n >= PER_ADDRESS && !own_network(ip) {
+            return None;
+        }
+        *n += 1;
+        Some(Guest(self.clone(), ip))
+    }
+}
+
+impl Drop for Guest {
+    fn drop(&mut self) {
+        let mut open = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = open.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.1);
+            }
+        }
+    }
+}
+
+fn own_network(ip: IpAddr) -> bool {
+    match ip {
+        // 100.64.0.0/10: Tailscale und ähnliche
+        IpAddr::V4(a) => a.is_private() || a.is_loopback() || a.is_link_local() || (a.octets()[0] == 100 && a.octets()[1] & 0xc0 == 64),
+        IpAddr::V6(a) => a.is_loopback() || a.is_unique_local() || a.is_unicast_link_local(),
+    }
+}
+
 /// `silent`: ohne gültigen Schlüssel kommt gar keine Antwort
 pub async fn serve(listener: TcpListener, app: Arc<App>, side: Side, silent: bool) {
     let slots = Arc::new(Semaphore::new(CONNECTIONS));
+    let guests = Guests::default();
     loop {
         let Ok(slot) = slots.clone().acquire_owned().await else { return };
         let (stream, peer) = match listener.accept().await {
@@ -63,6 +105,7 @@ pub async fn serve(listener: TcpListener, app: Arc<App>, side: Side, silent: boo
                 continue;
             }
         };
+        let Some(guest) = guests.enter(peer.ip()) else { continue };
         let app = app.clone();
         tokio::spawn(async move {
             let open = Arc::new(AtomicBool::new(!silent));
@@ -70,7 +113,7 @@ pub async fn serve(listener: TcpListener, app: Arc<App>, side: Side, silent: boo
             let service = service_fn(move |req| answer(app.clone(), side, peer.ip(), open.clone(), req));
             let conn = hyper::server::conn::http1::Builder::new().timer(TokioTimer::new()).header_read_timeout(HEADER_TIME).keep_alive(false).max_buf_size(32 << 10).serve_connection(TokioIo::new(stream), service);
             let _ = tokio::time::timeout(TOTAL_TIME, conn).await;
-            drop(slot);
+            drop((slot, guest));
         });
     }
 }
@@ -83,6 +126,7 @@ async fn answer(app: Arc<App>, side: Side, ip: IpAddr, open: Arc<AtomicBool>, re
         query: parts.uri.query().unwrap_or_default().to_string(),
         bearer: parts.headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()?.strip_prefix("Bearer ")).unwrap_or_default().to_string(),
         ip,
+        json: parts.headers.get(header::CONTENT_TYPE).is_some_and(|v| v.as_bytes().starts_with(b"application/json")),
     };
     // Ohne gültigen Schlüssel wird der Inhalt gar nicht erst gelesen
     let limit = app.body_limit(side, &head);
@@ -117,4 +161,22 @@ fn respond(r: Reply) -> Response<Full<Bytes>> {
             .header("X-Robots-Tag", "noindex");
     }
     b.body(Full::new(r.body.into())).expect("feste Kopfzeilen")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_address_cannot_take_all_connections() {
+        let (g, far, near) = (Guests::default(), IpAddr::from([203, 0, 113, 5]), IpAddr::from([172, 18, 0, 1]));
+        let mut open: Vec<_> = (0..PER_ADDRESS).map(|_| g.enter(far).unwrap()).collect();
+        assert!(g.enter(far).is_none() && g.enter([203, 0, 113, 6].into()).is_some());
+        assert!((0..CONNECTIONS).map(|_| g.enter(near)).collect::<Vec<_>>().iter().all(Option::is_some), "Reverse-Proxy");
+        open.pop();
+        assert!(g.enter(far).is_some());
+        drop(open);
+        assert!(g.0.lock().unwrap().is_empty());
+        assert!(own_network([100, 100, 1, 1].into()) && !own_network([100, 200, 1, 1].into()));
+    }
 }

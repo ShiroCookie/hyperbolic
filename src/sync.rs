@@ -212,6 +212,7 @@ fn foreign(stats: &Stats) -> Vec<(&'static str, String)> {
 
 /// Einen Eintrag übernehmen; `own`: stammt von diesem Gerät
 fn apply(kind: &str, key: &str, data: &Value, own: bool, subs: &mut Subs, stats: &mut Stats, out: &mut Outcome) {
+    let is_link = |url: &str| crate::player::is_link(std::path::Path::new(url));
     fn read<T: for<'a> Deserialize<'a>>(v: &Value) -> Option<T> {
         serde_json::from_value(v.clone()).ok()
     }
@@ -230,7 +231,8 @@ fn apply(kind: &str, key: &str, data: &Value, own: bool, subs: &mut Subs, stats:
         }
         "sub" => {
             let i = subs.subs.iter().position(|s| sub_key(s) == key);
-            match (read::<Subscription>(data), i) {
+            // Links kommen von anderen Geräten und gehen an yt-dlp und mpv
+            match (read::<Subscription>(data).filter(|s| is_link(&s.url)), i) {
                 (Some(s), Some(i)) if s.url == subs.subs[i].url => subs.subs[i] = s,
                 (Some(s), Some(i)) => {
                     // Gleicher Kanal unter anderem Link: eigenen Link behalten, daran hängen die Videos
@@ -251,7 +253,7 @@ fn apply(kind: &str, key: &str, data: &Value, own: bool, subs: &mut Subs, stats:
         }
         "later" => {
             let i = subs.later.iter().position(|l| subs::video_key(&l.url) == key);
-            match (read::<Later>(data), i) {
+            match (read::<Later>(data).filter(|l| is_link(&l.url)), i) {
                 (Some(l), Some(i)) => subs.later[i] = l,
                 (Some(l), None) => subs.later.push(l),
                 (None, _) if data.is_null() => subs.remove_later(key),
@@ -719,7 +721,8 @@ mod tests {
     }
 
     fn sub(url: &str) -> Subscription {
-        Subscription { url: url.into(), name: url.into(), channel_id: None, hide_words: String::new() }
+        let url = if url.contains("://") { url.to_string() } else { format!("https://{url}") };
+        Subscription { url: url.clone(), name: url.into(), channel_id: None, hide_words: String::new() }
     }
 
     #[test]
@@ -740,7 +743,7 @@ mod tests {
         assert_eq!((a.sync(&mut s), b.sync(&mut s), a.sync(&mut s)), (0, 0, 0));
         // B schaut zu Ende und bestellt ab
         b.subs.set_watched(V, true);
-        b.subs.subs.retain(|x| x.url != "A");
+        b.subs.subs.retain(|x| x.url != "https://A");
         assert_eq!(b.sync(&mut s), 2);
         a.sync(&mut s);
         assert!(a.subs.is_watched(V) && a.subs.progress(V).is_none());
@@ -925,9 +928,12 @@ mod tests {
         let (mut s, mut a) = (Fake::default(), Pc::new());
         let c = |kind: &str, data| Change { kind: kind.into(), key: "x".into(), updated: 5, device: "z".into(), data };
         // Stelle unter 10 s merkt sich Hyperbolic nicht; "neu" kennt es nicht
-        s.0 = vec![(1, c("video", json!({ "pos": 3, "dur": 60 }))), (2, c("neu", json!({ "a": 1 }))), (3, c("sub", json!("kaputt")))];
+        s.0 = vec![(1, c("video", json!({ "pos": 3, "dur": 60 }))), (2, c("neu", json!({ "a": 1 }))), (3, c("sub", json!("kaputt"))),
+            // Nur Links ins Netz dürfen an yt-dlp und mpv
+            (4, Change { key: "y".into(), ..c("sub", json!({ "url": "file:///etc/passwd", "name": "x", "channel_id": null, "hide_words": "" })) }), (5, c("later", json!({ "url": "--script=x" })))];
         assert_eq!((a.sync(&mut s), a.sync(&mut s)), (0, 0));
-        assert_eq!(s.0.len(), 3);
+        assert_eq!(s.0.len(), 5);
+        assert!(a.subs.subs.is_empty() && a.subs.later.is_empty());
     }
 
     #[test]

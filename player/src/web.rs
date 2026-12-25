@@ -15,11 +15,14 @@ use std::convert::Infallible;
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::net::TcpListener;
 
 const CONNECTIONS: usize = 128;
+/// So lange darf eine Verbindung ohne Anmeldung offen bleiben. Sonst könnten 128 davon, die nichts abholen, alles blockieren.
+const STRANGER_TIME: Duration = Duration::from_secs(60);
 /// Auch so lange darf eine offene Verbindung auf die nächste Anfrage warten
 const HEADER_TIME: Duration = Duration::from_secs(30);
 const MAX_BODY: usize = 4096;
@@ -35,7 +38,9 @@ const LOCKED: Duration = Duration::from_secs(15 * 60);
 
 pub struct App {
     password: [u8; 32],
-    videos: Videos,
+    videos: Arc<Videos>,
+    /// Nur diesen glaubt der Player, von wem eine Anfrage wirklich kommt
+    proxies: Vec<IpAddr>,
     sync: Arc<Sync>,
     feeds: Arc<Feeds>,
     /// Anmeldung und letzte Benutzung
@@ -69,10 +74,10 @@ fn hash(s: &str) -> [u8; 32] {
 }
 
 impl App {
-    pub fn new(password: String, data: PathBuf, videos: Videos, sync: Arc<Sync>) -> Self {
+    pub fn new(password: String, data: PathBuf, proxies: Vec<IpAddr>, videos: Arc<Videos>, sync: Arc<Sync>) -> Self {
         let kept_file = data.join("sessions.json");
         let kept = std::fs::read(&kept_file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Self { kept: Mutex::new(kept), kept_file, password: hash(&password), videos, sync, feeds: Arc::new(Feeds::new()), sessions: Default::default(), tries: Default::default() }
+        Self { kept: Mutex::new(kept), kept_file, password: hash(&password), proxies, videos, sync, feeds: Arc::new(Feeds::new()), sessions: Default::default(), tries: Default::default() }
     }
 
     /// `used`: zählt als Bedienung, anders als das regelmäßige Nachladen der Listen
@@ -116,6 +121,14 @@ impl App {
         lock(&self.sessions).retain(|t, _| !all && t != own);
         let own = self.kept_hash(own);
         self.change_kept(|k| k.retain(|h, _| !all && *h != own));
+    }
+
+    /// Adresse des Besuchers. Den letzten Eintrag hat der Proxy selbst angehängt, alles davor kann erfunden sein.
+    fn visitor(&self, peer: IpAddr, headers: &header::HeaderMap) -> IpAddr {
+        if !self.proxies.contains(&peer) {
+            return peer;
+        }
+        headers.get_all("x-forwarded-for").iter().next_back().and_then(|v| v.to_str().ok()?.rsplit(',').next()?.trim().parse().ok()).unwrap_or(peer)
     }
 
     /// Liefert die neue Sitzung oder den Fehler
@@ -178,10 +191,13 @@ pub async fn serve(listener: TcpListener, app: Arc<App>) {
         };
         let app = app.clone();
         tokio::spawn(async move {
-            let service = service_fn(move |req| {
-                let app = app.clone();
+            let known = Arc::new(AtomicBool::new(false));
+            let seen = known.clone();
+            let service = service_fn(move |req: Request<Incoming>| {
+                let (app, known) = (app.clone(), known.clone());
                 async move {
-                    let mut r = answer(&app, peer.ip(), req).await;
+                    let ip = app.visitor(peer.ip(), req.headers());
+                    let mut r = answer(&app, ip, &known, req).await;
                     let h = r.headers_mut();
                     for (k, v) in [
                         ("content-security-policy", "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; media-src 'self' blob:; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
@@ -196,13 +212,18 @@ pub async fn serve(listener: TcpListener, app: Arc<App>) {
                     Ok::<_, Infallible>(r)
                 }
             });
-            let _ = hyper::server::conn::http1::Builder::new().timer(TokioTimer::new()).header_read_timeout(HEADER_TIME).max_buf_size(32 << 10).serve_connection(TokioIo::new(stream), service).await;
+            let conn = hyper::server::conn::http1::Builder::new().timer(TokioTimer::new()).header_read_timeout(HEADER_TIME).max_buf_size(32 << 10).serve_connection(TokioIo::new(stream), service);
+            tokio::pin!(conn);
+            // Angemeldete bleiben: Ein pausiertes Video holt lange nichts ab
+            if tokio::time::timeout(STRANGER_TIME, &mut conn).await.is_err() && seen.load(Ordering::Relaxed) {
+                let _ = conn.await;
+            }
             drop(slot);
         });
     }
 }
 
-async fn answer(app: &Arc<App>, ip: IpAddr, req: Request<Incoming>) -> Response<Body> {
+async fn answer(app: &Arc<App>, ip: IpAddr, known: &AtomicBool, req: Request<Incoming>) -> Response<Body> {
     let (head, body) = req.into_parts();
     let text = |name: header::HeaderName| head.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default();
     let https = head.headers.get("x-forwarded-proto").is_some_and(|v| v == "https");
@@ -225,6 +246,9 @@ async fn answer(app: &Arc<App>, ip: IpAddr, req: Request<Incoming>) -> Response<
     if !signed_in && path != "/api/login" {
         return error(401, "Bitte anmelden");
     }
+    if signed_in {
+        known.store(true, Ordering::Relaxed);
+    }
     if head.method == Method::HEAD && path.starts_with("/v/") && path.ends_with("/segment") {
         // Shaka fragt vor dem ersten Abschnitt nach dem Dateityp
         return reply(200, segment_type(head.uri.query().unwrap_or_default()), "");
@@ -232,13 +256,14 @@ async fn answer(app: &Arc<App>, ip: IpAddr, req: Request<Incoming>) -> Response<
     if head.method == Method::GET {
         if path == "/api/lists" {
             let (subs, unknown) = app.sync.subs();
-            let work = tokio::spawn(app.feeds.clone().refresh(subs.iter().map(|s| s.channel.clone()).collect()));
+            let work = tokio::spawn(app.feeds.clone().refresh(app.videos.clone(), subs.iter().map(|s| s.channel.clone()).collect()));
             // Der erste Abruf vieler Kanäle dauert; dann erst einmal zeigen, was da ist
             let _ = tokio::time::timeout(Duration::from_secs(3), work).await;
-            let (new, loading) = app.feeds.list(&subs, &app.sync.watched());
+            let (new, loading, unreachable) = app.feeds.list(&subs, &app.sync.watched());
             let mut l = app.sync.lists();
             l["new"] = new.into();
             l["loading"] = loading.into();
+            l["unreachable"] = unreachable.into();
             l["version"] = crate::version().into();
             l["skip"] = json!(app.videos.categories);
             l["unknown"] = unknown.into();
@@ -428,7 +453,7 @@ mod tests {
     fn remembered_sessions_survive_restarts() {
         let dir = std::env::temp_dir().join(format!("hyperbolic-player-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let start = |password: &str| App::new(password.into(), dir.clone(), Videos::new(vec![]), Arc::new(Sync::new(None)));
+        let start = |password: &str| App::new(password.into(), dir.clone(), vec![], Arc::new(Videos::new(vec![])), Arc::new(Sync::new(None)));
         let valid = |app: &App, t: &str| app.signed_in(&format!("{COOKIE}={t}"), true, Instant::now());
         let app = start("richtig-lang");
         let ip = IpAddr::from([1, 1, 1, 1]);
@@ -447,8 +472,18 @@ mod tests {
     }
 
     #[test]
+    fn visitors_behind_a_proxy() {
+        let (proxy, other) = (IpAddr::from([172, 18, 0, 2]), IpAddr::from([10, 0, 0, 9]));
+        let app = App::new("richtig-lang".into(), "/gibt/es/nicht".into(), vec![proxy], Arc::new(Videos::new(vec![])), Arc::new(Sync::new(None)));
+        let headers = |v: &str| header::HeaderMap::from_iter([(header::HeaderName::from_static("x-forwarded-for"), v.parse().unwrap())]);
+        assert_eq!(app.visitor(proxy, &headers("1.1.1.1, 203.0.113.7")), IpAddr::from([203, 0, 113, 7]), "nur was der Proxy angehängt hat");
+        assert_eq!(app.visitor(other, &headers("203.0.113.7")), other, "alle anderen können viel behaupten");
+        assert_eq!((app.visitor(proxy, &headers("unsinn")), app.visitor(proxy, &Default::default())), (proxy, proxy));
+    }
+
+    #[test]
     fn login_and_lockout() {
-        let app = App::new("richtig-lang".into(), "/gibt/es/nicht".into(), Videos::new(vec![]), Arc::new(Sync::new(None)));
+        let app = App::new("richtig-lang".into(), "/gibt/es/nicht".into(), vec![], Arc::new(Videos::new(vec![])), Arc::new(Sync::new(None)));
         let (a, b) = (IpAddr::from([1, 1, 1, 1]), IpAddr::from([2, 2, 2, 2]));
         let token = app.login("richtig-lang", false, a).unwrap();
         let now = Instant::now();

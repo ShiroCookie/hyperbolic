@@ -51,7 +51,7 @@ def setUpModule():
     start("sync-server/target/debug/hyperbolic-sync", DATA_DIR=f"{tmp}/sync", PORT=ports[0], WEB_PORT=ports[1], SYNC_KEY=KEY, ADMIN_PASSWORD=PASSWORD)
     ready(admin_url)
     seed()
-    start("player/target/debug/hyperbolic-player", DATA_DIR=f"{tmp}/player", PORT=ports[2], PLAYER_PASSWORD=PASSWORD, SYNC_URL=sync_url, SYNC_KEY=KEY, YTDLP=ytdlp, FAKE_YOUTUBE=youtube.url, TEST_SPONSORBLOCK=youtube.url, TEST_FRESH=1)
+    start("player/target/debug/hyperbolic-player", DATA_DIR=f"{tmp}/player", PORT=ports[2], PLAYER_PASSWORD=PASSWORD, SYNC_URL=sync_url, SYNC_KEY=KEY, YTDLP=ytdlp, FAKE_YOUTUBE=youtube.url, TEST_SPONSORBLOCK=youtube.url, TEST_FEEDS=youtube.url, TEST_FRESH=1)
     ready(player_url)
     playwright = sync_playwright().start()
     options = {"executable_path": os.environ.get("BROWSER_PATH")}
@@ -245,6 +245,10 @@ class Player(Case):
         self.assertIn("@testtechnik · 21,4", self.page.text_content("#channels .muted >> nth=0"))
         self.page.click("#channels button >> nth=0")
         self.page.wait_for_selector("#channels button:has-text('✓ abonniert')")
+        # Die Feeds fallen aus, also kommt die Liste von yt-dlp
+        self.page.wait_for_selector("#grid .v:has-text('Neu über yt-dlp')")
+        self.assertEqual(self.page.locator("#grid .v").count(), 1)
+        self.assertIn("vor 3 Tagen", self.page.text_content("#grid .v footer"))
         self.assertFalse(self.page.is_disabled("#channels button >> nth=1"), "nur der gewählte Kanal")
         self.assertIn("Test & Technik", self.page.locator("#channel option").all_text_contents())
         sub = lambda: sync("Prüfer").get(("sub", yt.CHANNELS[0]["id"]))

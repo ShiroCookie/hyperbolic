@@ -198,6 +198,7 @@ function draw() {
   $('grid').replaceChildren(...items.map(card));
   $('note').textContent = [
     !data.sync ? 'Abos und Listen gibt es nur mit Sync-Server (SYNC_URL und SYNC_KEY).' : isNew && data.loading ? 'Kanäle werden geladen …' : !items.length ? 'Nichts da.' : '',
+    isNew && data.unreachable ? 'Gerade nicht erreichbar: ' + data.unreachable + (data.unreachable === 1 ? ' Kanal' : ' Kanäle') + '. Ein neuer Versuch folgt.' : '',
     isNew && data.unknown ? data.unknown + ' Abos ohne YouTube-Kanal-ID fehlen hier.' : '',
     data.error ? 'Abgleich: ' + data.error : '',
   ].filter(Boolean).join(' ');

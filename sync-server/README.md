@@ -40,6 +40,7 @@ docker compose exec hyperbolic-sync /hyperbolic-sync --new-password
 **Eigener Schlüssel je Gerät:** Unter *App koppeln* lassen sich weitere Schlüssel erzeugen. Alle öffnen denselben Datenbestand, jeder ist
 einzeln sperrbar. *Eingeschränkte* Schlüssel sind für den [Webplayer](../player) gedacht: Sie gelten nur für ein Gerät, sehen keine Downloads
 und können die Statistik anderer Geräte nicht ändern. Gerät verloren? Dann nur dessen Schlüssel sperren.
+Soll ein Gerät, das bisher vollen Zugriff hatte, einen eingeschränkten Schlüssel bekommen, es vorher unter *Geräte* entfernen.
 
 Unter *Geräte* stehen Version, Build und Statistik jedes Geräts. *Entfernen* nimmt eines aus der Liste, seine Zahlen bleiben unter
 „Gelöschte Geräte“ erhalten.
@@ -130,7 +131,7 @@ nach falschen Schlüsseln als ausgefallen. Die Hilfsseite
 hinter dem QR-Code entfällt; den Link zeigt aber auch die Kamera-App an.
 
 Was sonst noch schützt: Verbindungen sind in Zahl, Dauer und Größe begrenzt, ohne gültigen Schlüssel wird
-kein Inhalt gelesen. Nach 10 falschen Passwörtern ist die Anmeldung
+kein Inhalt gelesen. Aus dem Internet darf eine Adresse höchstens 16 Verbindungen gleichzeitig offen haben. Nach 10 falschen Passwörtern ist die Anmeldung
 für diese Adresse 15 Minuten gesperrt. Der Container läuft als normaler Benutzer ohne
 Sonderrechte, enthält nur das eine Programm (keine Shell) und kann nur in seinen Datenordner schreiben.
 

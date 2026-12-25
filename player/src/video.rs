@@ -66,6 +66,8 @@ pub struct Videos {
     pub categories: Vec<String>,
     known: Mutex<HashMap<String, Arc<Video>>>,
     extracting: Semaphore,
+    /// Für die Listen der Kanäle. Eigene Schlange, damit Klicks nicht warten.
+    listing: Semaphore,
     /// Je Video nur eine Abfrage: Wer klickt, während es vorgeladen wird, wartet darauf
     busy: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Durchgereichte Bytes je Video, für die Statistik
@@ -101,7 +103,7 @@ fn allowed(url: &Url) -> bool {
 }
 
 /// Nur für die Browser-Tests; im Image wirkungslos
-fn test_setting(name: &str) -> Option<String> {
+pub fn test_setting(name: &str) -> Option<String> {
     if cfg!(debug_assertions) { std::env::var(name).ok() } else { None }
 }
 
@@ -114,7 +116,7 @@ impl Videos {
     pub fn new(categories: Vec<String>) -> Self {
         let redirects = reqwest::redirect::Policy::custom(|a| if a.previous().len() < 5 && allowed(a.url()) { a.follow() } else { a.error("fremdes Ziel") });
         let client = Client::builder().redirect(redirects).connect_timeout(Duration::from_secs(10)).read_timeout(Duration::from_secs(20)).build().expect("HTTP-Client");
-        Self { client, categories, known: Default::default(), extracting: Semaphore::new(2), busy: Default::default(), bytes: Default::default() }
+        Self { client, categories, known: Default::default(), extracting: Semaphore::new(2), listing: Semaphore::new(1), busy: Default::default(), bytes: Default::default() }
     }
 
     fn cached(&self, id: &str) -> Option<Arc<Video>> {
@@ -261,6 +263,25 @@ impl Videos {
         }).collect())
     }
 
+    /// Beendete Hilfsprozesse abräumen: Bricht eine Abfrage ab, bleibt Deno sonst als Karteileiche beim Player
+    /// (PID 1) hängen, bis die Höchstzahl an Prozessen erreicht ist. Nur wenn yt-dlp gerade nicht läuft, sonst fehlte dort das Ergebnis.
+    pub async fn tidy(self: Arc<Self>) {
+        while std::process::id() == 1 {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            if let (Ok(_a), Ok(_b)) = (self.extracting.try_acquire_many(2), self.listing.try_acquire()) {
+                while unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
+            }
+        }
+    }
+
+    /// Die neuesten Videos eines Kanals über yt-dlp: (ID, Titel, ungefähre Unixzeit)
+    pub async fn uploads(&self, channel: &str) -> Option<Vec<(String, String, i64)>> {
+        let _turn = self.listing.acquire().await.ok()?;
+        let url = format!("https://www.youtube.com/channel/{channel}/videos");
+        let j = ytdlp("Kanal", &["--flat-playlist", "--playlist-end", "15", "--extractor-args", "youtubetab:approximate_date"], &url).await.ok()?;
+        Some(uploads(&j))
+    }
+
     /// Kanäle nach Namen suchen
     pub async fn channels(&self, query: &str) -> Result<Vec<Value>, String> {
         let query: String = query.chars().map(|c| if c.is_control() { ' ' } else { c }).take(120).collect();
@@ -354,6 +375,12 @@ async fn extract(id: &str) -> Result<Value, String> {
     ytdlp(id, &["--no-playlist"], &format!("https://www.youtube.com/watch?v={id}")).await
 }
 
+/// Ohne Angekündigtes, Laufendes und Videos nur für Mitglieder
+fn uploads(j: &Value) -> Vec<(String, String, i64)> {
+    j["entries"].as_array().into_iter().flatten().filter(|e| !matches!(e["live_status"].as_str(), Some("is_upcoming" | "is_live")) && e["availability"] != "subscriber_only")
+        .filter_map(|e| Some((youtube_id(e["id"].as_str()?)?, e["title"].as_str()?.to_string(), e["timestamp"].as_f64()? as i64))).collect()
+}
+
 /// Treffer der Kanalsuche; außer ID und Name kann alles fehlen
 fn channels(j: &Value) -> Vec<Value> {
     j["entries"].as_array().into_iter().flatten().filter_map(|e| {
@@ -404,7 +431,7 @@ async fn ytdlp(what: &str, options: &[&str], url: &str) -> Result<Value, String>
         .args(["--ignore-config", "--js-runtimes", "deno", "--js-runtimes", "quickjs", "-J"])
         .args(options).arg("--").arg(url)
         // Schlüssel und Passwort gehen yt-dlp nichts an
-        .env_remove("SYNC_KEY").env_remove("PLAYER_PASSWORD")
+        .env_remove("SYNC_KEY").env_remove("PLAYER_PASSWORD").env_remove("SYNC_KEY_FILE").env_remove("PLAYER_PASSWORD_FILE")
         .stdin(std::process::Stdio::null()).kill_on_drop(true).output();
     let out = tokio::time::timeout(EXTRACT_TIME, run).await.map_err(|_| "yt-dlp antwortet nicht")?.map_err(|e| format!("yt-dlp startet nicht: {e}"))?;
     if !out.status.success() {

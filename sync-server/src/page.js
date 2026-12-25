@@ -57,7 +57,7 @@ $("login").onsubmit=async e=>{
   e.preventDefault();$("err").textContent="";
   const body=JSON.stringify({password:$("key").value,remember:$("remember").checked});$("key").value="";
   try{
-    const r=await fetch("/api/login",{method:"POST",body}),o=await r.json();
+    const r=await fetch("/api/login",{method:"POST",headers:{"Content-Type":"application/json"},body}),o=await r.json();
     if(!r.ok){$("err").textContent=o.error;return}
     key=o.token;localStorage.setItem("session",key);load();
   }catch{$("err").textContent="Server nicht erreichbar"}

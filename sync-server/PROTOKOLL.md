@@ -37,12 +37,12 @@ Zeit und JSON-Inhalt. Je Eintrag gewinnt die neueste Änderung.
 ```
 
 - `seq` speichern und beim nächsten Mal als `since` schicken.
-- `more: true`: gleich noch einmal anfragen (höchstens 5000 Einträge je Antwort).
+- `more: true`: gleich noch einmal anfragen (höchstens 5000 Einträge oder rund 4 MB je Antwort).
 - `reset: true`: Die Datenbank des Servers wurde gelöscht oder durch eine Sicherung ersetzt. `since` auf 0 setzen, alles holen und danach **alle** eigenen Einträge schicken, die der Server nicht oder nur älter hat, mit ihrem bisherigen `updated`. Statistik (`download`, `sponsor`, `stream`, `totals`) nur, wenn sie von diesem Gerät stammt, sonst würde sie ihm zugerechnet. So kommt zurück, was seit der Sicherung dazukam. Der Server verlangt das, sobald `since` größer ist als alles, was er diesem `device` je gegeben hat (seit 0.5, vorher nur bei leerer Datenbank).
 - Eigene Änderungen kommen nicht zurück, außer bei `since: 0`. Hat eine eigene Änderung verloren, steht der gültige Eintrag in `changes`.
 - `web` (seit 0.2, optional): wo die Webseite liegt. Entweder ein ganzer Link oder `":8081"`, dann gilt derselbe Rechner.
 - Grenzen: 8 MB je Anfrage, 64 KB je Eintrag. Große Bestände in Teilen schicken, Hyperbolic nimmt 2000 Einträge je Anfrage.
-- `403` Ein eingeschränkter Schlüssel darf das nicht (seit 0.3). Er gilt nur für ein `device` und nur für `video`, `later`, `sub` und eigene `stream`-Einträge.
+- `403` Ein eingeschränkter Schlüssel darf das nicht (seit 0.3). Er gilt nur für ein `device` und nur für `video`, `later`, `sub` und eigene `stream`-Einträge. Seit 0.5.3 kann er sich auch nicht mehr als ein Gerät ausgeben, das schon mit vollem Zugriff da war. Den Text in `error` dem Nutzer zeigen.
 - `401` Schlüssel falsch, `400`/`413`/`500` mit `{"error": "…"}`.
 
 ## Regeln für Clients

@@ -38,6 +38,8 @@ jobs:
           docker exec playertest /hyperbolic-player --health
           test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost:8082/api/lists)" = 401
           docker exec playertest id
+          # Ein HEALTHCHECK bekäme Passwort und Schlüssel mit, lesbar für yt-dlp
+          test "$(docker inspect --format '{{.Config.Healthcheck}}' playertest)" = "<nil>"
           # Andere Prozesse desselben Benutzers (yt-dlp) dürfen Passwort und Schlüssel nicht lesen können
           if docker exec playertest cat /proc/1/environ > /dev/null; then echo "Umgebung lesbar"; exit 1; fi
           # yt-dlp muss die JavaScript-Laufzeit und die Skripte dafür finden

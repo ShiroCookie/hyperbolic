@@ -18,5 +18,5 @@ USER 1000:1000
 ARG BUILD=""
 ENV BUILD=$BUILD HOME=/tmp XDG_CACHE_HOME=/tmp
 EXPOSE 8082
-HEALTHCHECK --interval=60s --timeout=5s CMD ["/hyperbolic-player", "--health"]
+# Kein HEALTHCHECK: Docker gibt jedem geprüften Prozess Passwort und Schlüssel mit, und yt-dlp läuft als derselbe Benutzer
 ENTRYPOINT ["/hyperbolic-player"]
