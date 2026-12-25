@@ -218,6 +218,8 @@ fn apply(kind: &str, key: &str, data: &Value, own: bool, subs: &mut Subs, stats:
     }
     out.changed = true;
     match kind {
+        // Der Schlüssel ist zugleich die Adresse. Dateien anderer Geräte gehen dieses nichts an
+        "video" if !own && !is_link(key) => {}
         "video" => {
             let watched = data["watched"] == true;
             subs.set_watched(key, watched);
@@ -930,10 +932,11 @@ mod tests {
         // Stelle unter 10 s merkt sich Hyperbolic nicht; "neu" kennt es nicht
         s.0 = vec![(1, c("video", json!({ "pos": 3, "dur": 60 }))), (2, c("neu", json!({ "a": 1 }))), (3, c("sub", json!("kaputt"))),
             // Nur Links ins Netz dürfen an yt-dlp und mpv
-            (4, Change { key: "y".into(), ..c("sub", json!({ "url": "file:///etc/passwd", "name": "x", "channel_id": null, "hide_words": "" })) }), (5, c("later", json!({ "url": "--script=x" })))];
+            (4, Change { key: "y".into(), ..c("sub", json!({ "url": "file:///etc/passwd", "name": "x", "channel_id": null, "hide_words": "" })) }), (5, c("later", json!({ "url": "--script=x" }))),
+            (6, Change { key: "file:///etc/passwd".into(), ..c("video", json!({ "watched": false, "pos": 30, "dur": 60 })) })];
         assert_eq!((a.sync(&mut s), a.sync(&mut s)), (0, 0));
-        assert_eq!(s.0.len(), 5);
-        assert!(a.subs.subs.is_empty() && a.subs.later.is_empty());
+        assert_eq!(s.0.len(), 6);
+        assert!(a.subs.subs.is_empty() && a.subs.later.is_empty() && a.subs.progress.is_empty());
     }
 
     #[test]
