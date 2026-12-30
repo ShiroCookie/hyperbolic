@@ -43,6 +43,7 @@ Zeit und JSON-Inhalt. Je Eintrag gewinnt die neueste Änderung.
 - `web` (seit 0.2, optional): wo die Webseite liegt. Entweder ein ganzer Link oder `":8081"`, dann gilt derselbe Rechner.
 - Grenzen: 8 MB je Anfrage, 64 KB je Eintrag. Große Bestände in Teilen schicken, Hyperbolic nimmt 2000 Einträge je Anfrage.
 - `403` Ein eingeschränkter Schlüssel darf das nicht (seit 0.3). Er gilt nur für ein `device` und nur für `video`, `later`, `sub` und eigene `stream`-Einträge. Seit 0.5.3 kann er sich auch nicht mehr als ein Gerät ausgeben, das schon mit vollem Zugriff da war. Den Text in `error` dem Nutzer zeigen.
+- Gehört ein `stream`-Eintrag inzwischen einem anderen Gerät, etwa weil dort die Statistik zurückgesetzt wurde, übernimmt der Server ihn von einem eingeschränkten Schlüssel nicht. Seit 0.5.5 gilt der Rest der Anfrage trotzdem (vorher `403` für alles), und der Eintrag steht mit `data: null` in `changes`: vergessen und beim Weiterschauen einen neuen anfangen.
 - `401` Schlüssel falsch, `400`/`413`/`500` mit `{"error": "…"}`.
 
 ## Regeln für Clients

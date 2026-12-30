@@ -91,11 +91,13 @@ impl State {
         for c in reply["changes"].as_array().into_iter().flatten() {
             let (Some(kind @ ("video" | "later" | "sub" | "stream")), Some(key), Some(updated)) = (c["kind"].as_str(), c["key"].as_str(), c["updated"].as_i64()) else { continue };
             if kind == "stream" {
-                // Statistik anderer Geräte geht den Player nichts an
+                self.streams.retain(|_, k| k != key);
+                // Statistik anderer Geräte geht den Player nichts an. War es seine, hat sie jemand zurückgesetzt:
+                // vergessen und beim Weiterschauen neu anfangen, sonst käme sie zurück oder der Server lehnt sie ab.
                 if c["device"] != DEVICE {
+                    self.entries.remove(&(kind.to_string(), key.to_string()));
                     continue;
                 }
-                self.streams.retain(|_, k| k != key);
                 if let Some(id) = c["data"]["id"].as_str() {
                     self.streams.insert(id.into(), key.into());
                 }
@@ -361,6 +363,26 @@ mod tests {
 
     fn incoming(updated: i64, data: Value) -> Value {
         json!({ "changes": [{ "kind": "video", "key": link(ID), "updated": updated, "data": data }] })
+    }
+
+    #[test]
+    fn statistics_reset_elsewhere() {
+        let mut s = State { joined: true, ..Default::default() };
+        let watch = |s: &mut State, now| s.count(ID, "T", 900.0, &Played { seconds: 60.0, skipped: vec![], bytes: 5 }, false, now);
+        let streams = |r: &Value| r["changes"].as_array().unwrap().iter().filter(|c| c["kind"] == "stream").cloned().collect::<Vec<_>>();
+        watch(&mut s, 1_000_000);
+        let (r, sent) = s.request();
+        let key = streams(&r)[0]["key"].clone();
+        s.finish(sent, &json!({ "seq": 1, "changes": [] })).unwrap();
+        // Anderswo zurückgesetzt: Weiterschauen zählt neu, statt das Gelöschte zurückzuholen
+        watch(&mut s, 2_000_000);
+        let (_, sent) = s.request();
+        let gone = json!({ "kind": "stream", "key": key, "updated": 1_500_000, "device": "", "data": null });
+        assert!(s.finish(sent, &json!({ "seq": 1, "changes": [gone] })).unwrap());
+        watch(&mut s, 3_000_000);
+        let new = streams(&s.request().0);
+        assert_eq!((new.len(), &new[0]["data"]["watched"]), (1, &json!(60.0)));
+        assert_ne!(new[0]["key"], key);
     }
 
     #[test]

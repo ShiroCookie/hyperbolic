@@ -385,6 +385,21 @@ impl App {
     }
 
     /// Eingeschränkte Schlüssel: nur ein Gerät, nur bestimmte Arten, fremde Statistik bleibt unberührt
+    /// Statistik, die inzwischen einem anderen Gerät gehört, zum Beispiel weil sie dort zurückgesetzt wurde: Nur diese
+    /// Einträge fallen weg, der Rest der Anfrage gilt. In der Antwort stehen sie als gelöscht, damit das Gerät sie vergisst.
+    fn take_foreign(db: &Db, r: &mut SyncRequest) -> rusqlite::Result<Vec<Record>> {
+        let (mut own, mut foreign) = (vec![], vec![]);
+        for c in std::mem::take(&mut r.changes) {
+            if c.kind == "stream" && db.owner(&c.kind, &c.key)?.is_some_and(|d| d != r.device) {
+                foreign.push(Record { kind: c.kind, key: c.key, updated: c.updated, device: String::new(), data: RawValue::NULL.to_owned() });
+            } else {
+                own.push(c);
+            }
+        }
+        r.changes = own;
+        Ok(foreign)
+    }
+
     fn refuse(db: &Db, k: &DeviceKey, r: &SyncRequest) -> rusqlite::Result<Option<&'static str>> {
         if k.device.as_ref().is_some_and(|d| *d != r.device) {
             return Ok(Some("Dieser Schlüssel gehört zu einem anderen Gerät"));
@@ -397,8 +412,8 @@ impl App {
             if !LIMITED.contains(&c.kind.as_str()) {
                 return Ok(Some("Das darf dieser Schlüssel nicht ändern"));
             }
-            if c.kind == "stream" && (c.data.get() == "null" || db.owner(&c.kind, &c.key)?.is_some_and(|d| d != r.device)) {
-                return Ok(Some("Statistik anderer Geräte darf dieser Schlüssel nicht ändern"));
+            if c.kind == "stream" && c.data.get() == "null" {
+                return Ok(Some("Statistik darf dieser Schlüssel nicht löschen"));
             }
         }
         Ok(None)
@@ -407,7 +422,7 @@ impl App {
     fn sync(&self, key: Option<DeviceKey>, body: &[u8]) -> Reply {
         // Schon das Zerlegen einzeln: ausgepackt braucht JSON ein Vielfaches an Speicher
         let mut db = lock(&self.db);
-        let r: SyncRequest = match serde_json::from_slice(body) {
+        let mut r: SyncRequest = match serde_json::from_slice(body) {
             Ok(r) => r,
             Err(e) => return Reply::error(400, &format!("Anfrage nicht verstanden: {e}")),
         };
@@ -418,6 +433,7 @@ impl App {
             return Reply::error(413, "Ein Eintrag ist größer als 64 KB");
         }
         let limited = key.as_ref().is_some_and(|k| k.limited);
+        let mut foreign = vec![];
         if let Some(k) = &key {
             // Frisch aus der Datenbank: Er kann gerade gesperrt oder an ein Gerät gebunden worden sein
             let k = match db.keys() {
@@ -426,6 +442,10 @@ impl App {
             };
             let Some(k) = k else { return Reply::error(401, "Zugangsschlüssel falsch") };
             if k.limited {
+                foreign = match Self::take_foreign(&db, &mut r) {
+                    Ok(f) => f,
+                    Err(e) => return Reply::db(Err(e)),
+                };
                 // Andere Kennungen gehören anderen Geräten
                 match Self::refuse(&db, &k, &r) {
                     Ok(None) => {}
@@ -445,6 +465,7 @@ impl App {
         answer.web = self.web_url.clone();
         if limited {
             answer.changes.retain(|c| LIMITED.contains(&c.kind.as_str()) && (c.kind != "stream" || c.device == r.device));
+            answer.changes.append(&mut foreign);
         }
         Reply::db_text(Ok(answer))
     }
@@ -470,6 +491,30 @@ mod tests {
 
     fn login(a: &App) -> String {
         call(a, Side::Web, Method::POST, "/api/login", "", json!({ "password": PASSWORD })).1["token"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn reset_statistics_do_not_block_a_limited_key() {
+        let a = app();
+        let token = login(&a);
+        let key = call(&a, Side::Web, Method::POST, "/api/keys", &token, json!({ "name": "Player", "limited": true })).1["key"].as_str().unwrap().to_string();
+        let sync = |key: &str, device: &str, changes: Value| call(&a, Side::Sync, Method::POST, "/api/sync", key, json!({ "device": device, "since": 0, "changes": changes }));
+        let stream = |updated: i64, data: Value| json!({ "kind": "stream", "key": "1/v", "updated": updated, "data": data });
+        assert_eq!(sync(&key, "player", json!([stream(1000, json!({ "watched": 1 }))])).0, 200);
+        assert_eq!(sync(KEY, "pc", json!([stream(2000, Value::Null)])).0, 200);
+        // Der Rest kommt an, und der Player erfährt, dass es den Eintrag nicht mehr gibt
+        let (status, reply) = sync(&key, "player", json!([stream(3000, json!({ "watched": 2 })), { "kind": "video", "key": "v", "updated": 3000, "data": { "pos": 5 } }]));
+        assert_eq!(status, 200);
+        let changes = reply["changes"].as_array().unwrap();
+        assert!(changes.iter().any(|c| c["kind"] == "stream" && c["key"] == "1/v" && c["data"].is_null() && c["device"] != "player"), "{reply}");
+        let all = sync(KEY, "pc", json!([])).1;
+        let has = |kind: &str| all["changes"].as_array().unwrap().iter().any(|c| c["kind"] == kind && !c["data"].is_null());
+        assert!(has("video") && !has("stream"), "{all}");
+        // Auch eine fremde, noch vorhandene Statistik bleibt unberührt und unsichtbar
+        assert_eq!(sync(KEY, "pc", json!([{ "kind": "stream", "key": "2/v", "updated": 1000, "data": { "title": "geheim" } }])).0, 200);
+        let (status, reply) = sync(&key, "player", json!([{ "kind": "stream", "key": "2/v", "updated": 3000, "data": { "title": "x" } }]));
+        assert!(status == 200 && !reply.to_string().contains("geheim"), "{reply}");
+        assert!(sync(KEY, "pc", json!([])).1.to_string().contains("geheim"));
     }
 
     #[test]
@@ -584,10 +629,15 @@ mod tests {
         assert_eq!(sync(KEY, "pc", one("stream", "s1", json!({ "w": 1 }))).1["changes"].as_array().unwrap().len(), 2);
         // Der Player sieht weder Downloads noch fremde Streams und ändert sie nicht
         assert_eq!(sync(&player, "player", one("video", "v", json!({}))).1["changes"].as_array().unwrap().len(), 1);
-        for c in [one("download", "d", Value::Null), one("totals", "x", json!({})), one("stream", "s1", json!({ "w": 9 })), one("stream", "s1", Value::Null)] {
+        for c in [one("download", "d", Value::Null), one("totals", "x", json!({}))] {
             assert_eq!(sync(&player, "player", c).0, 403);
         }
+        for data in [json!({ "w": 9 }), Value::Null] {
+            assert_eq!(sync(&player, "player", one("stream", "s1", data)).0, 200);
+        }
+        assert!(sync(KEY, "neu", json!([])).1["changes"].as_array().unwrap().iter().any(|c| c["key"] == "s1" && c["data"] == json!({ "w": 1 })), "fremdes bleibt unverändert");
         assert_eq!(sync(&player, "player", one("stream", "s2", json!({ "w": 2 }))).0, 200);
+        assert_eq!(sync(&player, "player", one("stream", "s2", Value::Null)).0, 403);
         assert_eq!(sync(&player, "pc", json!([])).0, 403, "an sein Gerät gebunden");
         // Sperren gilt sofort und nur für diesen
         let id = a.db.lock().unwrap().keys().unwrap()[0].id;
